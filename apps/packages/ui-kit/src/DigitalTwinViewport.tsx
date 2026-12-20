@@ -818,10 +818,12 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       scene.add(ring);
     }
 
+    const wsBoxGeo = new THREE.BoxGeometry(0.38, 0.63, 0.76);
     const wsBox = new THREE.LineSegments(
-      new THREE.EdgesGeometry(new THREE.BoxGeometry(0.38, 0.63, 0.76)),
+      new THREE.EdgesGeometry(wsBoxGeo),
       new THREE.LineBasicMaterial({ color: paletteCfg.wsColor, transparent: true, opacity: isLight ? 0.16 : 0.22 })
     );
+    wsBoxGeo.dispose();
     wsBox.position.set(0.27, 0.335, 0);
     scene.add(wsBox);
     // Base (x, y, z) maps to Three (x, z, -y). This boundary applies to every link.
@@ -967,23 +969,39 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       new THREE.LineBasicMaterial({color:0x22d3ee,depthTest:false,transparent:true,opacity:.9}));
     previewLine.renderOrder = 12;
     scene.add(previewLine);
-    let lastPath: unknown;
+    let lastPathSig = "";
     let lastEdit = 0;
+    let gizmoMoved = false;
+    const _scratchMat4 = new THREE.Matrix4();
+    const _scratchQuat = new THREE.Quaternion();
+    const _scratchEuler = new THREE.Euler(0, 0, 0, "ZYX");
+    const _scratchInvAnchor = new THREE.Quaternion();
+    const _escHtml = (s: string) =>
+      s.replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c] || c));
     const editHandle = () => {
       if (!livePoseClient?.twinOwner || !gizmo.object) return;
       const p = handle.position;
-      const e = new THREE.Euler().setFromQuaternion(anchorRot.clone().invert().multiply(handle.quaternion),"ZYX");
-      const rpy: [number,number,number] = [e.x*180/Math.PI,e.y*180/Math.PI,e.z*180/Math.PI];
+      _scratchInvAnchor.copy(anchorRot).invert().multiply(handle.quaternion);
+      _scratchEuler.setFromQuaternion(_scratchInvAnchor, "ZYX");
+      const rpy: [number,number,number] = [_scratchEuler.x*180/Math.PI,_scratchEuler.y*180/Math.PI,_scratchEuler.z*180/Math.PI];
       const edit = gizmo.mode === "rotate" ? {pivot_rpy_deg:rpy} : {ik_target_xyz:[p.x,-p.z,p.y]};
-      void livePoseClient.twinOperator?.("preview", edit).catch(() => {
-        if (stateRef.current.twinTeleop?.armed) void livePoseClient.twinOperator?.("release").catch(()=>undefined);
+      void livePoseClient.twinOperator?.("preview", edit).catch((err) => {
+        if (stateRef.current.twinTeleop?.armed || livePoseClient.twinOwner) {
+          livePoseClient.notifyTwinForceRelease?.(err);
+        }
       });
     };
     gizmo.addEventListener("dragging-changed", ev => { controls.enabled = !ev.value; });
     gizmo.addEventListener("objectChange", () => {
+      gizmoMoved = true;
       if (performance.now()-lastEdit >= 40) {lastEdit=performance.now(); editHandle();}
     });
-    gizmo.addEventListener("mouseUp",editHandle);
+    gizmo.addEventListener("mouseUp", () => {
+      if (!gizmoMoved) return;
+      gizmoMoved = false;
+      if (stateRef.current.twinTeleop?.operator_live && !stateRef.current.twinTeleop?.armed) return;
+      editHandle();
+    });
 
     const pivotGroup = new THREE.Group();
     const pivotCore = new THREE.Mesh(
@@ -1437,8 +1455,11 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       const ttActive = fastTt ? fastTt.active : Boolean(ttProp?.active);
       const ttMode = fastTt ? fastTt.mode : ttProp?.mode;
       const path = ttProp?.preview_path;
-      if (lastPath !== path) {
-        lastPath = path;
+      const pathSig = path && path.length > 1
+        ? `${ttActive ? 1 : 0}:${path.length}:${path[0][0].toFixed(4)},${path[0][1].toFixed(4)},${path[0][2].toFixed(4)}:${path[path.length-1][0].toFixed(4)},${path[path.length-1][1].toFixed(4)},${path[path.length-1][2].toFixed(4)}`
+        : "empty";
+      if (lastPathSig !== pathSig) {
+        lastPathSig = pathSig;
         previewLine.visible = Boolean(ttActive && path && path.length > 1);
         if (previewLine.visible && path) {
           previewLine.geometry.dispose();
@@ -1447,19 +1468,21 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       }
       const rotate = ttMode === "TCP_PIVOT";
       const point = rotate ? ttProp?.pivot_anchor_xyz : ttProp?.ik_target_xyz;
+      const opSynced = fastTt?.operator_synced ?? ttProp?.operator_synced;
+      const opLive = fastTt?.operator_live ?? ttProp?.operator_live;
       if (ttActive && point && (rotate || ttMode==="IK_3D") && livePoseClient?.twinOwner &&
-          ttProp?.operator_synced && (!ttProp.armed || ttProp.operator_live)) {
+          opSynced && (!ttProp?.armed || opLive)) {
         if (!gizmo.dragging) {
           handle.position.copy(robotToThree(point));
           anchorRot.copy(baseRot);
-          const r = ttProp.pivot_anchor_rotation;
+          const r = ttProp?.pivot_anchor_rotation;
           if (rotate && r?.length === 9) {
-            const m = new THREE.Matrix4().set(r[0],r[1],r[2],0,r[3],r[4],r[5],0,r[6],r[7],r[8],0,0,0,0,1);
-            anchorRot.multiply(new THREE.Quaternion().setFromRotationMatrix(m));
+            _scratchMat4.set(r[0],r[1],r[2],0,r[3],r[4],r[5],0,r[6],r[7],r[8],0,0,0,0,1);
+            anchorRot.multiply(_scratchQuat.setFromRotationMatrix(_scratchMat4));
           }
-          const angles = rotate ? ttProp.pivot_rpy_deg ?? [0,0,0] : [0,0,0];
-          handle.quaternion.copy(anchorRot).multiply(new THREE.Quaternion().setFromEuler(
-            new THREE.Euler(angles[0]*Math.PI/180,angles[1]*Math.PI/180,angles[2]*Math.PI/180,"ZYX")));
+          const angles = rotate ? ttProp?.pivot_rpy_deg ?? [0,0,0] : [0,0,0];
+          _scratchEuler.set(angles[0]*Math.PI/180,angles[1]*Math.PI/180,angles[2]*Math.PI/180,"ZYX");
+          handle.quaternion.copy(anchorRot).multiply(_scratchQuat.setFromEuler(_scratchEuler));
           gizmo.setMode(rotate ? "rotate" : "translate");
           if (!gizmo.object) gizmo.attach(handle);
         }
@@ -1773,7 +1796,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
             const roleBadge = a.role === "pick" ? " · 抓" : a.role === "place" ? " · 放" : "";
             const roleCls = a.role === "pick" ? " is-pick" : a.role === "place" ? " is-place" : "";
             htmlParts.push(
-              `<div class="rb-twin-obj-label${roleCls}" style="transform:translate(${sx.toFixed(1)}px,${sy.toFixed(1)}px) translate(-50%,-100%)">#${a.objId} ${a.label} ${(a.conf * 100).toFixed(0)}%${roleBadge}</div>`
+              `<div class="rb-twin-obj-label${roleCls}" style="transform:translate(${sx.toFixed(1)}px,${sy.toFixed(1)}px) translate(-50%,-100%)">#${a.objId} ${_escHtml(String(a.label ?? ""))} ${(a.conf * 100).toFixed(0)}%${roleBadge}</div>`
             );
           }
           wrap.innerHTML = htmlParts.join("");

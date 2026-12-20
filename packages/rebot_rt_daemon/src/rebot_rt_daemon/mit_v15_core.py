@@ -236,7 +236,7 @@ class PinocchioDynamicsModel:
         if not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > HARD_MAX_STATIC_DELTA_PARAM:
             return None
         h = str(delta_hash or "")
-        if self.asset_hash and h and h != self.asset_hash:
+        if self.asset_hash and h != self.asset_hash:
             return None
         if float(np.max(np.abs(arr))) < 1e-9:
             return None
@@ -317,7 +317,7 @@ class PinocchioDynamicsModel:
         if not np.all(np.isfinite(par_arr)) or float(np.max(np.abs(par_arr))) > HARD_MAX_STATIC_BASE_PARAM:
             return None
         h = str(base_hash or "")
-        if self.asset_hash and h and h != self.asset_hash:
+        if self.asset_hash and h != self.asset_hash:
             return None
         off = np.zeros(6, dtype=np.float64)
         if offset_nm is not None:
@@ -403,7 +403,7 @@ class PinocchioDynamicsModel:
                 self._id_pi_phys_hash = ""
             return False
         h = str(pi_hash or "")
-        if self.asset_hash and h and h != self.asset_hash:
+        if self.asset_hash and h != self.asset_hash:
             with self._lock:
                 self._id_arm6_model = None
                 self._id_arm6_data = None

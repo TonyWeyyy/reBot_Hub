@@ -78,6 +78,17 @@ class SafeTeleopController:
     ) -> TeleopStepResult:
         dt = max(1e-4, min(0.05, float(dt_s)))
         zero6 = np.zeros(6, dtype=np.float64)
+        if (
+            not np.all(np.isfinite(q_cmd))
+            or not np.all(np.isfinite(q_act))
+            or not np.all(np.isfinite(tcp_pos))
+            or not math.isfinite(float(cmd_age_s))
+            or (q_des_raw is not None and not np.all(np.isfinite(q_des_raw)))
+            or (max_speed_deg_s is not None and not math.isfinite(float(max_speed_deg_s)))
+        ):
+            self.reset()
+            safe_q = np.where(np.isfinite(q_cmd), q_cmd, np.where(np.isfinite(q_act), q_act, 0.0))
+            return TeleopStepResult(False, "DISARMED", "NONFINITE_INPUT", safe_q.copy(), zero6, 0.0)
         r_curr = float(math.hypot(float(tcp_pos[0]), float(tcp_pos[1])))
 
         # 1. Hard workspace radial & table-Z floor breach

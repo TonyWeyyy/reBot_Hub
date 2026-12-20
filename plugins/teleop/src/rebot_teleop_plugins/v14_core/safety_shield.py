@@ -177,13 +177,16 @@ class SafetyShield:
         # 4a) 末端线速度硬上限（防止任何外部策略突破 0.85 m/s）
         v_norm = float(np.linalg.norm(v_tcp))
         scale = self.tracking_scale
+        vel_scale = 1.0
         if v_norm > self.cfg.max_vel * scale:
-            v_tcp = v_tcp * (self.cfg.max_vel * scale / v_norm)
+            vel_scale = min(vel_scale, (self.cfg.max_vel * scale) / v_norm)
+            v_tcp = v_tcp * ((self.cfg.max_vel * scale) / v_norm)
             reasons.append("max_vel_cap")
 
         w_norm = float(np.linalg.norm(w_tcp))
         if w_norm > self.cfg.max_vel_angular * scale:
-            w_tcp = w_tcp * (self.cfg.max_vel_angular * scale / w_norm)
+            vel_scale = min(vel_scale, (self.cfg.max_vel_angular * scale) / w_norm)
+            w_tcp = w_tcp * ((self.cfg.max_vel_angular * scale) / w_norm)
 
         # 4b) XYZ 单向盒式软墙（只削外推分量，保留回退）
         for axis in range(3):
@@ -219,7 +222,7 @@ class SafetyShield:
             )
             reasons.append("singularity")
 
-        # 若软墙修改了速度或处于奇异区，则按护盾后的安全 twist 重新求伪逆；否则直接采用 dq_des
+        # 若软墙修改了速度或处于奇异区，则按护盾后的安全 twist 重新求伪逆；否则按 vel_scale 缩放 dq_des
         if soft_wall_active or singularity_active or not np.all(np.isfinite(cmd.dq_des)):
             row_w = np.array(
                 [1.0, 1.0, 1.0, cmd.ori_weight, cmd.ori_weight, cmd.ori_weight],
@@ -230,7 +233,7 @@ class SafetyShield:
             )
             dq = (J_pinv @ np.concatenate([v_tcp, w_tcp])) * manip_scale
         else:
-            dq = cmd.dq_des.copy()
+            dq = cmd.dq_des.copy() * vel_scale
 
         # ── 6. M6 高温前置速度降额（MOS 90~110°C） ─────────────────
         thermal_scale = float(np.clip(robot_state.thermal_speed_scale, 0.20, 1.0))

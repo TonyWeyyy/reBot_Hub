@@ -41,14 +41,16 @@ class Gemini2CameraDriver(Gemini305CameraDriver):
         return frame
 
     def _stop_and_restore(self):
-        super().close()
-        if self._restore_mode:
-            device, previous = self._restore_mode
-            device.set_depth_work_mode(previous)
-            if device.get_depth_work_mode().name != previous.name:
-                raise RuntimeError("深度工作模式未恢复")
-            self._restore_mode = None
-        self.palm_fast = False
+        try:
+            super().close()
+            if self._restore_mode:
+                device, previous = self._restore_mode
+                device.set_depth_work_mode(previous)
+                if device.get_depth_work_mode().name != previous.name:
+                    raise RuntimeError("深度工作模式未恢复")
+                self._restore_mode = None
+        finally:
+            self.palm_fast = False
 
     def set_palm_mode(self, active):
         """Called only by the capture thread. Never change other cameras or the saved profile."""
@@ -81,9 +83,11 @@ class Gemini2CameraDriver(Gemini305CameraDriver):
                     return
         if self._restore_mode or self.palm_fast or self._pipeline is None or self._restoring:
             self._restoring = True
-            self._stop_and_restore()
-            self.open()
-            self._restoring = False
+            try:
+                self._stop_and_restore()
+                self.open()
+            finally:
+                self._restoring = False
         if not active:
             self.fallback_reason = ""
 

@@ -122,11 +122,6 @@ class ShmStateChannel(_BaseShmChannel):
 
     def write(self, state: JointState) -> None:
         buf = self._shm.buf
-        ver = struct.unpack_from("<Q", buf, 0)[0]
-        if ver % 2 == 1:
-            ver += 1
-        # Mark odd (write in progress)
-        struct.pack_into("<Q", buf, 0, ver + 1)
         ts = state.monotonic_ns or time.monotonic_ns()
         payload = struct.pack(
             _STATE_PAYLOAD_FMT,
@@ -148,18 +143,26 @@ class ShmStateChannel(_BaseShmChannel):
             int(state.m6_fault_latched),
             int(state.estop_latched),
         )
-        struct.pack_into("<qQ", buf, 8, ts, int(state.seq))
-        buf[_SEQLOCK_SIZE:_STATE_TOTAL_SIZE] = payload
-        # Mark even (consistent)
-        struct.pack_into("<Q", buf, 0, ver + 2)
+        ver = struct.unpack_from("<Q", buf, 0)[0]
+        if ver % 2 == 1:
+            ver += 1
+        # Mark odd (write in progress)
+        struct.pack_into("<Q", buf, 0, ver + 1)
+        try:
+            struct.pack_into("<qQ", buf, 8, ts, int(state.seq))
+            buf[_SEQLOCK_SIZE:_STATE_TOTAL_SIZE] = payload
+        finally:
+            # Mark even (consistent)
+            struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read(self, max_retries: int = 8) -> JointState | None:
+    def read(self, max_retries: int = 32) -> JointState | None:
         buf = self._shm.buf
         for _ in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == 0:
                 return None
             if v1 % 2 == 1:
+                time.sleep(0)
                 continue
             ts, seq = struct.unpack_from("<qQ", buf, 8)
             raw = bytes(buf[_SEQLOCK_SIZE:_STATE_TOTAL_SIZE])
@@ -200,10 +203,6 @@ class ShmTactileChannel(_BaseShmChannel):
 
     def write(self, frame: TactileFrame) -> None:
         buf = self._shm.buf
-        ver = struct.unpack_from("<Q", buf, 0)[0]
-        if ver % 2 == 1:
-            ver += 1
-        struct.pack_into("<Q", buf, 0, ver + 1)
         flat_l = [float(x) for row in frame.left_4x8 for x in row]
         flat_r = [float(x) for row in frame.right_4x8 for x in row]
         tier_bytes = frame.force_tier.encode("utf-8")[:24].ljust(24, b"\x00")
@@ -224,17 +223,24 @@ class ShmTactileChannel(_BaseShmChannel):
             int(frame.sensor_ok) | (2 if frame.sensor_ok and frame.v13_verified else 0),
             tier_bytes,
         )
-        struct.pack_into("<qQ", buf, 8, int(frame.monotonic_ns), int(frame.seq))
-        buf[_SEQLOCK_SIZE:_TACTILE_TOTAL_SIZE] = payload
-        struct.pack_into("<Q", buf, 0, ver + 2)
+        ver = struct.unpack_from("<Q", buf, 0)[0]
+        if ver % 2 == 1:
+            ver += 1
+        struct.pack_into("<Q", buf, 0, ver + 1)
+        try:
+            struct.pack_into("<qQ", buf, 8, int(frame.monotonic_ns), int(frame.seq))
+            buf[_SEQLOCK_SIZE:_TACTILE_TOTAL_SIZE] = payload
+        finally:
+            struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read(self, max_retries: int = 8) -> TactileFrame | None:
+    def read(self, max_retries: int = 32) -> TactileFrame | None:
         buf = self._shm.buf
         for _ in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == 0:
                 return None
             if v1 % 2 == 1:
+                time.sleep(0)
                 continue
             ts, seq = struct.unpack_from("<qQ", buf, 8)
             raw = bytes(buf[_SEQLOCK_SIZE:_TACTILE_TOTAL_SIZE])
@@ -276,10 +282,6 @@ class ShmCommandChannel(_BaseShmChannel):
 
     def write(self, cmd: RTCommandPacket) -> None:
         buf = self._shm.buf
-        ver = struct.unpack_from("<Q", buf, 0)[0]
-        if ver % 2 == 1:
-            ver += 1
-        struct.pack_into("<Q", buf, 0, ver + 1)
         has_exempt = 1 if cmd.exempt_grasp_center_m is not None else 0
         exempt = cmd.exempt_grasp_center_m or (0.0, 0.0, 0.0)
         lease_b = cmd.lease_id.encode("utf-8")[:32].ljust(32, b"\x00")
@@ -305,17 +307,24 @@ class ShmCommandChannel(_BaseShmChannel):
             lease_b,
             tier_b,
         )
-        struct.pack_into("<qQ", buf, 8, int(cmd.monotonic_ns), int(cmd.heartbeat_seq))
-        buf[_SEQLOCK_SIZE:_CMD_TOTAL_SIZE] = payload
-        struct.pack_into("<Q", buf, 0, ver + 2)
+        ver = struct.unpack_from("<Q", buf, 0)[0]
+        if ver % 2 == 1:
+            ver += 1
+        struct.pack_into("<Q", buf, 0, ver + 1)
+        try:
+            struct.pack_into("<qQ", buf, 8, int(cmd.monotonic_ns), int(cmd.heartbeat_seq))
+            buf[_SEQLOCK_SIZE:_CMD_TOTAL_SIZE] = payload
+        finally:
+            struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read(self, max_retries: int = 8) -> RTCommandPacket | None:
+    def read(self, max_retries: int = 32) -> RTCommandPacket | None:
         buf = self._shm.buf
         for _ in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == 0:
                 return None
             if v1 % 2 == 1:
+                time.sleep(0)
                 continue
             ts, _ = struct.unpack_from("<qQ", buf, 8)
             raw = bytes(buf[_SEQLOCK_SIZE:_CMD_TOTAL_SIZE])
@@ -538,6 +547,8 @@ class ShmWorldChannel(_BaseShmChannel):
 
     def __init__(self, name: str = "rebot_shm_world", create: bool = False) -> None:
         super().__init__(name, _WORLD_TOTAL_SIZE, create=create)
+        self._cached_ver: int = -1
+        self._cached_field: ObstacleField | None = None
 
     def write_obstacles(self, field: ObstacleField) -> None:
         raw = field.model_dump_json().encode("utf-8")
@@ -548,20 +559,30 @@ class ShmWorldChannel(_BaseShmChannel):
         if ver % 2 == 1:
             ver += 1
         struct.pack_into(_WORLD_HDR_FMT, buf, 0, ver + 1, int(field.monotonic_ns), int(field.seq), len(raw))
-        buf[_WORLD_HDR_SIZE : _WORLD_HDR_SIZE + len(raw)] = raw
-        struct.pack_into("<Q", buf, 0, ver + 2)
+        try:
+            buf[_WORLD_HDR_SIZE : _WORLD_HDR_SIZE + len(raw)] = raw
+        finally:
+            struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read_obstacles(self, max_retries: int = 8) -> ObstacleField | None:
+    def read_obstacles(self, max_retries: int = 32) -> ObstacleField | None:
         buf = self._shm.buf
         for _ in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
-            if v1 == 0 or v1 % 2 == 1:
+            if v1 == 0:
+                return None
+            if v1 % 2 == 1:
+                time.sleep(0)
                 continue
+            if v1 == self._cached_ver and self._cached_field is not None:
+                return self._cached_field
             _, _, _, length = struct.unpack_from(_WORLD_HDR_FMT, buf, 0)
             if length == 0 or length > _WORLD_MAX_BYTES:
-                return None
+                continue
             raw = bytes(buf[_WORLD_HDR_SIZE : _WORLD_HDR_SIZE + length])
             v2 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == v2:
-                return ObstacleField.model_validate(json.loads(raw.decode("utf-8")))
+                parsed = ObstacleField.model_validate(json.loads(raw.decode("utf-8")))
+                self._cached_ver = v1
+                self._cached_field = parsed
+                return parsed
         return None

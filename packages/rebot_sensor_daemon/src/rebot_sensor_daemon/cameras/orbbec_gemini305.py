@@ -271,7 +271,8 @@ class Gemini305CameraDriver(BaseCameraDriver):
                 nxt = self._pipeline.wait_for_frames(1)
                 if nxt is None:
                     break
-                frames = nxt
+                if nxt.get_color_frame() is not None and (not self.palm_fast or nxt.get_depth_frame() is not None):
+                    frames = nxt
         if self._align_filter is not None:
             try:
                 aligned = self._align_filter.process(frames)

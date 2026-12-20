@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import secrets
+import threading
 import time
 
 import numpy as np
@@ -27,7 +28,11 @@ class TwinHold:
         self.sent = None
         self.grip = None
         self.last_tick = 0.
-        self.speed = 0.
+        self.vel = np.zeros(6, dtype=float)
+        self._initial_sent_mono = 0.
+        self._checker_lock = threading.Lock()
+        self._last_sf = None
+        self._last_sf_mono = 0.
 
     @property
     def real(self):
@@ -42,7 +47,14 @@ class TwinHold:
         if st.estop_latched or st.m6_fault_latched:
             raise ValueError("安全故障已锁存")
         if self.real:
-            sf = self.s.bridge.get_safety_status()
+            now_m = time.monotonic()
+            # Avoid 50Hz blocking Unix-socket RPC inside tick(); use short-TTL cached SafetyStatus.
+            if execute and self._last_sf is not None and (now_m - self._last_sf_mono) < 0.12 and self.s._lease_id:
+                sf = self._last_sf
+            else:
+                sf = self.s.bridge.get_safety_status()
+                self._last_sf = sf
+                self._last_sf_mono = now_m
             if sf.estop_latched or sf.m6_fault_latched or sf.bus_released or sf.can_error or not sf.can_feedback_fresh:
                 raise ValueError("请检查 CAN、七轴反馈和安全状态")
             if execute and sf.gravity_stale:
@@ -65,6 +77,10 @@ class TwinHold:
         self.checked = False
         self.anchor = None
         self.path = []
+        self.vel[:] = 0.
+        self._initial_sent_mono = 0.
+        self._last_sf = None
+        self._last_sf_mono = 0.
         if forget:
             self.token = ""
             self.seq = -1
@@ -88,8 +104,9 @@ class TwinHold:
             raise ValueError("IK 位置残差超过 10 mm")
         if s._mode == "TCP_PIVOT" and not (0 <= s._pivot_pos_err_mm <= 10 and 0 <= s._pivot_rot_err_deg <= 5):
             raise ValueError("定点姿态超差")
-        if not self.checker.self_collision_free(start, target):
-            raise ValueError("自碰撞 " + self.checker.last_collision)
+        with self._checker_lock:
+            if not self.checker.self_collision_free(start, target):
+                raise ValueError("自碰撞 " + self.checker.last_collision)
         n = max(1, math.ceil(np.max(np.abs(target-start)) / .02))
         points = []
         for pose in np.linspace(start, target, n+1):
@@ -171,7 +188,8 @@ class TwinHold:
             self.check_path(q, s._q_des_rad, preview=True)
             self.live = live
             self.sent = q.copy()
-            self.speed = 0.
+            self.vel[:] = 0.
+            self._initial_sent_mono = 0.
             self.grip = float(st.gripper_deg)
             self.deadline = now + self.TIMEOUT - max(age, 0.)
             self.last_tick = now
@@ -199,12 +217,39 @@ class TwinHold:
             x, y, z = payload["ik_target_xyz"]
             if math.hypot(x,y) > .42 or not .05 <= z <= .62:
                 raise ValueError("IK 目标超出遥控范围")
+        snap = (
+            s._mode,
+            s._q_des_rad.copy(),
+            float(s._gripper_des_deg),
+            list(s._ik_target_xyz),
+            s._R_ik_ref.copy(),
+            float(s._ik_residual_mm),
+            float(s._pivot_pos_err_mm),
+            float(s._pivot_rot_err_deg),
+            list(s._pivot_rpy_deg),
+            float(s._max_speed_deg_s),
+        )
         self.editing = True
         try:
             s.update_command(**payload)
         finally:
             self.editing = False
-        self.check_path(q, s._q_des_rad, preview=True)
+        try:
+            self.check_path(q, s._q_des_rad, preview=True)
+        except Exception:
+            (
+                s._mode,
+                s._q_des_rad,
+                s._gripper_des_deg,
+                s._ik_target_xyz,
+                s._R_ik_ref,
+                s._ik_residual_mm,
+                s._pivot_pos_err_mm,
+                s._pivot_rot_err_deg,
+                s._pivot_rpy_deg,
+                s._max_speed_deg_s,
+            ) = snap
+            raise
         return {}
 
     def tick(self, st):
@@ -219,25 +264,34 @@ class TwinHold:
         now = time.monotonic()
         dt = min(.02, max(0., now-self.last_tick))
         self.last_tick = now
-        delta = s._q_des_rad-self.sent
-        # Ramp the joint-space reference below the independent RT acceleration
-        # limit. A full-speed step otherwise outruns the RT limiter by >8 degrees.
-        distance = float(np.max(np.abs(delta)))
+        initial = not s._lease_id
+        delta = s._q_des_rad - self.sent
+        # Per-joint signed velocity vector slewed below RT acceleration limit (prevents >8 deg flip lag).
         accel = 2.0
-        self.speed = min(self.speed + accel * dt, math.radians(s._max_speed_deg_s),
-                         math.sqrt(2 * accel * distance))
-        step = min(1., self.speed * dt / max(1e-9, distance))
-        target = self.sent + step*delta
+        v_cap = math.radians(s._max_speed_deg_s)
+        v_brake = np.sqrt(2.0 * accel * np.abs(delta))
+        dq_des = np.sign(delta) * np.minimum(v_cap, np.minimum(v_brake, np.abs(delta) / max(dt, 1e-4)))
+        max_dv = accel * dt
+        self.vel = self.vel + np.clip(dq_des - self.vel, -max_dv, max_dv)
+        self.vel = np.clip(self.vel, -v_cap, v_cap)
+        step_vec = self.vel * dt
+        # Clamp per-axis overshoot to target without sign reversal.
+        target = np.where(np.abs(step_vec) >= np.abs(delta), s._q_des_rad, self.sent + step_vec)
         self.check_path(q, target)
-        self.grip += float(np.clip(s._gripper_des_deg-self.grip, -60*dt, 60*dt))
-        closing = (s.profile.assembly.end_effector == "tactile_gripper_v13"
-                   and self.grip < st.gripper_deg-.01)
+        self.grip += float(np.clip(s._gripper_des_deg - self.grip, -60 * dt, 60 * dt))
+        closing = (
+            s.profile.assembly.end_effector == "tactile_gripper_v13"
+            and s._gripper_des_deg < self.grip - 0.01
+            and self.grip < st.gripper_deg - 0.01
+        )
         if closing and self.real:
             frame = s.bridge.read_tactile()
             if not v13.installed(s.profile) or not v13.ready(frame) or frame.slip_detected:
                 raise ValueError("触觉无效，禁止收紧")
-        initial = not s._lease_id
         if initial:
+            self.sent = q.copy()
+            self.vel[:] = 0.
+            self.grip = float(st.gripper_deg)
             lease = s.bridge.acquire_motion_lease("digital_twin_v15", ControlMode.TELEOP_STREAM,
                                                   auto_enable_in_sim=not self.real)
             s._lease_id = lease.lease_id
@@ -245,9 +299,11 @@ class TwinHold:
             raise ValueError("WATCHDOG_TIMEOUT")
         s.bridge.send_rt_command(RTCommandPacket(
             robot_id=s.bridge.robot_id, lease_id=s._lease_id, mode=ControlMode.TELEOP_STREAM,
-            q_des_rad=(q if initial else target).tolist(), gripper_deg=st.gripper_deg if initial else self.grip,
-            max_speed_rad_s=math.radians(s._max_speed_deg_s), armed=not initial, deadman_pressed=True,
+            q_des_rad=(q if initial else target).tolist(), gripper_deg=float(st.gripper_deg) if initial else self.grip,
+            max_speed_rad_s=v_cap, armed=not initial, deadman_pressed=True,
             tactile_guard_enabled=closing and not initial, tactile_force_tier="L4_standard"))
         self.sent = q.copy() if initial else target
         if initial:
-            self.speed = 0.
+            self._initial_sent_mono = time.monotonic()
+        else:
+            self._initial_sent_mono = 0.

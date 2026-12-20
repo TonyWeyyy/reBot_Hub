@@ -332,8 +332,21 @@ class SEN0705TactileDriver(BaseTactileDriver):
                 return None
             return list(struct.unpack(f">{count}H", resp[3 : 3 + expected_bytes]))
         except (serial.SerialException, OSError):
-            self.close()
-            self._consecutive_failures = self._max_consecutive_failures
+            try:
+                ser.close()
+            except Exception:
+                pass
+            if ser is self._ser_left:
+                self._ser_left = None
+                self.active_ports.pop("left", None)
+            elif ser is self._ser_right:
+                self._ser_right = None
+                self.active_ports.pop("right", None)
+            elif ser is self._ser:
+                self._ser = None
+                self.active_ports.pop("bus", None)
+            if self._ser_left is None and self._ser_right is None and self._ser is None:
+                self._consecutive_failures = self._max_consecutive_failures
             return None
 
     def _write_holding_le16(self, ser: Any, slave_id: int, start_reg: int, value: int) -> bool:

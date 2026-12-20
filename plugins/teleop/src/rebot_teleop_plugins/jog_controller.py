@@ -40,8 +40,12 @@ def _check_real_motors_enabled(ctx: PluginExecutionContext, action_label: str) -
         return None
     try:
         sf = ctx.bridge.get_safety_status()
-    except Exception:
-        return None
+    except Exception as exc:
+        return PluginResult(
+            ok=False,
+            summary=f"无法读取实时安全状态，拒绝执行「{action_label}」: {exc}",
+            error="safety_status_unavailable",
+        )
     if sf.estop_latched or sf.m6_fault_latched:
         return PluginResult(
             ok=False,
@@ -65,8 +69,8 @@ def teleop_delta_jog(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
     st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
     q_cur = np.asarray(st.q_act_rad, dtype=np.float64)
     delta_q = np.asarray(params.get("delta_q_rad", [0.0] * 6), dtype=np.float64)
-    if delta_q.shape != (6,):
-        return PluginResult(ok=False, summary="delta_q_rad must have length 6", error="invalid_delta_q")
+    if delta_q.shape != (6,) or not np.isfinite(delta_q).all():
+        return PluginResult(ok=False, summary="delta_q_rad must have 6 finite values", error="invalid_delta_q")
     # Clamp single jog step strictly to <= 0.15 rad (~8.6 deg) for safety
     delta_q = np.clip(delta_q, -0.15, 0.15)
     q_goal = q_cur + delta_q
@@ -125,14 +129,15 @@ def teleop_move_ready(ctx: PluginExecutionContext, params: dict[str, Any]) -> Pl
             raw_target = ctx.profile.primary_robot().home_joints_rad
             pose_source = "profile_home"
     q_ready = np.asarray(raw_target, dtype=np.float64)
+    if q_ready.shape != (6,) or not np.isfinite(q_ready).all():
+        return PluginResult(ok=False, summary="目标关节角必须为 6 维有限数值", error="invalid_target_pose")
     if params.get("use_vision_obs_pose"):
         from rebot_grasp_plugins import ChainedPinocchioIK
         ik = ChainedPinocchioIK(ctx.profile)
-        if (q_ready.shape != (6,) or not np.isfinite(q_ready).all()
-                or np.any(q_ready < ik.dyn.q_min) or np.any(q_ready > ik.dyn.q_max)):
+        if np.any(q_ready < ik.dyn.q_min) or np.any(q_ready > ik.dyn.q_max):
             return PluginResult(ok=False, summary="观察位关节角超限", error="invalid_observation_pose")
         if not ik.segment_clear(q_cur, q_ready):
-            return PluginResult(ok=False, summary=f"观察位路径自碰撞 {ik.last_collision}", error="self_collision")
+            return PluginResult(ok=False, summary=f"观察位路径不可行: {ik.last_collision}", error="self_collision")
     waypoints = _smooth_interp(q_cur, q_ready, steps=int(params.get("steps", 20)))
     dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
     speed_raw = params.get("max_speed_rad_s")

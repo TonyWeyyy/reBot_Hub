@@ -13,6 +13,7 @@ Enables bidirectional 3D Digital Twin <-> B601-RS robot control:
 from __future__ import annotations
 
 import math
+import secrets
 import threading
 import time
 from typing import Any, Callable, Literal
@@ -308,12 +309,14 @@ class DigitalTwinTeleopV15Service:
 
     def operator_action(self, **req):
         with self._lock:
+            tok = str(req.get("token") or "")
+            was_holder = bool(self.operator.token and tok and secrets.compare_digest(self.operator.token, tok))
             try:
                 result = self.operator.request(**req)
                 return {"ok": True, **result}
             except Exception as exc:
                 # A second browser cannot interrupt the holder by sending bogus tokens.
-                if self.operator.token and req["token"] == self.operator.token:
+                if was_holder:
                     self.operator.halt(str(exc))
                     self._last_error = str(exc)
                 return {"ok": False, "error": str(exc), "summary": str(exc)}
@@ -346,6 +349,8 @@ class DigitalTwinTeleopV15Service:
             except Exception:
                 pass
         with self._lock:
+            if self.operator.token and not self._armed and (time.monotonic() - self.operator.last_input) > 60:
+                self.operator.halt("SESSION_EXPIRED", forget=True)
             if self.operator.token:
                 return {"ok": False, "error": "控制会话已存在"}
             st = self.bridge.read_joint_state()
@@ -455,14 +460,14 @@ class DigitalTwinTeleopV15Service:
             return {"ok": True, "state": self.status_dict()}
 
     def set_armed(self, armed: bool) -> dict[str, Any]:
-        if armed and (self.operator.real or self.operator.token):
-            return {"ok": False, "error": "hold_required", "summary": "请在本机孪生视图同步后按住执行"}
         if armed and self._on_before_start is not None:
             try:
                 self._on_before_start()
             except Exception:
                 pass
         with self._lock:
+            if armed and (self.operator.real or self.operator.token):
+                return {"ok": False, "error": "hold_required", "summary": "请在本机孪生视图同步后按住执行"}
             if not armed:
                 self.operator.halt("DISARMED", forget=True)
                 self._armed = False
@@ -535,18 +540,20 @@ class DigitalTwinTeleopV15Service:
         disarm_on_stop: bool = True,
     ) -> dict[str, Any]:
         """Configure and launch a continuous TCP_PIVOT session with closed gripper."""
-        if self.operator.real or self.operator.token:
-            return {"ok": False, "error": "请使用孪生 TCP 姿态预演并按住执行"}
-        if not self.is_active:
-            self.open(mode="TCP_PIVOT", max_speed_deg_s=max_speed_deg_s, udp_bridge=False)
-        else:
-            if self._on_before_start is not None:
-                try:
-                    self._on_before_start()
-                except Exception:
-                    pass
-
         with self._lock:
+            if self.operator.real or self.operator.token:
+                return {"ok": False, "error": "请使用孪生 TCP 姿态预演并按住执行"}
+            need_open = not self.is_active
+        if need_open:
+            self.open(mode="TCP_PIVOT", max_speed_deg_s=max_speed_deg_s, udp_bridge=False)
+        elif self._on_before_start is not None:
+            try:
+                self._on_before_start()
+            except Exception:
+                pass
+        with self._lock:
+            if self.operator.real or self.operator.token:
+                return {"ok": False, "error": "请使用孪生 TCP 姿态预演并按住执行"}
             st = self.bridge.read_joint_state()
             q_act = np.asarray(st.q_act_rad, dtype=np.float64) if st is not None else self._home_q.copy()
             self._mode = "TCP_PIVOT"
@@ -810,7 +817,11 @@ class DigitalTwinTeleopV15Service:
             if q_des_rad is not None and len(q_des_rad) == 6:
                 arr = np.asarray(q_des_rad, dtype=np.float64)
                 if np.all(np.isfinite(arr)):
-                    self._q_des_rad = np.clip(arr, np.minimum(self._q_min, arr), np.maximum(self._q_max, arr))
+                    self._q_des_rad = np.clip(
+                        arr,
+                        np.minimum(self._q_min, self._q_des_rad),
+                        np.maximum(self._q_max, self._q_des_rad),
+                    )
                     p_cur, R_cur, _ = self._fk(self._q_des_rad)
                     self._ik_target_xyz = [round(float(x), 4) for x in p_cur]
                     if self._mode != "IK_3D":
@@ -879,6 +890,12 @@ class DigitalTwinTeleopV15Service:
                             self._align_err_deg = float(np.max(np.abs(np.rad2deg(
                                 self._q_des_rad - np.asarray(st.q_act_rad)))))
                 if operator_mode:
+                    # Dwell >=15ms after sending Tick-1 armed=False so 200Hz RT clears any local disarm latch.
+                    init_ts = self.operator._initial_sent_mono
+                    if init_ts:
+                        dwell = 0.016 - (time.monotonic() - init_ts)
+                        if dwell > 0.0:
+                            self._stop_evt.wait(timeout=dwell)
                     self._stop_evt.wait(timeout=max(0., dt_nom - (time.monotonic()-t0)))
                     continue
                 if st is not None:
@@ -1075,6 +1092,8 @@ class DigitalTwinTeleopV15Service:
                 "active": True,
                 "mode": self._mode,
                 "armed": bool(self._armed),
+                "operator_synced": bool(self.operator.token),
+                "operator_live": bool(self.operator.live),
                 "q_des_rad": [round(float(x), 5) for x in self._q_des_rad],
                 "gripper_des_deg": round(float(self._gripper_des_deg), 2),
                 "ik_target_xyz": list(self._ik_target_xyz),

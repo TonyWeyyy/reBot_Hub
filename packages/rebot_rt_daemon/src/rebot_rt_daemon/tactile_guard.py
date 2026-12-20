@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import time
 
 from rebot_contracts import TactileFrame
 
@@ -70,6 +72,7 @@ class TactileGraspGuard:
         self._prev_cop_left = (1.5, 3.5)
         self._prev_cop_right = (1.5, 3.5)
         self._settled_ticks = 0
+        self._last_escalate_mono = 0.0
 
     def set_tier(self, tier_id: str) -> None:
         if tier_id not in FORCE_TIER_SPECS:
@@ -94,8 +97,14 @@ class TactileGraspGuard:
         holding_in_air: bool = False,
         allow_slip_escalate: bool = True,
     ) -> TactileGuardDecision:
-        # 0. Fail-safe: NEVER close blindly if SEN0705 tactile sensor is offline / stale
-        if not tactile.sensor_ok:
+        # 0. Fail-safe: NEVER close blindly if SEN0705 tactile sensor is offline / stale / non-finite
+        if (
+            not tactile.sensor_ok
+            or not math.isfinite(float(tactile.total_force_adc))
+            or not math.isfinite(float(tactile.peak_cell_adc))
+            or not math.isfinite(float(tactile.left_force_adc))
+            or not math.isfinite(float(tactile.right_force_adc))
+        ):
             self.last_seq = -1
             self._settled_ticks = 0
             return TactileGuardDecision(
@@ -105,6 +114,16 @@ class TactileGraspGuard:
                 False,
                 False,
                 "sensor_offline_hold",
+            )
+        if tactile.monotonic_ns > 0 and (time.monotonic_ns() - int(tactile.monotonic_ns)) > 200_000_000:
+            self._settled_ticks = 0
+            return TactileGuardDecision(
+                current_gripper_deg,
+                self.active_tier,
+                False,
+                False,
+                False,
+                "sensor_stale_hold",
             )
 
         if self.v13_enabled:
@@ -168,7 +187,12 @@ class TactileGraspGuard:
         self._prev_cop_right = tactile.cop_right_rc
 
         if slip and allow_slip_escalate:
-            escalated = self._escalate_tier()
+            now_m = time.monotonic()
+            escalated = False
+            if now_m - self._last_escalate_mono >= 0.25:
+                escalated = self._escalate_tier()
+                if escalated:
+                    self._last_escalate_mono = now_m
             nxt = max(self.closed_deg, current_gripper_deg - self.step_close_deg)
             return TactileGuardDecision(
                 nxt,

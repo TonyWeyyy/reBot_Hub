@@ -305,8 +305,12 @@ class ReBotSensorDaemon:
             return False
         event = self._palm_sessions.get(cam_id)
         live = event is not None and not event.is_set()
-        return (live != bool(getattr(drv, "palm_session_active", False))
-                or bool(getattr(drv, "_restoring", False)))
+        active_evt = getattr(drv, "_palm_session_evt", None)
+        return (
+            live != bool(getattr(drv, "palm_session_active", False))
+            or (live and active_evt is not event)
+            or bool(getattr(drv, "_restoring", False))
+        )
 
     def _camera_loop(
         self,
@@ -321,6 +325,7 @@ class ReBotSensorDaemon:
         color_count = depth_count = 0
         window = time.monotonic()
         err_streak = 0
+        settle_grace_until = 0.0
         while not self._stop_evt.is_set() and not stop_evt.is_set():
             t0 = time.perf_counter()
             frame = None
@@ -328,10 +333,12 @@ class ReBotSensorDaemon:
                 if self.camera_switching(cam_cfg.cam_id):
                     event = self._palm_sessions.get(cam_cfg.cam_id)
                     live = event is not None and not event.is_set()
-                    self.camera_warming.add(cam_cfg.cam_id)
+                    with self._cam_lock:
+                        self.camera_warming.add(cam_cfg.cam_id)
                     driver.set_palm_mode(live)
                     hw = driver.hardware_info()
-                    self.camera_hardware_info[cam_cfg.cam_id] = hw
+                    with self._cam_lock:
+                        self.camera_hardware_info[cam_cfg.cam_id] = hw
                     log_hub_event("sensor_daemon", "palm_camera_mode", level="INFO",
                         summary=f"{cam_cfg.cam_id} palm={live} color={hw.get('color_profile')} depth={hw.get('depth_profile')}",
                         data={"fast": driver.palm_fast, "fallback": driver.fallback_reason})
@@ -340,9 +347,15 @@ class ReBotSensorDaemon:
                     history = CaptureWindow()
                     self.capture_stats.pop(cam_cfg.cam_id, None)
                     driver.palm_session_active = live
+                    driver._palm_session_evt = event if live else None
+                    err_streak = 0
+                    settle_grace_until = time.monotonic() + 1.5
                 frame = driver.read_frame()
                 if frame is None or (getattr(driver, "palm_fast", False) and frame.depth_m is None):
-                    err_streak += 1
+                    if time.monotonic() >= settle_grace_until:
+                        err_streak += 1
+                    else:
+                        stop_evt.wait(timeout=0.01)
                 else:
                     err_streak = 0
             except Exception as exc:
@@ -355,13 +368,16 @@ class ReBotSensorDaemon:
                 self.capture_stats.pop(cam_cfg.cam_id, None)
                 window = time.monotonic()
                 color_count = depth_count = 0
-                self.camera_warming.add(cam_cfg.cam_id)
+                with self._cam_lock:
+                    self.camera_warming.add(cam_cfg.cam_id)
                 if getattr(driver, "palm_fast", False):
                     try:
                         driver.set_palm_mode(False)
                         driver.fallback_reason = "高速流连续丢帧，已恢复原配置"
-                        self.camera_hardware_info[cam_cfg.cam_id] = driver.hardware_info()
+                        with self._cam_lock:
+                            self.camera_hardware_info[cam_cfg.cam_id] = driver.hardware_info()
                         err_streak = 0
+                        settle_grace_until = time.monotonic() + 1.5
                         continue
                     except Exception as exc:
                         self.camera_errors[cam_cfg.cam_id] = str(exc)
@@ -419,7 +435,8 @@ class ReBotSensorDaemon:
                 )
                 try:
                     ring.write(frame.rgb, frame.depth_m, meta)
-                    self.camera_warming.discard(cam_cfg.cam_id)
+                    with self._cam_lock:
+                        self.camera_warming.discard(cam_cfg.cam_id)
                     fresh_depth = frame.depth_m is not None and getattr(driver, "depth_new", True)
                     now = time.monotonic()
                     history.add(now, fresh_depth)
@@ -447,12 +464,17 @@ class ReBotSensorDaemon:
         with self._tare_lock:
             self._verified_pair = False
             self._pair_stage = "tare"
+            self._pair_epoch += 1
             self._tare_error = ""
+            req_id = getattr(self, "_tare_req_id", 0) + 1
+            self._tare_req_id = req_id
             self._tare_done.clear()
             self._tare_requested.set()
-            if not self._tare_done.wait(2.):
+            if not self._tare_done.wait(4.0):
                 self._tare_requested.clear()
                 raise RuntimeError("触觉归零超时")
+            if getattr(self, "_tare_done_id", req_id) != req_id:
+                raise RuntimeError("触觉归零请求已过期")
             if self._tare_error:
                 raise RuntimeError(self._tare_error)
 
@@ -483,12 +505,16 @@ class ReBotSensorDaemon:
                     driver.close()
                     ee = self.robot_cfg.end_effector
                     driver.left_port, driver.right_port = ee.tactile_left_port, ee.tactile_right_port
-                    driver.left_gain, driver.right_gain = ee.tactile_left_gain, ee.tactile_right_gain
+                    driver.left_gain, driver.right_gain = v13.GAINS if strict else (ee.tactile_left_gain, ee.tactile_right_gain)
                     for field in ("left_flip_length","right_flip_length","left_flip_width","right_flip_width"):
                         setattr(driver, field, getattr(ee, "tactile_"+field))
                     driver.require_v13 = strict
                     driver._baseline_l.fill(0.)
                     driver._baseline_r.fill(0.)
+                    driver._last_l.fill(0.)
+                    driver._last_r.fill(0.)
+                    driver.last_pair_complete = False
+                    driver._has_ever_read = False
                     self._tactile_opened = False
                     last_retry_ts = 0.
             if not self._tactile_opened or not driver.is_healthy:
@@ -532,6 +558,7 @@ class ReBotSensorDaemon:
                 except Exception as exc:
                     self._tare_error = str(exc)
                 finally:
+                    self._tare_done_id = getattr(self, "_tare_req_id", 0)
                     self._tare_done.set()
             if self._tactile_opened:
                 try:
@@ -700,20 +727,31 @@ class ReBotSensorDaemon:
 
     def _stop_cameras_locked(self) -> None:
         self._cam_stop_evt.set()
+        alive_threads = []
         for t in self._cam_threads:
-            t.join(timeout=1.5)
+            t.join(timeout=3.0)
+            if t.is_alive():
+                alive_threads.append(t)
         self._cam_threads.clear()
-        for drv in self._cam_drivers.values():
-            try:
-                drv.close()
-            except Exception:
-                pass
-        for ring in self.cam_rings.values():
-            try:
-                ring.close()
-                ring.unlink()
-            except Exception:
-                pass
+        if not alive_threads:
+            for drv in self._cam_drivers.values():
+                try:
+                    drv.close()
+                except Exception:
+                    pass
+            for ring in self.cam_rings.values():
+                try:
+                    ring.close()
+                    ring.unlink()
+                except Exception:
+                    pass
+        else:
+            log_hub_event(
+                "sensor_daemon",
+                "camera_join_timeout",
+                level="WARNING",
+                summary=f"{len(alive_threads)} camera thread(s) still busy on stop; deferring close/unlink",
+            )
         self._palm_sessions.clear()
         self.capture_stats.clear()
         self.camera_warming.clear()

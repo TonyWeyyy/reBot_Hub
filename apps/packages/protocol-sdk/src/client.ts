@@ -1283,28 +1283,168 @@ export class ReBotClient {
   private twinToken = "";
   private twinSeq = 0;
   private twinGeneration = 0;
+  private twinOwnerListeners = new Set<() => void>();
+  private twinReleaseListeners = new Set<(err?: unknown) => void>();
+  private twinQueueRunning = false;
+  private twinPendingPreview: {
+    payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0];
+    live: boolean;
+    resolve: (v: {ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}) => void;
+    reject: (e: unknown) => void;
+  } | null = null;
+  private twinPendingPulse: {
+    live: boolean;
+    resolve: (v: {ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}) => void;
+    reject: (e: unknown) => void;
+  } | null = null;
+  private twinQueue: Array<{
+    action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home";
+    payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0];
+    live: boolean;
+    resolve: (v: {ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}) => void;
+    reject: (e: unknown) => void;
+  }> = [];
   get twinOwner() { return Boolean(this.twinToken); }
+  onTwinOwnerChange(fn: () => void): () => void {
+    this.twinOwnerListeners.add(fn);
+    return () => { this.twinOwnerListeners.delete(fn); };
+  }
+  onTwinForceRelease(fn: (err?: unknown) => void): () => void {
+    this.twinReleaseListeners.add(fn);
+    return () => { this.twinReleaseListeners.delete(fn); };
+  }
+  notifyTwinForceRelease(err?: unknown) {
+    this.twinReleaseListeners.forEach((fn) => { try { fn(err); } catch { /* ignore */ } });
+  }
+  clearTwinSession() {
+    if (!this.twinToken) return;
+    this.twinToken = "";
+    ++this.twinGeneration;
+    this.twinPendingPreview = null;
+    this.twinPendingPulse = null;
+    this.twinQueue.splice(0).forEach((item) => item.reject(new Error("孪生会话已清除")));
+    this.twinOwnerListeners.forEach((fn) => { try { fn(); } catch { /* ignore */ } });
+  }
 
-  async twinOperator(action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home",
-    payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0] = {}, live = false) {
+  private _emitTwinOwnerChange() {
+    this.twinOwnerListeners.forEach((fn) => { try { fn(); } catch { /* ignore */ } });
+  }
+
+  private async _execTwinOperator(
+    action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home",
+    payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0],
+    live: boolean,
+  ) {
     const token = this.twinToken;
     const generation = this.twinGeneration;
     const seq = ++this.twinSeq;
     if (action === "leave") {
       this.twinToken = "";
       ++this.twinGeneration;
+      this._emitTwinOwnerChange();
     }
-    const result = await this.req<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>(
-      "/api/twin/teleop/operator", {
-        method: "POST", keepalive: action === "leave" || action === "release",
-        body: JSON.stringify({action, token, seq, sent_ms: Date.now(), live, payload}),
+    try {
+      const result = await this.req<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>(
+        "/api/twin/teleop/operator", {
+          method: "POST", keepalive: action === "leave" || action === "release",
+          body: JSON.stringify({action, token, seq, sent_ms: Date.now(), live, payload}),
+        });
+      if (!result.ok) {
+        const msg = String(result.error || "");
+        if (generation === this.twinGeneration && (
+          msg.includes("请同步真机") || msg.includes("重新同步") || msg.includes("已失效") || msg.includes("已超时")
+        )) {
+          this.twinToken = "";
+          this._emitTwinOwnerChange();
+        }
+        throw new Error(result.error || "孪生控制请求未通过");
+      }
+      if (result.session && generation === this.twinGeneration) {
+        this.twinToken = result.session;
+        this._emitTwinOwnerChange();
+      }
+      return result;
+    } catch (err) {
+      const errText = String(err);
+      if (action !== "pulse" && action !== "preview" && (errText.includes("409") || errText.includes("403"))) {
+        if (generation === this.twinGeneration) {
+          this.twinToken = "";
+          this._emitTwinOwnerChange();
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async _drainTwinQueue() {
+    if (this.twinQueueRunning) return;
+    this.twinQueueRunning = true;
+    try {
+      while (true) {
+        let next = this.twinQueue.shift();
+        if (!next && this.twinPendingPulse) {
+          const p = this.twinPendingPulse;
+          this.twinPendingPulse = null;
+          next = { action: "pulse", payload: {}, live: p.live, resolve: p.resolve, reject: p.reject };
+        }
+        if (!next && this.twinPendingPreview) {
+          const pv = this.twinPendingPreview;
+          this.twinPendingPreview = null;
+          next = { action: "preview", payload: pv.payload, live: pv.live, resolve: pv.resolve, reject: pv.reject };
+        }
+        if (!next) break;
+        try {
+          const res = await this._execTwinOperator(next.action, next.payload, next.live);
+          next.resolve(res);
+        } catch (err) {
+          next.reject(err);
+        }
+      }
+    } finally {
+      this.twinQueueRunning = false;
+    }
+  }
+
+  twinOperator(action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home",
+    payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0] = {}, live = false) {
+    if (action === "release" || action === "leave") {
+      // Priority bypass: drop queued previews/pulses and execute immediately.
+      if (this.twinPendingPreview) {
+        this.twinPendingPreview.resolve({ ok: true });
+        this.twinPendingPreview = null;
+      }
+      if (this.twinPendingPulse) {
+        this.twinPendingPulse.resolve({ ok: true });
+        this.twinPendingPulse = null;
+      }
+      this.twinQueue.splice(0).forEach((item) => {
+        if (item.action === "preview" || item.action === "pulse") item.resolve({ ok: true });
+        else item.reject(new Error("已被停止/离开命令中断"));
       });
-    if (!result.ok) {
-      if (generation === this.twinGeneration && result.error?.includes("请同步真机")) this.twinToken = "";
-      throw new Error(result.error || "孪生控制请求未通过");
+      return this._execTwinOperator(action, payload, live);
     }
-    if (result.session && generation === this.twinGeneration) this.twinToken = result.session;
-    return result;
+    if (action === "preview") {
+      return new Promise<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>((resolve, reject) => {
+        if (this.twinPendingPreview) {
+          this.twinPendingPreview.resolve({ ok: true });
+        }
+        this.twinPendingPreview = { payload, live, resolve, reject };
+        void this._drainTwinQueue();
+      });
+    }
+    if (action === "pulse") {
+      return new Promise<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>((resolve, reject) => {
+        if (this.twinPendingPulse) {
+          this.twinPendingPulse.resolve({ ok: true });
+        }
+        this.twinPendingPulse = { live, resolve, reject };
+        void this._drainTwinQueue();
+      });
+    }
+    return new Promise<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>((resolve, reject) => {
+      this.twinQueue.push({ action, payload, live, resolve, reject });
+      void this._drainTwinQueue();
+    });
   }
 
   openTwinTeleopV15(payload?: {
@@ -1319,6 +1459,7 @@ export class ReBotClient {
   }
 
   closeTwinTeleopV15(): Promise<{ ok: boolean; twin_teleop: DigitalTwinTeleopV15Status }> {
+    this.clearTwinSession();
     return this.req("/api/twin/teleop/close", { method: "POST" });
   }
 

@@ -102,15 +102,19 @@ class UVCCameraDriver(BaseCameraDriver):
             detected = scan_usb_cameras(probe_v4l2_caps=False)
             want_serial = (self.cfg.serial or "").strip()
             want_port = (self.cfg.usb_port or "").strip()
-            if want_serial:
+            matched = next(
+                (c for c in detected if c.device == real_src or real_src in c.video_nodes or c.device == src),
+                None,
+            )
+            if matched is None and want_serial and want_port:
+                matched = next(
+                    (c for c in detected if not c.has_depth and c.serial.strip() == want_serial and c.usb_port.strip() == want_port),
+                    None,
+                )
+            if matched is None and want_serial:
                 matched = next((c for c in detected if not c.has_depth and c.serial.strip() == want_serial), None)
             if matched is None and want_port:
                 matched = next((c for c in detected if not c.has_depth and c.usb_port.strip() == want_port), None)
-            if matched is None:
-                matched = next(
-                    (c for c in detected if c.device == real_src or real_src in c.video_nodes or c.device == src),
-                    None,
-                )
         except Exception:
             matched = None
         model = (matched.product_name if matched and matched.product_name else self.cfg.product_name) or "USB UVC Camera"

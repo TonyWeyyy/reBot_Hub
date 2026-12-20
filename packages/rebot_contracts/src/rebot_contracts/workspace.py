@@ -153,29 +153,54 @@ class RightWall:
         fingerprint.update(repr((robot.mit_v15.gravity_payload_mass_kg,
                                  robot.mit_v15.gravity_payload_com_link6_m,
                                  robot.end_effector.open_deg, robot.end_effector.closed_deg,
-                                 [(m.name, m.motor_id) for m in robot.motors])).encode())
+                                 [(m.name, m.motor_id, m.model, m.torque_soft_nm, m.torque_hard_nm) for m in robot.motors],
+                                 RIGHT_LIMIT)).encode())
         obj.signature = fingerprint.hexdigest()
         obj.asset_pair_ok = obj.m.names.split(bytes(1), 1)[0].decode() == "rebot_b601_rs_" + robot.assets.compiled_hash
         return obj
 
+    @staticmethod
+    def config_key(robot) -> tuple:
+        return (
+            robot.assets.mjcf,
+            robot.assets.urdf,
+            robot.assets.compiled_hash,
+            robot.urdf_variant,
+            float(robot.control_hz),
+            tuple(float(x) for x in robot.joint_offset_rad),
+            float(robot.end_effector.open_deg),
+            float(robot.end_effector.closed_deg),
+            float(robot.mit_v15.gravity_payload_mass_kg),
+            tuple(float(x) for x in robot.mit_v15.gravity_payload_com_link6_m),
+            tuple((m.name, m.motor_id, m.model, float(m.torque_soft_nm), float(m.torque_hard_nm)) for m in robot.motors),
+        )
+
     def check_acceptance(self, robot):
         """Only a local commissioning record for the exact physical configuration permits a protected task."""
-        self.accepted = False
         path = get_assets_root() / "calibrations" / robot.robot_id / "right_wall_acceptance.json"
         if not path.is_file():
+            self.accepted = False
             return False
         try:
             rec = json.loads(path.read_text())
             if not getattr(self, "asset_pair_ok", False) or rec["signature"] != self.signature or not self.signature or not robot.assets.compiled_hash:
+                self.accepted = False
                 return False
             if not all(rec[k] is True for k in ("minus_y_confirmed","envelope_confirmed","loaded_stop_verified")):
+                self.accepted = False
                 return False
-            margin, delay, decel = (float(rec[k]) for k in ("margin_m","latency_s","min_decel_rad_s2"))
+            raw_vals = [rec[k] for k in ("margin_m", "latency_s", "min_decel_rad_s2")]
+            if any(isinstance(v, bool) for v in raw_vals):
+                self.accepted = False
+                return False
+            margin, delay, decel = (float(v) for v in raw_vals)
             if not (MARGIN <= margin < RIGHT_LIMIT and .025 <= delay <= .5 and 0 < decel <= 4):
+                self.accepted = False
                 return False
             self.margin, self.delay, self.decel = margin, delay, decel
             self.accepted = True
         except (OSError, KeyError, TypeError, ValueError):
+            self.accepted = False
             return False
         return True
 

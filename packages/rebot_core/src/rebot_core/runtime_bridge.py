@@ -232,7 +232,11 @@ class HubRuntimeBridge:
                             self._rpc_client = RTDaemonClient(self._socket_path)
                             break
                         except FileNotFoundError:
-                            pass
+                            for ch_name in ("_shm_state", "_shm_cmd", "_shm_world"):
+                                ch_obj = getattr(self, ch_name, None)
+                                if ch_obj is not None:
+                                    ch_obj.close()
+                                    setattr(self, ch_name, None)
                     time.sleep(0.05)
                 if self._rpc_client is None:
                     try:
@@ -563,12 +567,12 @@ class HubRuntimeBridge:
         self.belief.update_safety(st)
         return st
 
-    def disable_motors(self) -> SafetyStatus:
+    def disable_motors(self, *, confirm_viscous_disable: bool = False) -> SafetyStatus:
         self.leases.revoke_all()
         if self.rt_daemon is not None:
-            st = self.rt_daemon.request_safe_home(disable_on_done=True)
+            st = self.rt_daemon.disable_motors(confirm_viscous_disable=confirm_viscous_disable)
         elif self._rpc_client is not None:
-            st = self._rpc_status({"op": "disable"})
+            st = self._rpc_status({"op": "disable", "confirm_viscous_disable": bool(confirm_viscous_disable)})
         else:
             st = self.get_safety_status()
         self.belief.update_safety(st)
@@ -1261,7 +1265,7 @@ class HubRuntimeBridge:
             from rebot_contracts.workspace import RightWall, motion_scope, MotionSafetyScope
             protected = motion_scope(holder) != MotionSafetyScope.NORMAL
             robot = self.profile.primary_robot()
-            key = (robot.assets.mjcf, robot.assets.compiled_hash, tuple(robot.joint_offset_rad))
+            key = RightWall.config_key(robot)
             if protected and getattr(self, "_wall_key", None) != key:
                 # The RT instance owns its acceptance state. Reading the commissioning
                 # record in a planner must never clear that state during a live cycle.

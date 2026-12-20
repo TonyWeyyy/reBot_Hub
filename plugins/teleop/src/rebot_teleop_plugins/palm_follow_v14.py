@@ -279,23 +279,26 @@ class _HubV14RobotBackend:
         self._dyn: Any = None
         self.tcp_frame = "link6"
         try:
+            from rebot_contracts import resolve_asset_path
             from rebot_rt_daemon.mit_v15_core import PinocchioDynamicsModel
 
             if robot.assets.urdf:
+                urdf_p = resolve_asset_path(robot.assets.urdf)
                 probe_dyn = PinocchioDynamicsModel(
-                    robot.assets.urdf,
+                    urdf_p,
                     tcp_frame="link6",
                     joint_offset_rad=robot.joint_offset_rad,
                 )
                 self._dyn = probe_dyn
         except Exception:
             try:
+                from rebot_contracts import resolve_asset_path
                 from rebot_rt_daemon.mit_v15_core import PinocchioDynamicsModel
 
                 self.tcp_frame = robot.assets.tcp_frame or "gripper_end"
                 if robot.assets.urdf:
                     self._dyn = PinocchioDynamicsModel(
-                        robot.assets.urdf,
+                        resolve_asset_path(robot.assets.urdf),
                         tcp_frame=self.tcp_frame,
                         joint_offset_rad=robot.joint_offset_rad,
                     )
@@ -499,7 +502,13 @@ class _HubV14RobotBackend:
         # Only an explicit operator action may clear the safety latch.
         return False
 
-    def move_to_joints(self, q_target: np.ndarray, speed_deg_s: float = 30.0, wait: bool = True) -> None:
+    def move_to_joints(
+        self,
+        q_target: np.ndarray,
+        speed_deg_s: float = 30.0,
+        wait: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         q_arr = [float(x) for x in np.asarray(q_target, dtype=np.float64).reshape(6)]
         if self.virtual_preview:
             with self._lock:
@@ -512,6 +521,7 @@ class _HubV14RobotBackend:
             mode=ControlMode.TRAJ_TRACK,
             max_speed_rad_s=float(np.clip(math.radians(speed_deg_s), 0.15, 0.65)),
             dt_s=0.02,
+            cancel_event=cancel_event,
             wait_for_arrival=wait,
             wait_in_mock=wait,
             require_arrival=wait,
@@ -631,12 +641,28 @@ class PalmFollowV14Service:
         with self._lock:
             return self._active
 
-    def _resolve_camera(self, preferred: str) -> str | None:
+    def _resolve_camera(self, preferred: str, *, virtual_preview: bool = False) -> str | None:
+        pref = preferred.strip()
+        is_real = getattr(self.bridge, "backend_name", "") == "real"
+        sensors = getattr(self.bridge, "sensor_daemon", None)
+        if pref and sensors is not None:
+            wait_end = time.monotonic() + 2.5
+            while time.monotonic() < wait_end:
+                switching = bool(hasattr(sensors, "camera_switching") and sensors.camera_switching(pref))
+                warming = pref in getattr(sensors, "camera_warming", ())
+                if not switching and not warming:
+                    break
+                time.sleep(0.05)
         cands: list[str] = []
-        for cid in (preferred.strip(), "wrist_rgbd", "front_rgb", "side_rgb"):
-            if cid and cid not in cands:
-                cands.append(cid)
-        deadline = time.monotonic() + 0.45
+        if is_real and not virtual_preview:
+            for cid in (pref, "wrist_rgbd"):
+                if cid and cid not in cands:
+                    cands.append(cid)
+        else:
+            for cid in (pref, "wrist_rgbd", "front_rgb", "side_rgb"):
+                if cid and cid not in cands:
+                    cands.append(cid)
+        deadline = time.monotonic() + 0.60
         while True:
             for cid in cands:
                 if self.bridge.read_camera(cid) is not None:
@@ -689,7 +715,7 @@ class PalmFollowV14Service:
                     "state": self.status_dict(),
                 }
 
-        resolved_cam = self._resolve_camera(cam_id)
+        resolved_cam = self._resolve_camera(cam_id, virtual_preview=bool(virtual_preview))
         if resolved_cam is None:
             err = "no_camera_available"
             summary = "无法启动 v14 手掌追踪：未检测到可用相机画面（请检查 wrist_rgbd / USB 相机）。"
@@ -721,6 +747,9 @@ class PalmFollowV14Service:
             T_tcp_cam = _load_t_tcp_camera(resolved_cam, backend.tcp_frame, dyn=backend._dyn)
 
         # In real/mujoco live mode, always move smoothly to HOME pose first unless already within 0.05 rad
+        session_stop = threading.Event()
+        with self._lock:
+            self._stop_evt = session_stop
         moved_home = False
         if move_to_home and not virtual_preview:
             st_cur = self.bridge.read_joint_state()
@@ -731,7 +760,7 @@ class PalmFollowV14Service:
             )
             if cur_err > 0.05:
                 try:
-                    backend.move_to_joints(backend.home_joints, speed_deg_s=30.0, wait=True)
+                    backend.move_to_joints(backend.home_joints, speed_deg_s=30.0, wait=True, cancel_event=session_stop)
                     moved_home = True
                 except Exception as exc:
                     return dict(ok=False, error="home_failed", summary=f"追踪预备位未到达，停止启动 {exc}",
@@ -749,56 +778,64 @@ class PalmFollowV14Service:
         if closing_vt is not None and closing_vt.is_alive() and threading.current_thread() is not closing_vt:
             closing_vt.join(timeout=2.5)
 
-        session_stop = threading.Event()
         sensors = getattr(self.bridge, "sensor_daemon", None)
         if hasattr(sensors, "use_palm_camera"):
             sensors.use_palm_camera(resolved_cam, session_stop)
-        with self._lock:
-            self._closing_vision_thread = None
-            self._stop_evt = session_stop
-            self._detector_ready_evt.clear()
-            self._backend = backend
-            self._speed_scale = self.SPEEDS[self._speed_level]
-            self._pipeline = pipeline
-            self._detector = None
-            self._mj_pub = mj_pub
-            self._active = True
-            self._following = initial_following
-            self._virtual_preview = bool(virtual_preview)
-            self._cam_id = resolved_cam
-            self._enable_gripper = bool(enable_gripper)
-            self._distance_m = dist_clamped
-            self._detector_backend = "initializing"
-            self._last_error = ""
-            self._frames_processed = 0
-            self._servo_ticks = 0
-            self._vision_fps = 0.0
-            self._servo_hz = 0.0
-            self._det_avg_ms = 0.0
-            self._shield_flags = "ok"
-            self._obs_age_ms_avg = 0.0
-            self._visible = False
-            self._frozen = False
-            self._palm_world_xyz = None
-            self._obs = Observation(seq=0, meas_time_s=0.0, host_time_s=0.0, visible=False, frozen=False, p_cam=None)
-            with self._vis_lock:
-                self._vis_overlay = None
-                self._last_vis_q_virtual = None
+        try:
+            with self._lock:
+                self._closing_vision_thread = None
+                self._stop_evt = session_stop
+                self._detector_ready_evt.clear()
+                self._backend = backend
+                self._speed_scale = self.SPEEDS[self._speed_level]
+                self._pipeline = pipeline
+                self._detector = None
+                self._mj_pub = mj_pub
+                self._active = True
+                self._following = initial_following
+                self._virtual_preview = bool(virtual_preview)
+                self._cam_id = resolved_cam
+                self._enable_gripper = bool(enable_gripper)
+                self._distance_m = dist_clamped
+                self._detector_backend = "initializing"
+                self._last_error = ""
+                self._frames_processed = 0
+                self._servo_ticks = 0
+                self._vision_fps = 0.0
+                self._servo_hz = 0.0
+                self._det_avg_ms = 0.0
+                self._shield_flags = "ok"
+                self._obs_age_ms_avg = 0.0
+                self._visible = False
+                self._frozen = False
+                self._palm_world_xyz = None
+                self._obs = Observation(seq=0, meas_time_s=0.0, host_time_s=0.0, visible=False, frozen=False, p_cam=None)
+                with self._vis_lock:
+                    self._vis_overlay = None
+                    self._last_vis_q_virtual = None
 
-            self._vision_thread = threading.Thread(
-                target=self._vision_loop,
-                args=(cfg, session_stop),
-                daemon=True,
-                name="rebot-v14-vision",
-            )
-            self._servo_thread = threading.Thread(
-                target=self._servo_loop,
-                args=(cfg, session_stop),
-                daemon=True,
-                name="rebot-v14-servo",
-            )
-            self._vision_thread.start()
-            self._servo_thread.start()
+                self._vision_thread = threading.Thread(
+                    target=self._vision_loop,
+                    args=(cfg, session_stop),
+                    daemon=True,
+                    name="rebot-v14-vision",
+                )
+                self._servo_thread = threading.Thread(
+                    target=self._servo_loop,
+                    args=(cfg, session_stop),
+                    daemon=True,
+                    name="rebot-v14-servo",
+                )
+                self._vision_thread.start()
+                self._servo_thread.start()
+        except Exception:
+            session_stop.set()
+            if mj_pub is not None:
+                try:
+                    mj_pub.close()
+                except Exception:
+                    pass
+            raise
 
         # Wait briefly so GPU/CPU detector init inside vision thread populates status_dict()["detector_backend"]
         self._detector_ready_evt.wait(timeout=2.5)
@@ -1042,11 +1079,16 @@ class PalmFollowV14Service:
                 if frm_seq > 0:
                     last_cam_seq = frm_seq
 
-                host_t = time.monotonic()
+                host_ns = time.monotonic_ns()
+                host_t = host_ns * 1e-9
                 cap_ns = int(getattr(meta, "monotonic_ns", 0) or 0)
-                cap_t = cap_ns * 1e-9 if cap_ns > 0 else host_t
-                if cap_ns and not (host_t - 0.15 <= cap_t <= host_t):
-                    continue
+                if cap_ns > 0:
+                    age_ns = host_ns - cap_ns
+                    if not (-2_000_000 <= age_ns <= 150_000_000):
+                        continue
+                    cap_t = cap_ns * 1e-9
+                else:
+                    cap_t = host_t
                 meas_t, hw_used = ts_cal.update(cap_t if cap_ns > 0 else None, host_t)
 
                 t_det0 = time.perf_counter()
@@ -1324,7 +1366,7 @@ class PalmFollowV14Service:
                     log_hub_event("palm_v14", "hard_wall_return_home", level="WARNING", summary="v14 hard wall reached -> moving slowly HOME")
                     self._following = False
                     backend.hold()
-                    backend.move_to_joints(backend.home_joints, speed_deg_s=15.0, wait=True)
+                    backend.move_to_joints(backend.home_joints, speed_deg_s=15.0, wait=True, cancel_event=stop_evt)
                     pipeline.reset(keep_pose_history=False)
                     pipeline.lock_current_orientation(backend.home_joints)
                     next_tick = time.perf_counter()
@@ -1364,6 +1406,12 @@ class PalmFollowV14Service:
                 if is_current:
                     if self._backend is not None:
                         self._backend.release_lease()
+                    if self._mj_pub is not None:
+                        try:
+                            self._mj_pub.close()
+                        except Exception:
+                            pass
+                        self._mj_pub = None
                     self._active = False
                     self._following = False
                     self._visible = False
@@ -1431,7 +1479,13 @@ class PalmFollowV14Service:
             sensors = getattr(self.bridge, "sensor_daemon", None)
             rates = dict(getattr(sensors, "capture_stats", {}).get(self._cam_id, {}))
             if time.monotonic() - rates.pop("sample_time", 0) > 2:
-                rates = {"color_fps": 0, "depth_fps": 0}
+                drv = getattr(sensors, "_cam_drivers", {}).get(self._cam_id)
+                rates = {
+                    "color_fps": 0,
+                    "depth_fps": 0,
+                    "palm_fast": bool(getattr(drv, "palm_fast", False)) if drv is not None else False,
+                    "camera_fallback": str(getattr(drv, "fallback_reason", "") or "") if drv is not None else "",
+                }
             mode_tag = "idle"
             if self._active:
                 mode_tag = "virtual_preview" if self._virtual_preview else getattr(self.bridge, "backend_name", "sim")
