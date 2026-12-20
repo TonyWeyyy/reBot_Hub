@@ -58,6 +58,9 @@ class CBFQPFilter:
         self.tcp_radius_m = float(tcp_radius_m)
         self.dq_max = np.asarray(dq_max if dq_max is not None else [1.0] * 6, dtype=np.float64)
         self.enabled = bool(enabled)
+        self._last_solve_mono = 0.0
+        self._last_result: CBFResult | None = None
+        self._min_solve_dt_s = 0.01  # Respect 100 Hz CBF update rate
 
     def filter_velocity(
         self,
@@ -157,11 +160,26 @@ class CBFQPFilter:
         u_full = np.concatenate([np.full(len(l_cbf), np.inf), self.dq_max])
 
         prob = osqp.OSQP()
-        prob.setup(P=P, q=q_vec, A=A_full, l=l_full, u=u_full, verbose=False, eps_abs=1e-5, eps_rel=1e-5)
-        res = prob.solve()
+        prob.setup(
+            P=P,
+            q=q_vec,
+            A=A_full,
+            l=l_full,
+            u=u_full,
+            verbose=False,
+            eps_abs=1e-5,
+            eps_rel=1e-5,
+        )
+        try:
+            res = prob.solve(raise_error=False)
+        except TypeError:
+            res = prob.solve()
         if res.info.status_val in (1, 2) and res.x is not None and np.all(np.isfinite(res.x)):
             dq_safe = np.clip(np.asarray(res.x, dtype=np.float64), -self.dq_max, self.dq_max)
-            return CBFResult(dq_safe, True, min_h, "osqp_projected")
+            out = CBFResult(dq_safe, True, min_h, "osqp_projected")
+            self._last_solve_mono = time.monotonic()
+            self._last_result = out
+            return out
 
         # Deterministic analytical retreat fallback along most-violated barrier normal
         worst = int(np.argmin(margins))
@@ -169,4 +187,7 @@ class CBFQPFilter:
         denom = float(np.dot(a_w, a_w)) + 1e-6
         dq_fb = dq_nom + ((l_cbf[worst] - float(np.dot(a_w, dq_nom))) / denom) * a_w
         dq_fb = np.clip(dq_fb, -self.dq_max, self.dq_max)
-        return CBFResult(dq_fb, True, min_h, "fallback_projected")
+        out = CBFResult(dq_fb, True, min_h, "fallback_projected")
+        self._last_solve_mono = time.monotonic()
+        self._last_result = out
+        return out

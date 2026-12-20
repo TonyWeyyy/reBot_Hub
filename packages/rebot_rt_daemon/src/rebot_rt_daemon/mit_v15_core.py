@@ -461,9 +461,13 @@ class PinocchioDynamicsModel:
         dq_des: np.ndarray,
         ddq_des: np.ndarray,
         cfg: MITv15Config,
+        *,
+        enable_override: bool | None = None,
+        dyn_scale_override: float | None = None,
     ) -> np.ndarray:
         """Compute Stage-2 inertia/Coriolis + friction feedforward for TRAJ_TRACK within HARD_MAX_DYN_FF_TAU_NM."""
-        if not getattr(cfg, "traj_dyn_ff_enable", False):
+        enabled = bool(getattr(cfg, "traj_dyn_ff_enable", False)) if enable_override is None else bool(enable_override)
+        if not enabled:
             return np.zeros(6, dtype=np.float64)
         q_arr = np.asarray(q6, dtype=np.float64).reshape(6)
         dq_arr = np.asarray(dq_des, dtype=np.float64).reshape(6)
@@ -471,7 +475,8 @@ class PinocchioDynamicsModel:
         if not (np.all(np.isfinite(q_arr)) and np.all(np.isfinite(dq_arr)) and np.all(np.isfinite(ddq_arr))):
             return np.zeros(6, dtype=np.float64)
 
-        dyn_scale = min(max(0.0, float(getattr(cfg, "traj_dyn_ff_scale", 0.85))), 1.0)
+        raw_dyn_scale = float(getattr(cfg, "traj_dyn_ff_scale", 0.85)) if dyn_scale_override is None else float(dyn_scale_override)
+        dyn_scale = min(max(0.0, raw_dyn_scale), 1.0)
         fric_scale = min(max(0.0, float(getattr(cfg, "traj_fric_ff_scale", 0.35))), 0.60)
         tau_dyn = np.zeros(6, dtype=np.float64)
         if dyn_scale > 1e-6:

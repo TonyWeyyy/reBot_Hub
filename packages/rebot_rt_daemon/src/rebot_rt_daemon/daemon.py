@@ -2463,90 +2463,88 @@ class ReBotRTDaemon:
                     self._q_cmd = fb.q_act.copy()
                     self.gain_sched.sync_current(kp, kd)
             elif mode == ControlMode.TCP_PIVOT:
-                if True:
-                    piv_res = self.tcp_pivot.compute_step(
+                piv_res = self.tcp_pivot.compute_step(
+                    fb.q_act,
+                    fb.dq_act,
+                    fb.tau_act,
+                    float(fb.gripper_deg),
+                    kp_base=kp,
+                    kd_base=kd,
+                    ws_min_m=self.shield.ws_min,
+                    ws_max_m=self.shield.ws_max,
+                    ws_max_radius_m=float(self.robot_cfg.safety_shield.workspace_max_radius_m),
+                    table_z_m=float(self.robot_cfg.safety_shield.table_z_m),
+                    table_clearance_m=float(self.robot_cfg.safety_shield.table_clearance_m),
+                    thermal_scale=verdict.thermal_speed_scale,
+                    dt_s=dt_s,
+                    now_mono=now_mono,
+                )
+                if piv_res.guard_reason:
+                    self._pivot_last_guard_reason = piv_res.guard_reason
+                q_send = piv_res.q_send
+                dq_send = piv_res.dq_send
+                kp = piv_res.kp
+                kd = piv_res.kd
+                self._q_cmd = piv_res.q_cmd_kin.copy()
+                self._gripper_cmd_deg = self.ee_adapter.clamp_command(piv_res.gripper_cmd_deg)
+                self.gain_sched.sync_current(kp, kd)
+
+                raw_ddq = (dq_send - self._dq_prev_send) / max(dt_s, 1e-3)
+                alpha_ddq = dt_s / (0.025 + dt_s)
+                self._ddq_des_filt = np.clip(
+                    self._ddq_des_filt + alpha_ddq * (raw_ddq - self._ddq_des_filt),
+                    -6.0,
+                    6.0,
+                )
+                self._dq_prev_send = dq_send.copy()
+                piv_cfg = self.tcp_pivot.config
+                if piv_cfg.dyn_ff_enable and float(piv_cfg.dyn_ff_scale) > 1e-6:
+                    tau_ff = tau_ff + self.dyn.compute_traj_dynamic_ff(
                         fb.q_act,
-                        fb.dq_act,
-                        fb.tau_act,
-                        float(fb.gripper_deg),
-                        kp_base=kp,
-                        kd_base=kd,
-                        ws_min_m=self.shield.ws_min,
-                        ws_max_m=self.shield.ws_max,
-                        ws_max_radius_m=float(self.robot_cfg.safety_shield.workspace_max_radius_m),
-                        table_z_m=float(self.robot_cfg.safety_shield.table_z_m),
-                        table_clearance_m=float(self.robot_cfg.safety_shield.table_clearance_m),
-                        thermal_scale=verdict.thermal_speed_scale,
-                        dt_s=dt_s,
-                        now_mono=now_mono,
+                        dq_send,
+                        self._ddq_des_filt,
+                        self.robot_cfg.mit_v15,
+                        enable_override=True,
+                        dyn_scale_override=min(1.0, float(piv_cfg.dyn_ff_scale)),
                     )
-                    if piv_res.guard_reason:
-                        self._pivot_last_guard_reason = piv_res.guard_reason
-                    q_send = piv_res.q_send
-                    dq_send = piv_res.dq_send
-                    kp = piv_res.kp
-                    kd = piv_res.kd
-                    self._q_cmd = piv_res.q_cmd_kin.copy()
-                    self._gripper_cmd_deg = self.ee_adapter.clamp_command(piv_res.gripper_cmd_deg)
-                    self.gain_sched.sync_current(kp, kd)
 
-                    raw_ddq = (dq_send - self._dq_prev_send) / max(dt_s, 1e-3)
-                    alpha_ddq = dt_s / (0.025 + dt_s)
-                    self._ddq_des_filt = np.clip(
-                        self._ddq_des_filt + alpha_ddq * (raw_ddq - self._ddq_des_filt),
-                        -6.0,
-                        6.0,
-                    )
-                    self._dq_prev_send = dq_send.copy()
-                    piv_cfg = self.tcp_pivot.config
-                    if piv_cfg.dyn_ff_enable and float(piv_cfg.dyn_ff_scale) > 1e-6:
-                        dyn_cfg = self.robot_cfg.mit_v15.model_copy(
-                            update={
-                                "traj_dyn_ff_enable": True,
-                                "traj_dyn_ff_scale": min(1.0, float(piv_cfg.dyn_ff_scale)),
-                            }
-                        )
-                        tau_ff = tau_ff + self.dyn.compute_traj_dynamic_ff(
-                            fb.q_act, dq_send, self._ddq_des_filt, dyn_cfg
-                        )
+                tel_p = piv_res.telemetry
+                act_mm = float(tel_p.actual_pos_err_norm_m) * 1000.0
+                cmd_mm = float(tel_p.cmd_pos_err_norm_m) * 1000.0
+                self._pivot_perf_act_err_max_mm = max(self._pivot_perf_act_err_max_mm, act_mm)
+                self._pivot_perf_cmd_err_max_mm = max(self._pivot_perf_cmd_err_max_mm, cmd_mm)
+                self._pivot_perf_act_err_samples.append(act_mm)
+                self._pivot_perf_vel_scale_min = min(self._pivot_perf_vel_scale_min, float(tel_p.vel_scale))
+                self._pivot_perf_dq_max_rad_s = max(
+                    self._pivot_perf_dq_max_rad_s, float(np.max(np.abs(fb.dq_act[:6])))
+                )
+                self._pivot_perf_tau_max_nm = max(
+                    self._pivot_perf_tau_max_nm, float(np.max(np.abs(fb.tau_act[:6])))
+                )
+                if tel_p.saturated:
+                    self._pivot_perf_sat_ticks += 1
 
-                    tel_p = piv_res.telemetry
-                    act_mm = float(tel_p.actual_pos_err_norm_m) * 1000.0
-                    cmd_mm = float(tel_p.cmd_pos_err_norm_m) * 1000.0
-                    self._pivot_perf_act_err_max_mm = max(self._pivot_perf_act_err_max_mm, act_mm)
-                    self._pivot_perf_cmd_err_max_mm = max(self._pivot_perf_cmd_err_max_mm, cmd_mm)
-                    self._pivot_perf_act_err_samples.append(act_mm)
-                    self._pivot_perf_vel_scale_min = min(self._pivot_perf_vel_scale_min, float(tel_p.vel_scale))
-                    self._pivot_perf_dq_max_rad_s = max(
-                        self._pivot_perf_dq_max_rad_s, float(np.max(np.abs(fb.dq_act[:6])))
+                if piv_res.finished_stop:
+                    with self._state_lock:
+                        self._lease = LeaseInfo(robot_id=self.robot_id)
+                        self._mode = ControlMode.HOLD_GRAVITY
+                        mode = ControlMode.HOLD_GRAVITY
+                        self._q_cmd = piv_res.q_cmd_kin.copy()
+                        self._dq_prev_send[:] = 0.0
+                        self.tcp_pivot.reset()
+                    dq_send[:] = 0.0
+                    log_hub_event(
+                        "rt_daemon",
+                        "tcp_pivot_stop_settled",
+                        level="INFO",
+                        summary=f"TCP_PIVOT returned to anchor and entered HOLD_GRAVITY (act_err_max={tel_p.actual_err_max_mm:.2f}mm, p95={tel_p.actual_err_p95_mm:.2f}mm)",
+                        data={
+                            "actual_err_max_mm": tel_p.actual_err_max_mm,
+                            "actual_err_p95_mm": tel_p.actual_err_p95_mm,
+                            "cmd_err_max_mm": tel_p.cmd_err_max_mm,
+                            "trace_file": tel_p.trace_file,
+                        },
                     )
-                    self._pivot_perf_tau_max_nm = max(
-                        self._pivot_perf_tau_max_nm, float(np.max(np.abs(fb.tau_act[:6])))
-                    )
-                    if tel_p.saturated:
-                        self._pivot_perf_sat_ticks += 1
-
-                    if piv_res.finished_stop:
-                        with self._state_lock:
-                            self._lease = LeaseInfo(robot_id=self.robot_id)
-                            self._mode = ControlMode.HOLD_GRAVITY
-                            mode = ControlMode.HOLD_GRAVITY
-                            self._q_cmd = piv_res.q_cmd_kin.copy()
-                            self._dq_prev_send[:] = 0.0
-                            self.tcp_pivot.reset()
-                        dq_send[:] = 0.0
-                        log_hub_event(
-                            "rt_daemon",
-                            "tcp_pivot_stop_settled",
-                            level="INFO",
-                            summary=f"TCP_PIVOT returned to anchor and entered HOLD_GRAVITY (act_err_max={tel_p.actual_err_max_mm:.2f}mm, p95={tel_p.actual_err_p95_mm:.2f}mm)",
-                            data={
-                                "actual_err_max_mm": tel_p.actual_err_max_mm,
-                                "actual_err_p95_mm": tel_p.actual_err_p95_mm,
-                                "cmd_err_max_mm": tel_p.cmd_err_max_mm,
-                                "trace_file": tel_p.trace_file,
-                            },
-                        )
             elif mode == ControlMode.GMO_OSC and cmd_valid and shm_cmd is not None:
                 ws_lo = np.array(
                     [

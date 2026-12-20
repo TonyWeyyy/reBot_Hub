@@ -329,3 +329,40 @@ def test_palm_physical_extrinsic_matches_current_wrist(profile,monkeypatch):
     T = _physical_wrist_transform(profile,"wrist_rgbd",backend)
     assert T.shape == (4,4) and np.isfinite(T).all()
     assert np.linalg.norm(T[:3,3]) > 0
+
+
+def test_v15_preview_rollback_and_velocity_vector_and_gemini2_recovery(profile, twin):
+    s = twin
+    assert action(s, "sync")["ok"]
+    q_before = s._q_des_rad.copy()
+    bad_q = q_before.copy()
+    bad_q[0] = 9.0
+    assert not action(s, "preview", payload={"q_des_rad": bad_q.tolist()})["ok"]
+    np.testing.assert_allclose(s._q_des_rad, q_before)
+
+    # Non-no-op clip in direct update_command
+    s.update_command(q_des_rad=[9.0] * 6)
+    assert float(np.max(np.abs(s._q_des_rad))) < 8.0
+
+    # 6-vector velocity reversal produces smooth braking without sign flip jump
+    assert action(s, "sync")["ok"]
+    assert action(s, "start", live=True)["ok"]
+    s.operator.tick(s.bridge.read_joint_state())  # Tick 1 arms with active lease
+    s.operator.vel[:] = 0.4
+    s.operator.sent = q_before.copy()
+    s.operator.grip = float(s._gripper_des_deg)
+    s._q_des_rad = q_before.copy()
+    s._q_des_rad[0] -= 0.2
+    s.operator.last_tick = time.monotonic() - 0.02
+    s.operator.deadline = time.monotonic() + 1.0
+    s.operator.tick(s.bridge.read_joint_state())
+    assert s.operator.vel[0] < 0.4 and s.operator.vel[0] > 0.0
+
+    # Gemini 2 set_palm_mode clears _restoring even when restore throws
+    cfg = profile.cameras[0]
+    drv = Gemini2CameraDriver(cfg)
+    drv._restore_mode = (NS(set_depth_work_mode=Mock(side_effect=RuntimeError("boom")), get_depth_work_mode=lambda: NS(name="Other")), NS(name="Dense"))
+    drv.palm_fast = True
+    with pytest.raises(RuntimeError, match="boom"):
+        drv.set_palm_mode(False)
+    assert drv._restoring is False and drv.palm_fast is False

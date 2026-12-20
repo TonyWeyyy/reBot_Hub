@@ -241,3 +241,62 @@ def test_no_reset_while_outer_edge_or_stopping_distance_unsafe(profile, tmp_path
     finally:
         rt.backend.disable(force=True)
         rt.stop()
+
+
+def test_tiered_disable_and_v13_held_clear_and_m6_snap(profile, tmp_path, monkeypatch):
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
+    rt = ReBotRTDaemon(profile, backend_override="mock", socket_path=tmp_path / "tiered.sock",
+                       enable_keyboard_evdev=False)
+    rt.backend.connect()
+    try:
+        # 1. Near-zero E-Stop allows direct disable without confirmation
+        rt.enable_motors()
+        rt._v13_held = "L4_standard"
+        rt.trigger_estop("test_estop")
+        assert rt._v13_held == ""
+        rt.backend.q[:] = 0.02
+        st = rt.disable_motors()
+        assert not st.motors_enabled and st.active_mode == ControlMode.STANDBY_ZERO
+
+        # 2. Elevated E-Stop requires explicit viscous-brake confirmation
+        rt.clear_estop()
+        rt.enable_motors()
+        rt.backend.q[:] = [0.0, 0.45, 0.50, 0.0, 0.0, 0.0]
+        rt.trigger_estop("elevated_estop")
+        with pytest.raises(RuntimeError, match="viscous_disable_confirm_required"):
+            rt.disable_motors()
+        assert rt.backend.enabled
+        st2 = rt.disable_motors(confirm_viscous_disable=True)
+        assert not st2.motors_enabled and st2.active_mode == ControlMode.STANDBY_ZERO
+
+        # 3. M6 latch snaps _q_cmd to q_act and resets active TCP_PIVOT
+        rt.clear_estop()
+        rt.enable_motors()
+        rt.acquire_lease("tcp_pivot_test", ControlMode.TCP_PIVOT)
+        rt.backend.q[:] = [0.1, 0.3, 0.2, 0.0, 0.0, 0.0]
+        rt._q_cmd[:] = [0.8, 0.3, 0.2, 0.0, 0.0, 0.0]
+        rt.supervisor.latched = True
+        rt.supervisor.reason = "test_track_err"
+        rt._control_step(0.005)
+        np.testing.assert_allclose(rt._q_cmd, [0.1, 0.3, 0.2, 0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(rt._q_cmd, rt.backend.q, atol=1e-4)
+        assert rt._mode == ControlMode.HOLD_GRAVITY
+    finally:
+        rt.backend.disable(force=True)
+        rt.stop()
+
+
+def test_cbf_qp_no_osqp_deprecation_warning():
+    import warnings
+    from rebot_contracts import ObstacleField, ObstacleSphere
+    from rebot_rt_daemon.cbf_qp import CBFQPFilter
+
+    filt = CBFQPFilter(enabled=True)
+    obs = ObstacleField(spheres=[ObstacleSphere(id="s1", center_m=(0.25, 0.0, 0.2), radius_m=0.08)])
+    J = np.zeros((6, 6))
+    J[:3, :3] = np.eye(3)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", PendingDeprecationWarning)
+        res = filt.filter_velocity(np.array([0.8, 0.0, 0.0, 0.0, 0.0, 0.0]), np.array([0.15, 0.0, 0.2]), J, obs)
+        assert res.solver_status in ("osqp_projected", "fallback_projected", "nominal_safe")
+    assert not [w for w in caught if issubclass(w.category, PendingDeprecationWarning)]

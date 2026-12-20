@@ -300,8 +300,9 @@ def init_hub_logging(
         )
         lvl = _parse_level(level)
 
+        main_log_name = "rt_daemon.log" if component == "rt_daemon" else "hub.log"
         hub_handler = logging.handlers.RotatingFileHandler(
-            session_dir / "hub.log",
+            session_dir / main_log_name,
             maxBytes=_DEFAULT_MAX_BYTES,
             backupCount=_DEFAULT_BACKUP_COUNT,
             encoding="utf-8",
@@ -424,9 +425,14 @@ def log_hub_event(
     line = json.dumps(rec, ensure_ascii=False) + "\n"
     ev_path = session_dir / "events.jsonl"
     try:
+        import fcntl
         with _LOCK:
             with ev_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    fh.write(line)
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     except OSError:
         pass
 

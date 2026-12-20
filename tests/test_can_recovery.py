@@ -270,3 +270,34 @@ def test_usb_warning_needs_driver_evidence(arm, monkeypatch):
     status = arm.service.status_payload()["can_setup"]
     assert "USB-CAN" in status["usb_warning"]
     assert status["connected"] and not status["feedback"]
+
+
+def test_feedback_watch_burst_drain_and_ntp_fallback(monkeypatch):
+    watch = feedback_watch.FeedbackWatch.__new__(feedback_watch.FeedbackWatch)
+    watch.rx = dict.fromkeys(range(1, 8), 0.)
+    watch._mono_rx = dict.fromkeys(range(1, 8), 0.)
+    watch.not_before = 100.0
+    watch._mono_not_before = 10.0
+    monkeypatch.setattr(feedback_watch, "time", SimpleNamespace(time=lambda: 100.005, monotonic=lambda: 10.005))
+
+    def packet(mid, sec, ns):
+        return (
+            struct.pack("=IB3x8x", 0x820000FD | mid << 8, 8),
+            [(feedback_watch.socket.SOL_SOCKET, 35, struct.pack("=qq", sec, ns))],
+            0,
+            None,
+        )
+
+    # Burst > 512 frames without BlockingIOError must still succeed using latest timestamps.
+    burst = [packet(((i % 7) + 1), 100, 1_000_000) for i in range(520)]
+    watch.sock = Mock()
+    watch.sock.recvmsg.side_effect = burst
+    assert watch.recent()
+
+    # Simulated backward CLOCK_REALTIME (NTP step): wall clock is behind packet ts, monotonic is fresh.
+    monkeypatch.setattr(feedback_watch, "time", SimpleNamespace(time=lambda: 99.900, monotonic=lambda: 10.015))
+    assert len(watch.fresh_ids()) == 7
+
+    # Once monotonic also expires past 20 ms, fresh_ids drops to empty.
+    monkeypatch.setattr(feedback_watch, "time", SimpleNamespace(time=lambda: 99.900, monotonic=lambda: 10.030))
+    assert len(watch.fresh_ids()) == 0

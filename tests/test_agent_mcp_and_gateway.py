@@ -337,3 +337,44 @@ def test_gripper_mark_zero_drift_tolerance_and_rt_daemon_clean_cli(tmp_path: Pat
     )
     assert proc.returncode == 0
     assert "RuntimeWarning" not in proc.stderr
+
+
+def test_gateway_security_qr_ws_voice_and_disable_409(tmp_path: Path) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    tag = uuid.uuid4().hex[:6]
+    gw_ctx = ReBotGatewayContext(
+        _profile_path(),
+        backend="mock",
+        mock_sensors=True,
+        embedded=True,
+        enable_evdev=False,
+        recordings_dir=tmp_path / "mcap",
+        shm_prefix=f"test_sec_{tag}",
+        socket_path=tmp_path / f"rt_sec_{tag}.sock",
+    )
+    gw_ctx.auth_enforced = True
+    gw_ctx.start()
+    try:
+        app = create_gateway_app(gw_ctx)
+        client = TestClient(app)
+
+        # /api/pairing/qr refuses simulated remote client
+        assert client.get("/api/pairing/qr", headers={"x-rebot-simulate-remote": "1"}).status_code == 403
+        assert client.get("/api/pairing/qr").status_code == 200
+
+        # ws_voice uses ctx.pairing_token (no AttributeError crash)
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/voice?token=wrong"):
+                pass
+
+        # /api/robot/disable returns HTTP 409 (not 500) on elevated E-Stop without confirm_viscous_disable
+        assert client.post("/api/robot/enable").status_code == 200
+        gw_ctx.bridge.rt_daemon.backend.q[:] = [0.0, 0.45, 0.50, 0.0, 0.0, 0.0]
+        assert client.post("/api/robot/estop").status_code == 200
+        r_dis = client.post("/api/robot/disable")
+        assert r_dis.status_code == 409 and "viscous_disable_confirm_required" in r_dis.text
+        r_ok = client.post("/api/robot/disable", json={"confirm_viscous_disable": True})
+        assert r_ok.status_code == 200 and r_ok.json()["safety"]["motors_enabled"] is False
+    finally:
+        gw_ctx.stop()
