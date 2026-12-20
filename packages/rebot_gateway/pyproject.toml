@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-gateway"
+version = "0.1.0"
+description = "L3 FastAPI gateway for ReBot Hub (REST, WS telemetry, SSE agent chat, 4-stream MJPEG, Control Lease, QR pairing)"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "python-multipart>=0.0.12",
+    "opencv-python-headless>=4.9",
+    "numpy>=1.26,<3.0",
+    "rebot-contracts>=0.1.0",
+    "rebot-core>=0.1.0",
+    "rebot-agent>=0.1.0",
+    "rebot-urdf-studio>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

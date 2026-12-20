@@ -1,0 +1,7 @@
+bundle_id: "grasp"
+version: "0.1.0"
+entrypoint: "rebot_grasp_plugins:register_plugins"
+plugins:
+  - grasp.plan_candidates
+  - grasp.execute_pick
+  - grasp.execute_place

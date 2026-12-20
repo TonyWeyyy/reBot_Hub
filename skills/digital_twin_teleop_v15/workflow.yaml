@@ -1,0 +1,23 @@
+graph_id: "skill_digital_twin_teleop_v15"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_STEP"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.45
+nodes:
+  - id: "sync_scene"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+    next: "open_twin_v15"
+  - id: "open_twin_v15"
+    kind: "action"
+    plugin: "teleop.digital_twin_v15"
+    params:
+      action: "open"
+      mode: "JOINT"
+      max_speed_deg_s: 25.0
+      udp_bridge: false

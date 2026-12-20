@@ -1,0 +1,1409 @@
+import React, { useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  Crosshair,
+  GitBranch,
+  Hand,
+  Loader2,
+  Play,
+  Plus,
+  RotateCcw,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  Wrench,
+  X,
+} from "lucide-react";
+import type {
+  DetectedObject,
+  ExecutionMode,
+  GraspActionMode,
+  GraspAlgorithm,
+  GravityCompTestStatus,
+  HandEyeMode,
+  HandEyeSessionState,
+  UICardSchema,
+  VisionGraspSessionState,
+  VisionGraspSpeed,
+} from "@rebot/protocol-sdk";
+
+export interface CardLiveTelemetry {
+  gripperDeg?: number;
+  jointsDeg?: number[];
+  totalForceAdc?: number;
+  freeTeachActive?: boolean;
+  motorsEnabled?: boolean;
+  executionMode?: ExecutionMode;
+  isRealBackend?: boolean;
+  gravityComp?: GravityCompTestStatus;
+  handeyeSession?: HandEyeSessionState;
+  visionGraspSession?: VisionGraspSessionState;
+  detectedObjects?: DetectedObject[];
+  tactileOnline?: boolean;
+}
+
+export interface CardInlineStatus {
+  tone: "ok" | "warn" | "danger" | "info";
+  text: string;
+  busy?: boolean;
+}
+
+export interface VisionGraspConfigPatch {
+  conf_threshold?: number;
+  grasp_algorithm?: GraspAlgorithm;
+  use_sidecup?: boolean;
+  action_mode?: GraspActionMode;
+  motion_speed?: VisionGraspSpeed;
+  selected_target?: string;
+  destination?: string;
+  classes?: string[];
+  add_classes?: string[];
+  remove_classes?: string[];
+  rename_class?: { old: string; new: string };
+  reset_classes?: boolean;
+  trigger_redetect?: boolean;
+}
+
+interface ServerDrivenCardProps {
+  card: UICardSchema;
+  onAction: (action: string, card: UICardSchema) => void;
+  liveTelemetry?: CardLiveTelemetry;
+  inlineStatus?: CardInlineStatus;
+  onGripperJogTarget?: (targetDeg: number, card: UICardSchema) => void;
+  onGripperJogDelta?: (deltaDeg: number, card: UICardSchema) => void;
+  onGravityTune?: (jointIndex: number, delta: number, card: UICardSchema) => void;
+  onHandEyeConfigChange?: (
+    patch: {
+      mode?: HandEyeMode;
+      cam_id?: string;
+      workflow_mode?: "manual" | "auto";
+      marker_size_m?: number;
+      aruco_dict?: string;
+    },
+    card: UICardSchema
+  ) => void;
+  onHandEyeDeleteOutlier?: (sampleIdx: number, card: UICardSchema) => void;
+  onHandEyeForceSave?: (card: UICardSchema) => void;
+  onVisionGraspConfigChange?: (patch: VisionGraspConfigPatch, card: UICardSchema) => void;
+}
+
+const RISK_STYLE: Record<string, string> = {
+  L0_READONLY: "rb-pill",
+  L1_SIM_OR_FILTER: "rb-pill rb-pill-ok",
+  L2_REAL_MOTION: "rb-pill rb-pill-warn",
+  L3_CONTACT_OR_CALIB: "rb-pill rb-pill-danger",
+};
+
+const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" | "danger" }> = {
+  approve_run: { label: "批准执行", kind: "primary" },
+  approve_run_real: { label: "启动真机跟随", kind: "primary" },
+  approve_run_sim: { label: "3D 孪生预演", kind: "ghost" },
+  switch_palm_real: { label: "切至真机跟随", kind: "primary" },
+  approve_step: { label: "放行当前步", kind: "primary" },
+  resume_all: { label: "全部继续", kind: "primary" },
+  edit_in_graph: { label: "在任务图编辑", kind: "ghost" },
+  open_calibration: { label: "前往标定中心", kind: "primary" },
+  home_enter_free_teach: { label: "进入自由拖动", kind: "ghost" },
+  home_save_current: { label: "保存当前为 HOME", kind: "primary" },
+  home_exit_free_teach: { label: "退出自由拖动", kind: "ghost" },
+  home_move_test: { label: "测试移动到 HOME", kind: "ghost" },
+  gripper_jog_close: { label: "微调闭合 -10°", kind: "ghost" },
+  gripper_jog_open: { label: "微调张开 +10°", kind: "ghost" },
+  gripper_mark_closed: { label: "记录闭合位", kind: "ghost" },
+  gripper_mark_open: { label: "记录张开位", kind: "ghost" },
+  gripper_save_range: { label: "保存夹爪开合", kind: "primary" },
+  gripper_test_close: { label: "测试闭合", kind: "ghost" },
+  gripper_test_open: { label: "测试张开", kind: "ghost" },
+  handeye_start_auto: { label: "一键自动多视角标定", kind: "primary" },
+  handeye_enter_free_teach: { label: "开启重力补偿自由拖动", kind: "primary" },
+  handeye_capture_sample: { label: "采集当前样本 (Space)", kind: "primary" },
+  handeye_solve: { label: "求解并评判标定", kind: "primary" },
+  handeye_clear_samples: { label: "清空样本", kind: "danger" },
+  handeye_exit_free_teach: { label: "锁定当前位置", kind: "danger" },
+  stop_palm_follow: { label: "停止手掌追踪", kind: "danger" },
+  stop_twin_teleop: { label: "退出数字孪生控制", kind: "danger" },
+  pause_tcp_pivot: { label: "暂停/继续 (Space)", kind: "primary" },
+  stop_tcp_pivot: { label: "停止并回正 (Esc)", kind: "danger" },
+  stop_teleop: { label: "停止追踪 / 遥操", kind: "danger" },
+  abort_graph: { label: "中止执行", kind: "danger" },
+  grav_enter_comp: { label: "开启重力补偿", kind: "primary" },
+  grav_exit_lock: { label: "锁定当前位置 (Space)", kind: "danger" },
+  grav_save_scale: { label: "保存当前系数", kind: "primary" },
+  grav_reset_scale: { label: "还原已保存系数", kind: "ghost" },
+  open_gravity_comp_wizard: { label: "打开手动拖拽重力测试", kind: "primary" },
+  run_gravity_comp_test: { label: "5s 自动悬停自测", kind: "ghost" },
+  rerun_gravity_calib: { label: "重新重力/摩擦辨识", kind: "primary" },
+  rerun_graph_real: { label: "切至真机立即执行", kind: "primary" },
+  grasp_pose_enter_drag: { label: "开启自由拖动设定位姿", kind: "primary" },
+  grasp_pose_record_detect: { label: "锁定并记录位姿（自动识别）", kind: "primary" },
+  grasp_pose_cancel_drag: { label: "取消拖动并锁紧", kind: "danger" },
+  grasp_use_default_pose_detect: { label: "沿用默认位姿并识别", kind: "primary" },
+  grasp_move_observe_only: { label: "回到观测位姿", kind: "ghost" },
+  grasp_home_detect: { label: "回默认位姿并识别", kind: "primary" },
+  grasp_rehearse_twin: { label: "3D 孪生预演", kind: "ghost" },
+  grasp_execute_full: { label: "一键闭环（默认位姿→识别→抓取）", kind: "primary" },
+  grasp_execute_now: { label: "立即抓取选中目标", kind: "ghost" },
+  grasp_switch_real_auto: { label: "切至真机 Auto", kind: "primary" },
+  safe_home_now: { label: "L0 安全归零 HOME", kind: "ghost" },
+  cancel: { label: "取消", kind: "danger" },
+  reject: { label: "拒绝", kind: "danger" },
+};
+
+const GRIPPER_JOG_STEPS = [-30, -10, -2, 2, 10, 30] as const;
+
+const GRAVITY_TUNE_AXES: ReadonlyArray<{ index: number; label: string }> = [
+  { index: 1, label: "J2 肩俯仰" },
+  { index: 2, label: "J3 肘俯仰" },
+  { index: 3, label: "J4 腕俯仰" },
+];
+
+function formatReleaseMonitor(g: GravityCompTestStatus): string {
+  if (!g.active) return "待开启（锁定保位）";
+  if (g.release_state === "moving") return `手移中 (${g.max_dq_deg_s.toFixed(1)}°/s)`;
+  if (g.release_state === "holding_stable") return `✅ 稳定悬停 (漂移 ${g.release_drift_deg.toFixed(2)}°)`;
+  if (g.release_state === "drifting") {
+    return `⚠️ 检测到漂移 (${g.release_worst_joint || "J3"} ${g.release_drift_deg.toFixed(2)}°)`;
+  }
+  return `稳定中 (${g.release_drift_deg.toFixed(2)}°)`;
+}
+
+function parseNumericDeg(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const m = raw.match(/-?\d+(?:\.\d+)?/);
+    if (m) {
+      const n = Number(m[0]);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
+  card,
+  onAction,
+  liveTelemetry,
+  inlineStatus,
+  onGripperJogTarget,
+  onGripperJogDelta,
+  onGravityTune,
+  onHandEyeConfigChange,
+  onHandEyeDeleteOutlier,
+  onHandEyeForceSave,
+  onVisionGraspConfigChange,
+}) => {
+  const nodesField = card.fields.find((f) => f.name === "nodes")?.value;
+  const stepList = Array.isArray(nodesField) ? nodesField.map(String) : [];
+  const otherFields = card.fields.filter((f) => f.name !== "nodes");
+
+  const isGripperWizard =
+    card.card_type === "CalibrationWizardCard" &&
+    (card.card_id.startsWith("wizard_grip_") || card.actions.some((a) => a.startsWith("gripper_")));
+  const isHomeWizard =
+    card.card_type === "CalibrationWizardCard" &&
+    (card.card_id.startsWith("wizard_home_") || card.actions.some((a) => a.startsWith("home_")));
+  const isHandeyeConfirmWizard =
+    card.card_type === "CalibrationWizardCard" &&
+    (card.card_id.startsWith("wizard_he_cam_") || card.card_id.startsWith("wizard_he_mode_"));
+  const isHandeyeWizard =
+    card.card_type === "CalibrationWizardCard" &&
+    !isHandeyeConfirmWizard &&
+    (card.card_id.startsWith("wizard_he_") || card.actions.some((a) => a.startsWith("handeye_")));
+  const isGravityWizard =
+    card.card_type === "CalibrationWizardCard" &&
+    (card.card_id.startsWith("wizard_grav_") || card.actions.some((a) => a.startsWith("grav_")));
+  const isVisualGraspWizard =
+    card.card_type === "VisualGraspCard" || card.card_id.startsWith("wizard_grasp_");
+  const isPalmCard = card.fields.some(
+    (f) => (f.name === "skill" || f.name === "controller") && String(f.value).includes("palm")
+  );
+
+  const showGripperControls = Boolean(isGripperWizard && (onGripperJogTarget || onGripperJogDelta));
+  const showGravityControls = Boolean(isGravityWizard && onGravityTune);
+  const gravLive = liveTelemetry?.gravityComp;
+  const heLive = liveTelemetry?.handeyeSession;
+  const vgLive = liveTelemetry?.visionGraspSession;
+  const vgCfg = vgLive?.config;
+  const vgObjs = liveTelemetry?.detectedObjects ?? [];
+  const [vgThreshDraft, setVgThreshDraft] = useState<number | null>(null);
+  const [vgNewClass, setVgNewClass] = useState("");
+  const [vgRenamingClass, setVgRenamingClass] = useState<{ old: string; draft: string } | null>(null);
+  const [vgTargetDraft, setVgTargetDraft] = useState<string | null>(null);
+  const [vgDestDraft, setVgDestDraft] = useState<string | null>(null);
+  const vgStage = vgLive?.stage || "idle";
+  const vgActiveBusy =
+    vgStage === "moving_home" ||
+    vgStage === "moving_observe" ||
+    vgStage === "detecting" ||
+    vgStage === "planning" ||
+    vgStage === "executing";
+  const vgHasObsPose = Boolean(vgLive?.has_observation_pose || vgCfg?.has_observation_pose);
+  const vgDragActive = Boolean(vgLive?.pose_drag_active || vgStage === "teaching_pose");
+  const vgAtObserve = Boolean(vgLive?.at_observe_pose || vgLive?.at_home);
+  const vgLiveAnglesDeg =
+    Array.isArray(liveTelemetry?.jointsDeg) && liveTelemetry.jointsDeg.length === 6
+      ? liveTelemetry.jointsDeg
+      : Array.isArray(vgLive?.current_q_deg)
+      ? vgLive.current_q_deg
+      : [];
+  const vgSavedObsDeg =
+    Array.isArray(vgLive?.observation_pose_deg) && vgLive.observation_pose_deg.length === 6
+      ? vgLive.observation_pose_deg
+      : Array.isArray(vgCfg?.observation_pose_deg)
+      ? vgCfg.observation_pose_deg
+      : [];
+  const vgThreshVal = vgThreshDraft ?? vgCfg?.conf_threshold ?? 0.25;
+  const vgAlgVal: GraspAlgorithm = vgCfg?.grasp_algorithm || "obb";
+  const vgSidecup = Boolean(vgCfg?.use_sidecup);
+  const vgActionMode: GraspActionMode = vgCfg?.action_mode || "pick_only";
+  const vgSpeedVal: VisionGraspSpeed = vgCfg?.motion_speed || "standard";
+  const vgClasses = vgCfg?.classes ?? [];
+  const vgTarget = vgCfg?.selected_target ?? "";
+  const vgTargetInputVal = vgTargetDraft ?? vgTarget;
+  const vgDestVal = vgDestDraft ?? vgCfg?.destination ?? "";
+  const heMode: HandEyeMode =
+    heLive?.mode ||
+    (String(otherFields.find((f) => f.name.includes("模式"))?.value ?? "").includes("eye_to_hand")
+      ? "eye_to_hand"
+      : "eye_in_hand");
+  const heCamId =
+    heLive?.cam_id ||
+    (String(otherFields.find((f) => f.name.includes("相机"))?.value ?? "").includes("side_rgb")
+      ? "side_rgb"
+      : String(otherFields.find((f) => f.name.includes("相机"))?.value ?? "").includes("front_rgb")
+      ? "front_rgb"
+      : heMode === "eye_to_hand"
+      ? "front_rgb"
+      : "wrist_rgbd");
+  const heWorkflowMode: "manual" | "auto" =
+    heLive?.workflow_mode ||
+    (String(otherFields.find((f) => f.name.includes("标定方式"))?.value ?? "").includes("auto") ? "auto" : "manual");
+  const heDragActive = Boolean(heLive?.drag_active);
+  const heAutoRunning = Boolean(heLive?.auto_running);
+  const heMarkerMm = Math.round((heLive?.marker_size_m ?? 0.05) * 1000);
+  const heDict = heLive?.aruco_dict || "DICT_4X4_50";
+  const fieldGripDeg = parseNumericDeg(otherFields.find((f) => f.name.includes("当前 J7"))?.value);
+  const liveGripDeg =
+    typeof liveTelemetry?.gripperDeg === "number" && Number.isFinite(liveTelemetry.gripperDeg)
+      ? liveTelemetry.gripperDeg
+      : (fieldGripDeg ?? 0);
+
+  const [dragDeg, setDragDeg] = useState<number | null>(null);
+  const draggingRef = useRef(false);
+  const sliderValue = dragDeg ?? Math.round(Math.min(320, Math.max(0, liveGripDeg)));
+  const isBusy = Boolean(inlineStatus?.busy);
+
+  const commitSliderTarget = (valOverride?: number) => {
+    draggingRef.current = false;
+    const tgt = valOverride ?? dragDeg;
+    setDragDeg(null);
+    if (tgt !== null && onGripperJogTarget) {
+      onGripperJogTarget(Math.min(320, Math.max(0, tgt)), card);
+    }
+  };
+
+  const visibleActions = React.useMemo(() => {
+    let list = showGripperControls && onGripperJogDelta
+      ? card.actions.filter((act) => act !== "gripper_jog_close" && act !== "gripper_jog_open")
+      : card.actions;
+    if (isHandeyeWizard) {
+      if (heWorkflowMode === "auto") {
+        list = list.filter(
+          (act) =>
+            act !== "handeye_enter_free_teach" &&
+            act !== "handeye_exit_free_teach" &&
+            act !== "handeye_capture_sample"
+        );
+      } else {
+        list = list.filter((act) => {
+          if (act === "handeye_start_auto") return false;
+          if (act === "handeye_enter_free_teach" && heDragActive) return false;
+          if (act === "handeye_exit_free_teach" && !heDragActive) return false;
+          return true;
+        });
+      }
+    }
+    return list;
+  }, [card.actions, showGripperControls, onGripperJogDelta, isHandeyeWizard, heWorkflowMode, heDragActive]);
+
+  return (
+    <div className={`rb-sdui-card ${isVisualGraspWizard ? "rb-vg-card" : ""} ${isBusy || vgActiveBusy ? "is-busy" : ""}`}>
+      {(isBusy || vgActiveBusy) && <div className="rb-card-beam" aria-hidden="true" />}
+      <div className="rb-sdui-header">
+        <span className="rb-sdui-title">
+          {card.card_type === "VisualGraspCard" ? (
+            <Crosshair size={14} className="rb-text-accent" style={{ flexShrink: 0 }} />
+          ) : card.card_type === "CalibrationWizardCard" ? (
+            <Wrench size={13} className="rb-text-warn" style={{ flexShrink: 0 }} />
+          ) : card.card_type === "ErrorReplanCard" ? (
+            <ShieldAlert size={13} className="rb-text-danger" style={{ flexShrink: 0 }} />
+          ) : card.card_type === "ResultSummaryCard" ? (
+            card.title.includes("未") || card.title.includes("超限") || card.title.includes("失败") || card.title.includes("预演") ? (
+              <AlertTriangle size={13} className="rb-text-warn" style={{ flexShrink: 0 }} />
+            ) : (
+              <Check size={13} className="rb-text-ok" style={{ flexShrink: 0 }} />
+            )
+          ) : (
+            <Sparkles size={13} className="rb-text-accent" style={{ flexShrink: 0 }} />
+          )}
+          <span>{card.title}</span>
+        </span>
+        <span className={RISK_STYLE[card.risk_tier] || "rb-pill"}>{card.risk_tier.replace(/_/g, " ")}</span>
+      </div>
+
+      {card.summary && <p className="rb-sdui-summary">{card.summary}</p>}
+
+      {stepList.length > 0 && (
+        <div className="rb-step-chain">
+          {stepList.map((raw, idx) => {
+            const [stepId, pluginName] = raw.split(":");
+            return (
+              <React.Fragment key={`${raw}_${idx}`}>
+                <span className="rb-step-pill" title={pluginName || stepId}>
+                  <span className="rb-mono">{stepId}</span>
+                </span>
+                {idx < stepList.length - 1 && <ArrowRight size={10} className="rb-muted" />}
+              </React.Fragment>
+            );
+          })}
+        </div>
+      )}
+
+      {otherFields.length > 0 && (
+        <div className="rb-sdui-kv-grid rb-mono">
+          {otherFields.map((f) => {
+            let valStr = typeof f.value === "string" ? f.value : JSON.stringify(f.value);
+            if (isGripperWizard && liveTelemetry) {
+              if (
+                f.name.includes("当前 J7") &&
+                typeof liveTelemetry.gripperDeg === "number" &&
+                Number.isFinite(liveTelemetry.gripperDeg)
+              ) {
+                valStr = `${liveTelemetry.gripperDeg.toFixed(1)}°`;
+              } else if (
+                f.name.includes("触觉合力") &&
+                typeof liveTelemetry.totalForceAdc === "number" &&
+                Number.isFinite(liveTelemetry.totalForceAdc)
+              ) {
+                valStr = `${liveTelemetry.totalForceAdc.toFixed(1)} ADC`;
+              }
+            } else if (isHomeWizard && liveTelemetry) {
+              if (f.name.includes("当前实机角度") && Array.isArray(liveTelemetry.jointsDeg) && liveTelemetry.jointsDeg.length === 6) {
+                valStr = `[${liveTelemetry.jointsDeg.map((v) => v.toFixed(1)).join(", ")}]`;
+              } else if (f.name === "自由拖动" && typeof liveTelemetry.freeTeachActive === "boolean") {
+                valStr = liveTelemetry.freeTeachActive ? "ON · 95% 重力补偿" : "OFF";
+              }
+            } else if (isHandeyeWizard && liveTelemetry) {
+              if (f.name === "自由拖动") {
+                valStr = heDragActive ? "ON · 纯重力补偿 (按 Space 采帧)" : "OFF";
+              } else if (f.name.includes("模式") && heLive?.mode) {
+                valStr = heLive.mode === "eye_to_hand" ? "eye_to_hand (眼在手外)" : "eye_in_hand (眼在手上)";
+              } else if (f.name.includes("标定方式") && heLive?.workflow_mode) {
+                valStr = heLive.workflow_mode === "auto" ? "auto (自动多视角)" : "manual (手动重力拖动)";
+              } else if (f.name.includes("标定板参数") && heLive) {
+                valStr = `${heDict} · ${heMarkerMm} mm`;
+              } else if (f.name.includes("已采 / 有效样本") && heLive) {
+                valStr = `${heLive.sample_count} / 有效 ${heLive.valid_count} (至少需 4 组，推荐 6~8 组)`;
+              }
+            } else if (isGravityWizard) {
+              if (f.name === "测试状态" && gravLive) {
+                valStr = gravLive.active ? "开启中 · 零刚度重力补偿 (按 Space 锁定)" : "待机 · 高刚度保位 (按 Space 开启)";
+              } else if (f.name.includes("当前补偿系数") && gravLive && Array.isArray(gravLive.gravity_ff_scale)) {
+                const s234 = gravLive.gravity_ff_scale.slice(1, 4).map((v) => v.toFixed(3)).join(", ");
+                valStr = `[${s234}]${gravLive.has_unsaved_changes ? " · 未保存" : ""}`;
+              } else if (f.name.includes("当前实机角度") && Array.isArray(liveTelemetry?.jointsDeg) && liveTelemetry.jointsDeg.length === 6) {
+                valStr = `[${liveTelemetry.jointsDeg.map((v) => v.toFixed(1)).join(", ")}]`;
+              } else if (f.name === "松手漂移监测" && gravLive) {
+                valStr = formatReleaseMonitor(gravLive);
+              }
+            } else if (isVisualGraspWizard && vgLive && vgCfg) {
+              if (f.name === "观测位姿状态") {
+                valStr = vgDragActive
+                  ? "自由拖动中 · 请摆好位姿后记录"
+                  : vgHasObsPose
+                  ? vgAtObserve
+                    ? "默认观测位姿已就位"
+                    : "已记忆默认观测位姿"
+                  : "待设定（尚未记录）";
+              } else if (f.name === "默认观测位姿") {
+                valStr =
+                  vgHasObsPose && vgSavedObsDeg.length === 6
+                    ? `[${vgSavedObsDeg.map((v) => Number(v).toFixed(1) + "°").join(", ")}]`
+                    : "未设定（需先自由拖动记录）";
+              } else if (f.name === "抓取算法") {
+                valStr = vgAlgVal.toUpperCase() + (vgSidecup ? " + SideCup" : "");
+              } else if (f.name === "识别阈值") {
+                valStr = `${vgThreshVal.toFixed(2)} (${vgLive.detector_backend || "yoloe"})`;
+              } else if (f.name === "运动速度") {
+                const spMap: Record<VisionGraspSpeed, string> = {
+                  slow: "轻柔 (0.25 rad/s)",
+                  standard: "标准 (0.45 rad/s)",
+                  fast: "高效 (0.68 rad/s)",
+                  turbo: "敏捷 (0.90 rad/s)",
+                };
+                valStr = spMap[vgSpeedVal] || "标准 (0.45 rad/s)";
+              } else if (f.name === "抓取 / 放置") {
+                valStr =
+                  vgActionMode === "pick_and_place"
+                    ? `${vgTarget || "自动"} → ${vgDestVal || "tray"}`
+                    : `${vgTarget || "自动"}（仅抓取）`;
+              } else if (f.name === "识别类别数") {
+                valStr = `${vgClasses.length} 类`;
+              } else if (f.name === "任务模式") {
+                valStr = vgActionMode === "pick_and_place" ? `抓取并放置 (${vgDestVal || "tray"})` : "仅抓取抬起";
+              } else if (f.name === "触觉保护") {
+                valStr =
+                  vgLive.tactile_mode === "sen0705_closed_loop"
+                    ? "SEN0705 50Hz 闭环"
+                    : vgLive.tactile_mode === "motor_torque_fallback"
+                    ? "J7 限矩轻柔降级"
+                    : "仿真保护";
+              }
+            }
+            return (
+              <div key={f.name} className="rb-sdui-kv">
+                <span className="rb-sdui-k">{f.name}</span>
+                <span className="rb-sdui-v" title={valStr}>
+                  {valStr}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {showGripperControls && (
+        <div className="rb-grip-panel">
+          {onGripperJogTarget && (
+            <div className="rb-grip-slider-row">
+              <div className="rb-grip-slider-meta">
+                <span className="rb-grip-slider-label">
+                  <SlidersHorizontal size={11} />
+                  <span>目标行程定位</span>
+                </span>
+                <span className="rb-mono rb-grip-slider-val">
+                  {dragDeg !== null ? `松手定位至 ${sliderValue}°` : `实时 ${liveGripDeg.toFixed(1)}°`}
+                </span>
+              </div>
+              <input
+                type="range"
+                className="rb-grip-slider"
+                min={0}
+                max={320}
+                step={1}
+                disabled={isBusy}
+                value={sliderValue}
+                aria-label="夹爪目标角度"
+                onPointerDown={() => {
+                  draggingRef.current = true;
+                }}
+                onChange={(e) => {
+                  setDragDeg(Number(e.target.value));
+                }}
+                onPointerUp={() => commitSliderTarget()}
+                onMouseUp={() => commitSliderTarget()}
+                onTouchEnd={() => commitSliderTarget()}
+                onKeyUp={(e) => {
+                  if (
+                    e.key === "ArrowLeft" ||
+                    e.key === "ArrowRight" ||
+                    e.key === "ArrowUp" ||
+                    e.key === "ArrowDown" ||
+                    e.key === "Home" ||
+                    e.key === "End" ||
+                    e.key === "PageUp" ||
+                    e.key === "PageDown" ||
+                    e.key === "Enter"
+                  ) {
+                    commitSliderTarget(Number((e.currentTarget as HTMLInputElement).value));
+                  }
+                }}
+                onBlur={() => {
+                  if (dragDeg !== null) commitSliderTarget();
+                }}
+              />
+              <div className="rb-grip-scale rb-mono">
+                <span>0° (全闭)</span>
+                <span>160°</span>
+                <span>320° (全开)</span>
+              </div>
+            </div>
+          )}
+
+          {onGripperJogDelta && (
+            <div className="rb-grip-steps">
+              {GRIPPER_JOG_STEPS.map((delta) => (
+                <button
+                  key={delta}
+                  type="button"
+                  className="rb-mini-btn rb-grip-step-btn rb-mono"
+                  disabled={isBusy}
+                  onClick={() => onGripperJogDelta(delta, card)}
+                >
+                  {delta > 0 ? `+${delta}°` : `${delta}°`}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {showGravityControls && (
+        <div className="rb-grav-tune-panel">
+          <div className="rb-grip-slider-meta">
+            <span className="rb-grip-slider-label">
+              <SlidersHorizontal size={11} />
+              <span>J2 / J3 / J4 重力补偿系数实时微调</span>
+            </span>
+            <span className="rb-mono rb-grip-slider-val">
+              {gravLive?.has_unsaved_changes ? "已微调 · 待保存" : "已同步 Profile"}
+            </span>
+          </div>
+          {GRAVITY_TUNE_AXES.map((ax) => {
+            const val = gravLive?.gravity_ff_scale?.[ax.index];
+            return (
+              <div key={ax.index} className="rb-grav-tune-row">
+                <span className="rb-grav-axis-name">{ax.label}</span>
+                <span className="rb-mono rb-grav-axis-val">
+                  {typeof val === "number" ? val.toFixed(3) : "-"}
+                </span>
+                <div className="rb-grav-axis-btns">
+                  <button
+                    type="button"
+                    className="rb-mini-btn rb-mono"
+                    disabled={isBusy}
+                    onClick={() => onGravityTune?.(ax.index, -0.02, card)}
+                  >
+                    -0.02
+                  </button>
+                  <button
+                    type="button"
+                    className="rb-mini-btn rb-mono"
+                    disabled={isBusy}
+                    onClick={() => onGravityTune?.(ax.index, 0.02, card)}
+                  >
+                    +0.02
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          <div className="rb-grav-tune-hint">偏沉（下坠）点 +0.02 · 偏轻（上飘）点 -0.02 · 满意后点「保存当前系数」</div>
+        </div>
+      )}
+
+      {isHandeyeWizard && (
+        <div className="rb-he-card-config">
+          <div className="rb-he-card-row">
+            <div className="rb-segmented" style={{ flex: 1 }}>
+              <button
+                type="button"
+                className={`rb-seg-btn ${heMode === "eye_in_hand" ? "active" : ""}`}
+                style={{ flex: 1 }}
+                disabled={isBusy || heAutoRunning}
+                onClick={() => onHandEyeConfigChange?.({ mode: "eye_in_hand" }, card)}
+              >
+                眼在手上 (EIH)
+              </button>
+              <button
+                type="button"
+                className={`rb-seg-btn ${heMode === "eye_to_hand" ? "active" : ""}`}
+                style={{ flex: 1 }}
+                disabled={isBusy || heAutoRunning}
+                onClick={() => onHandEyeConfigChange?.({ mode: "eye_to_hand" }, card)}
+              >
+                眼在手外 (ETH)
+              </button>
+            </div>
+            <div className="rb-segmented" style={{ flex: 1 }}>
+              <button
+                type="button"
+                className={`rb-seg-btn ${heWorkflowMode === "manual" ? "active" : ""}`}
+                style={{ flex: 1 }}
+                disabled={isBusy || heAutoRunning}
+                onClick={() => onHandEyeConfigChange?.({ workflow_mode: "manual" }, card)}
+              >
+                手动重力拖动
+              </button>
+              <button
+                type="button"
+                className={`rb-seg-btn ${heWorkflowMode === "auto" ? "active" : ""}`}
+                style={{ flex: 1 }}
+                disabled={isBusy || heAutoRunning}
+                onClick={() => onHandEyeConfigChange?.({ workflow_mode: "auto" }, card)}
+              >
+                自动多视角
+              </button>
+            </div>
+          </div>
+
+          <div className="rb-he-card-row">
+            <select
+              className="rb-select"
+              style={{ flex: 1, fontSize: 11, padding: "3px 8px" }}
+              value={heCamId}
+              disabled={isBusy || heAutoRunning}
+              onChange={(e) => onHandEyeConfigChange?.({ cam_id: e.target.value }, card)}
+            >
+              {(heMode === "eye_in_hand"
+                ? [{ id: "wrist_rgbd", label: "腕部相机 (wrist_rgbd)" }]
+                : [
+                    { id: "front_rgb", label: "前置相机 (front_rgb)" },
+                    { id: "side_rgb", label: "侧视相机 (side_rgb)" },
+                  ]
+              ).map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <label className="rb-he-inline-input rb-mono">
+              <span>边长</span>
+              <input
+                type="number"
+                min={15}
+                max={200}
+                step={5}
+                value={heMarkerMm}
+                disabled={isBusy || heAutoRunning}
+                onChange={(e) => {
+                  const mm = Number(e.target.value);
+                  if (Number.isFinite(mm) && mm >= 15 && mm <= 200) {
+                    onHandEyeConfigChange?.({ marker_size_m: mm / 1000.0 }, card);
+                  }
+                }}
+              />
+              <span>mm</span>
+            </label>
+
+            <select
+              className="rb-select rb-mono"
+              style={{ fontSize: 11, padding: "3px 8px" }}
+              value={heDict}
+              disabled={isBusy || heAutoRunning}
+              onChange={(e) => onHandEyeConfigChange?.({ aruco_dict: e.target.value }, card)}
+            >
+              <option value="DICT_4X4_50">4x4_50</option>
+              <option value="DICT_5X5_50">5x5_50</option>
+              <option value="DICT_6X6_50">6x6_50</option>
+            </select>
+          </div>
+
+          <div className="rb-he-live-strip rb-mono">
+            <span className={`rb-he-dot ${heLive?.live_detection?.detected ? "is-live" : ""}`} />
+            <span style={{ flex: 1 }}>
+              {heLive?.live_detection?.detected
+                ? `ArUco ID=${heLive.live_detection.marker_id ?? 0} · Z=${(heLive.live_detection.distance_m ?? 0).toFixed(3)}m`
+                : "等待右侧实时画面检出 ArUco 标定板"}
+            </span>
+            <span>
+              样本 {heLive?.valid_count ?? 0}/{heLive?.sample_count ?? 0}
+            </span>
+          </div>
+
+          {heLive?.last_result?.evaluation && heLive.last_result.cam_id === heCamId && (
+            <div className="rb-he-card-verdict rb-mono">
+              <span>
+                评判: <b>{heLive.last_result.grade}</b> · 位置 {heLive.last_result.evaluation.pos_rmse_mm.toFixed(2)}mm · 旋转{" "}
+                {heLive.last_result.evaluation.rot_rmse_deg.toFixed(2)}° ·{" "}
+                {heLive.last_result.saved_to_shared ? "已存共享库" : "未覆盖共享库"}
+              </span>
+              {heLive.last_result.evaluation.worst_sample_idx !== null && (heLive.sample_count ?? 0) > 4 && (
+                <button
+                  type="button"
+                  className="rb-mini-btn"
+                  onClick={() => onHandEyeDeleteOutlier?.(heLive.last_result!.evaluation!.worst_sample_idx!, card)}
+                >
+                  剔除 #{heLive.last_result.evaluation.worst_sample_idx} 重算
+                </button>
+              )}
+              {heLive.last_result.grade === "FAIL" && !heLive.last_result.saved_to_shared && (
+                <button
+                  type="button"
+                  className="rb-mini-btn"
+                  onClick={() => onHandEyeForceSave?.(card)}
+                >
+                  强制保存
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {isVisualGraspWizard && (
+        <div className="rb-vg-panel">
+          {liveTelemetry?.isRealBackend && liveTelemetry?.executionMode === "REAL_DRY_RUN" && (
+            <div className="rb-vg-dryrun-banner">
+              <span>
+                <AlertTriangle size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                当前处于 <b>Dry-Run 影子预演</b>，机械臂不会实际运动（开启使能后将自动切真机 Auto）
+              </span>
+              <button
+                type="button"
+                className="rb-mini-btn rb-btn-primary"
+                onClick={() => onAction("grasp_switch_real_auto", card)}
+              >
+                切至真机 Auto
+              </button>
+            </div>
+          )}
+
+          {/* Dynamic 4-step pipeline stepper */}
+          <div className="rb-vg-stepper">
+            {[
+              {
+                key: "observe_pose",
+                label: "观测位姿",
+                active: vgStage === "teaching_pose" || vgStage === "moving_observe" || vgStage === "moving_home",
+                done: Boolean(
+                  vgHasObsPose &&
+                    !vgDragActive &&
+                    (vgAtObserve || vgStage === "detecting" || vgStage === "planning" || vgStage === "executing" || vgStage === "done")
+                ),
+              },
+              {
+                key: "detecting",
+                label: "YOLOE 识别",
+                active: vgStage === "detecting",
+                done: Boolean(
+                  (vgLive?.detections_count ?? vgObjs.length) > 0 &&
+                    (vgStage === "idle" || vgStage === "planning" || vgStage === "executing" || vgStage === "done")
+                ),
+              },
+              {
+                key: "planning",
+                label: "抓姿规划",
+                active: vgStage === "planning",
+                done: Boolean(
+                  (vgLive?.candidates_count ?? 0) > 0 && (vgStage === "idle" || vgStage === "executing" || vgStage === "done")
+                ),
+              },
+              {
+                key: "executing",
+                label: "安全抓取",
+                active: vgStage === "executing",
+                done: vgStage === "done",
+              },
+            ].map((st, idx) => (
+              <div key={st.key} className={`rb-vg-step ${st.active ? "is-active" : st.done ? "is-done" : ""}`}>
+                <span className="rb-vg-step-dot">{st.done && !st.active ? <Check size={9} /> : idx + 1}</span>
+                <span>{st.label}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Interactive Observation Pose Drag / Reuse Console */}
+          <div className={`rb-vg-pose-box ${vgDragActive ? "is-dragging" : vgHasObsPose ? "is-saved" : "is-unset"}`}>
+            <div className="rb-vg-pose-head">
+              <span className="rb-row" style={{ gap: 6, minWidth: 0 }}>
+                <span className={`rb-he-dot ${vgDragActive || vgHasObsPose ? "is-live" : ""}`} />
+                <Hand size={12} className={vgDragActive ? "rb-text-accent" : "rb-muted"} />
+                <span className="rb-vg-pose-title">
+                  {vgDragActive
+                    ? "自由拖动示教中 · 重力补偿已开启"
+                    : vgHasObsPose
+                    ? vgAtObserve
+                      ? "默认观测位姿已就位"
+                      : "已记忆默认观测位姿（可沿用或重设）"
+                    : "尚未设定观测位姿 · 请先自由拖动摆位"}
+                </span>
+              </span>
+              <div className="rb-vg-pose-actions">
+                {vgDragActive ? (
+                  <>
+                    <button
+                      type="button"
+                      className="rb-mini-btn rb-btn-primary"
+                      disabled={isBusy || vgActiveBusy}
+                      onClick={() => onAction("grasp_pose_record_detect", card)}
+                    >
+                      锁定记录并识别
+                    </button>
+                    <button
+                      type="button"
+                      className="rb-mini-btn"
+                      disabled={isBusy}
+                      onClick={() => onAction("grasp_pose_cancel_drag", card)}
+                    >
+                      取消拖动
+                    </button>
+                  </>
+                ) : vgHasObsPose ? (
+                  <>
+                    <button
+                      type="button"
+                      className="rb-mini-btn rb-btn-primary"
+                      disabled={isBusy || vgActiveBusy}
+                      onClick={() => onAction("grasp_use_default_pose_detect", card)}
+                    >
+                      沿用并识别
+                    </button>
+                    <button
+                      type="button"
+                      className="rb-mini-btn"
+                      disabled={isBusy || vgActiveBusy}
+                      onClick={() => onAction("grasp_move_observe_only", card)}
+                    >
+                      回观测位姿
+                    </button>
+                    <button
+                      type="button"
+                      className="rb-mini-btn"
+                      disabled={isBusy || vgActiveBusy}
+                      onClick={() => onAction("grasp_pose_enter_drag", card)}
+                    >
+                      重新拖动
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="rb-mini-btn rb-btn-primary"
+                    disabled={isBusy || vgActiveBusy}
+                    onClick={() => onAction("grasp_pose_enter_drag", card)}
+                  >
+                    开启自由拖动设定位姿
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="rb-vg-pose-angles rb-mono">
+              {vgDragActive ? (
+                <span>
+                  实时关节角:{" "}
+                  {vgLiveAnglesDeg.length === 6
+                    ? `[${vgLiveAnglesDeg.map((v) => Number(v).toFixed(1) + "°").join(", ")}]`
+                    : "读取中…"}
+                  {" · "}拖至清晰俯视桌面后点击「锁定记录并识别」
+                </span>
+              ) : vgHasObsPose && vgSavedObsDeg.length === 6 ? (
+                <span>
+                  默认位姿 J1–J6: [{vgSavedObsDeg.map((v) => Number(v).toFixed(1) + "°").join(", ")}]
+                </span>
+              ) : (
+                <span>提示：系统不会自动回 HOME；请先轻扶机械臂拖至桌面最佳观测位姿并记录</span>
+              )}
+            </div>
+          </div>
+
+          {/* Algorithm Segmented Control + SideCup Toggle */}
+          <div className="rb-vg-row">
+            <span className="rb-vg-label">抓取算法</span>
+            <div className="rb-segmented" style={{ flex: 1 }}>
+              {(
+                [
+                  { id: "obb", label: "OBB 几何" },
+                  { id: "graspnet", label: "GraspNet" },
+                  { id: "anygrasp", label: "AnyGrasp" },
+                ] as const
+              ).map((algOpt) => {
+                const cap = vgLive?.capabilities?.[algOpt.id];
+                const avail = cap ? cap.available : true;
+                const active = vgAlgVal === algOpt.id;
+                return (
+                  <button
+                    key={algOpt.id}
+                    type="button"
+                    className={`rb-seg-btn ${active ? "active" : ""}`}
+                    style={{ flex: 1, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5 }}
+                    disabled={isBusy || vgActiveBusy}
+                    title={cap?.reason || algOpt.label}
+                    onClick={() => onVisionGraspConfigChange?.({ grasp_algorithm: algOpt.id }, card)}
+                  >
+                    <span
+                      className={`rb-vg-cap-dot ${avail ? "is-ok" : "is-warn"}`}
+                      aria-hidden="true"
+                    />
+                    <span>{algOpt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className={`rb-chip rb-vg-sidecup ${vgSidecup ? "is-active" : ""}`}
+              disabled={isBusy || vgActiveBusy}
+              title="对直立杯/瓶启用 SideCup 斜侧抱抓（关闭时严格纯用上方所选算法对比效果）"
+              onClick={() => onVisionGraspConfigChange?.({ use_sidecup: !vgSidecup }, card)}
+            >
+              SideCup {vgSidecup ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          {/* Threshold Slider + Numeric Input */}
+          <div className="rb-vg-row">
+            <span className="rb-vg-label">识别阈值</span>
+            <div className="rb-vg-slider-wrap">
+              <input
+                type="range"
+                className="rb-grip-slider rb-vg-slider"
+                min={0.05}
+                max={0.95}
+                step={0.01}
+                disabled={isBusy}
+                value={vgThreshVal}
+                style={{
+                  background: `linear-gradient(90deg, var(--accent) ${((vgThreshVal - 0.05) / 0.9) * 100}%, var(--border-strong) ${((vgThreshVal - 0.05) / 0.9) * 100}%)`,
+                }}
+                onChange={(e) => setVgThreshDraft(Number(e.target.value))}
+                onPointerUp={() => {
+                  if (vgThreshDraft !== null) {
+                    const val = vgThreshDraft;
+                    setVgThreshDraft(null);
+                    onVisionGraspConfigChange?.({ conf_threshold: val }, card);
+                  }
+                }}
+                onMouseUp={() => {
+                  if (vgThreshDraft !== null) {
+                    const val = vgThreshDraft;
+                    setVgThreshDraft(null);
+                    onVisionGraspConfigChange?.({ conf_threshold: val }, card);
+                  }
+                }}
+                onTouchEnd={() => {
+                  if (vgThreshDraft !== null) {
+                    const val = vgThreshDraft;
+                    setVgThreshDraft(null);
+                    onVisionGraspConfigChange?.({ conf_threshold: val }, card);
+                  }
+                }}
+              />
+            </div>
+            <label className="rb-he-inline-input rb-mono">
+              <input
+                type="number"
+                min={0.05}
+                max={0.95}
+                step={0.05}
+                value={Number(vgThreshVal.toFixed(2))}
+                disabled={isBusy}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 0.05 && v <= 0.95) {
+                    setVgThreshDraft(null);
+                    onVisionGraspConfigChange?.({ conf_threshold: v }, card);
+                  }
+                }}
+              />
+            </label>
+          </div>
+
+          {/* 4-Tier Motion Speed Selector */}
+          <div className="rb-vg-row">
+            <span className="rb-vg-label">运动速度</span>
+            <div className="rb-segmented rb-vg-speed-seg" style={{ flex: 1 }}>
+              {(
+                [
+                  { id: "slow", label: "轻柔 0.25", hint: "0.25 rad/s · 精细轻拿，适合易碎品与观察" },
+                  { id: "standard", label: "标准 0.45", hint: "0.45 rad/s · 均衡稳定，日常默认" },
+                  { id: "fast", label: "高效 0.68", hint: "0.68 rad/s · 流畅节拍，末段自动降速" },
+                  { id: "turbo", label: "敏捷 0.90", hint: "0.90 rad/s · 高速响应，末段自动降速" },
+                ] as const
+              ).map((sp) => (
+                <button
+                  key={sp.id}
+                  type="button"
+                  className={`rb-seg-btn ${vgSpeedVal === sp.id ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  disabled={isBusy || vgActiveBusy}
+                  title={sp.hint}
+                  onClick={() => onVisionGraspConfigChange?.({ motion_speed: sp.id, trigger_redetect: false }, card)}
+                >
+                  {sp.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Explicit Target & Place Label Inputs */}
+          <div className="rb-vg-io-grid">
+            <label className="rb-vg-io-field">
+              <span className="rb-vg-io-label">抓取目标标签</span>
+              <div className="rb-vg-io-input-wrap">
+                <input
+                  type="text"
+                  className="rb-vg-class-input"
+                  style={{ width: "100%" }}
+                  placeholder="如 toy / cup / #1 (留空自动选)"
+                  value={vgTargetInputVal}
+                  disabled={isBusy}
+                  onChange={(e) => setVgTargetDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const t = (vgTargetDraft ?? vgTarget).trim();
+                      setVgTargetDraft(null);
+                      onVisionGraspConfigChange?.({ selected_target: t, trigger_redetect: Boolean(vgHasObsPose) }, card);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (vgTargetDraft !== null) {
+                      const t = vgTargetDraft.trim();
+                      setVgTargetDraft(null);
+                      if (t !== vgTarget) {
+                        onVisionGraspConfigChange?.({ selected_target: t, trigger_redetect: Boolean(vgHasObsPose) }, card);
+                      }
+                    }
+                  }}
+                />
+                {vgTargetInputVal && (
+                  <button
+                    type="button"
+                    className="rb-vg-io-clear"
+                    title="清空指定抓取目标"
+                    onClick={() => {
+                      setVgTargetDraft(null);
+                      onVisionGraspConfigChange?.({ selected_target: "", trigger_redetect: false }, card);
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            </label>
+
+            <label className="rb-vg-io-field">
+              <span className="rb-vg-io-label">放置目标标签</span>
+              <div className="rb-vg-io-input-wrap">
+                <input
+                  type="text"
+                  className="rb-vg-class-input"
+                  style={{ width: "100%" }}
+                  placeholder="如 box / tray"
+                  value={vgDestVal}
+                  disabled={isBusy}
+                  onChange={(e) => setVgDestDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const d = (vgDestDraft ?? vgCfg?.destination ?? "").trim();
+                      setVgDestDraft(null);
+                      onVisionGraspConfigChange?.(
+                        {
+                          destination: d,
+                          action_mode: d ? "pick_and_place" : vgActionMode,
+                          trigger_redetect: false,
+                        },
+                        card
+                      );
+                    }
+                  }}
+                  onBlur={() => {
+                    if (vgDestDraft !== null) {
+                      const d = vgDestDraft.trim();
+                      setVgDestDraft(null);
+                      if (d !== (vgCfg?.destination ?? "")) {
+                        onVisionGraspConfigChange?.(
+                          {
+                            destination: d,
+                            action_mode: d ? "pick_and_place" : vgActionMode,
+                            trigger_redetect: false,
+                          },
+                          card
+                        );
+                      }
+                    }
+                  }}
+                />
+                {vgDestVal && (
+                  <button
+                    type="button"
+                    className="rb-vg-io-clear"
+                    title="清空放置目标"
+                    onClick={() => {
+                      setVgDestDraft(null);
+                      onVisionGraspConfigChange?.({ destination: "", trigger_redetect: false }, card);
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            </label>
+          </div>
+
+          {/* Editable YOLOE Object Classes */}
+          <div className="rb-vg-classes-box">
+            <div className="rb-vg-classes-head">
+              <span className="rb-vg-label">检测类别 ({vgClasses.length})</span>
+              <div className="rb-row" style={{ gap: 5 }}>
+                <input
+                  type="text"
+                  className="rb-vg-class-input"
+                  placeholder="添加类别 (如 cup, 充电宝)"
+                  value={vgNewClass}
+                  onChange={(e) => setVgNewClass(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && vgNewClass.trim()) {
+                      e.preventDefault();
+                      const vals = vgNewClass
+                        .split(/[,，、]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      if (vals.length > 0) {
+                        onVisionGraspConfigChange?.({ add_classes: vals }, card);
+                        setVgNewClass("");
+                      }
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="rb-mini-btn"
+                  disabled={!vgNewClass.trim() || isBusy}
+                  onClick={() => {
+                    const vals = vgNewClass
+                      .split(/[,，、]+/)
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    if (vals.length > 0) {
+                      onVisionGraspConfigChange?.({ add_classes: vals }, card);
+                      setVgNewClass("");
+                    }
+                  }}
+                >
+                  <Plus size={11} />
+                  添加
+                </button>
+                <button
+                  type="button"
+                  className="rb-mini-btn"
+                  disabled={isBusy}
+                  title="恢复默认 18 个桌面物体类别"
+                  onClick={() => onVisionGraspConfigChange?.({ reset_classes: true }, card)}
+                >
+                  <RotateCcw size={10} />
+                  重置
+                </button>
+              </div>
+            </div>
+            <div className="rb-vg-class-chips">
+              {vgClasses.map((cls) =>
+                vgRenamingClass?.old === cls ? (
+                  <span key={cls} className="rb-vg-class-chip is-editing">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={vgRenamingClass.draft}
+                      onChange={(e) => setVgRenamingClass({ old: cls, draft: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && vgRenamingClass.draft.trim()) {
+                          onVisionGraspConfigChange?.(
+                            { rename_class: { old: cls, new: vgRenamingClass.draft.trim() } },
+                            card
+                          );
+                          setVgRenamingClass(null);
+                        } else if (e.key === "Escape") {
+                          setVgRenamingClass(null);
+                        }
+                      }}
+                      onBlur={() => {
+                        if (vgRenamingClass.draft.trim() && vgRenamingClass.draft.trim() !== cls) {
+                          onVisionGraspConfigChange?.(
+                            { rename_class: { old: cls, new: vgRenamingClass.draft.trim() } },
+                            card
+                          );
+                        }
+                        setVgRenamingClass(null);
+                      }}
+                    />
+                  </span>
+                ) : (
+                  <span key={cls} className="rb-vg-class-chip rb-mono">
+                    <span
+                      title="点击修改此类别名称"
+                      style={{ cursor: "pointer" }}
+                      onClick={() => setVgRenamingClass({ old: cls, draft: cls })}
+                    >
+                      {cls}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${cls}`}
+                      onClick={() => onVisionGraspConfigChange?.({ remove_classes: [cls] }, card)}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                )
+              )}
+            </div>
+          </div>
+
+          {/* Action Mode & Detected Targets Strip */}
+          <div className="rb-vg-row" style={{ flexWrap: "wrap" }}>
+            <span className="rb-vg-label">任务模式</span>
+            <div className="rb-segmented">
+              <button
+                type="button"
+                className={`rb-seg-btn ${vgActionMode === "pick_only" ? "active" : ""}`}
+                disabled={isBusy}
+                onClick={() => onVisionGraspConfigChange?.({ action_mode: "pick_only", trigger_redetect: false }, card)}
+              >
+                仅抓取抬起
+              </button>
+              <button
+                type="button"
+                className={`rb-seg-btn ${vgActionMode === "pick_and_place" ? "active" : ""}`}
+                disabled={isBusy}
+                onClick={() => onVisionGraspConfigChange?.({ action_mode: "pick_and_place", trigger_redetect: false }, card)}
+              >
+                抓取并放置
+              </button>
+            </div>
+            {vgActionMode === "pick_and_place" && vgDestVal && (
+              <span className="rb-pill rb-mono" style={{ fontSize: 10.5 }}>
+                放置 → {vgDestVal}
+              </span>
+            )}
+          </div>
+
+          <div className="rb-vg-targets-strip">
+            <span className="rb-vg-label">目标选择</span>
+            {vgObjs.length > 0 ? (
+              <div className="rb-row" style={{ gap: 5, flexWrap: "wrap", flex: 1 }}>
+                {vgObjs.map((o) => {
+                  const key = `#${o.obj_id}`;
+                  const selected = vgTarget === key || vgTarget === o.label;
+                  return (
+                    <button
+                      key={o.obj_id}
+                      type="button"
+                      className={`rb-chip rb-mono ${selected ? "is-active" : ""}`}
+                      onClick={() => onVisionGraspConfigChange?.({ selected_target: key }, card)}
+                    >
+                      <span>#{o.obj_id}</span>
+                      <span>{o.label}</span>
+                      <span className="rb-muted">{o.confidence.toFixed(2)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <span className="rb-muted" style={{ fontSize: 11 }}>
+                {vgDragActive
+                  ? "当前正处于自由拖动设定观测位姿中，确认角度后点击上方「锁定记录并识别」"
+                  : vgHasObsPose
+                  ? `暂未检出符合阈值 (${vgThreshVal.toFixed(2)}) 的物体，点击「沿用并识别」刷新`
+                  : "尚未设定观测位姿：请先点击「开启自由拖动设定位姿」拖动摆位并记录"}
+              </span>
+            )}
+          </div>
+
+          <div className="rb-he-live-strip rb-mono">
+            <span className={`rb-he-dot ${vgDragActive || vgAtObserve ? "is-live" : ""}`} />
+            <span style={{ flex: 1 }}>
+              {vgDragActive
+                ? "拖动示教中 (FREE_TEACH)"
+                : vgAtObserve
+                ? "观测位姿就绪"
+                : vgHasObsPose
+                ? "已记忆默认位姿 · 待就位"
+                : "待拖动设定观测位姿"} ·{" "}
+              {vgLive?.tactile_mode === "motor_torque_fallback"
+                ? "SEN0705 离线 (J7 限矩轻柔保护)"
+                : vgLive?.tactile_mode === "sen0705_closed_loop"
+                ? "SEN0705 50Hz 闭环"
+                : "仿真安全保护"}
+              {typeof vgLive?.top_score === "number" ? ` · 最高抓姿 ${vgLive.top_score.toFixed(2)}` : ""}
+            </span>
+            {vgLive?.last_error && <span className="rb-text-danger">{vgLive.last_error}</span>}
+          </div>
+        </div>
+      )}
+
+      {visibleActions.length > 0 && (
+        <div className="rb-sdui-actions">
+          {visibleActions.map((act) => {
+            let baseMeta = ACTION_LABELS[act] || { label: act, kind: "ghost" as const };
+            if (act.startsWith("handeye_confirm_cam:")) {
+              const cid = act.slice("handeye_confirm_cam:".length);
+              baseMeta = { label: `确认相机: ${cid}`, kind: cid === "wrist_rgbd" ? "primary" : "ghost" };
+            } else if (act === "handeye_confirm_mode:eye_in_hand") {
+              baseMeta = { label: "眼在手上 (Eye-in-Hand)", kind: "primary" };
+            } else if (act === "handeye_confirm_mode:eye_to_hand") {
+              baseMeta = { label: "眼在手外 (Eye-to-Hand)", kind: "ghost" };
+            }
+            const label =
+              act === "approve_run_real"
+                ? isPalmCard
+                  ? "启动真机跟随"
+                  : "真机立即执行"
+                : act === "approve_run_sim"
+                ? isPalmCard
+                  ? "3D 孪生预演"
+                  : "仅 3D 预演"
+                : act === "grasp_pose_enter_drag" && vgHasObsPose
+                ? "重新拖动新位姿"
+                : baseMeta.label;
+            const kindResolved =
+              act === "grasp_pose_enter_drag" && vgHasObsPose ? "ghost" : baseMeta.kind;
+            const meta = { kind: kindResolved, label };
+            const cls =
+              meta.kind === "primary"
+                ? "rb-btn rb-btn-primary"
+                : meta.kind === "danger"
+                ? "rb-btn rb-btn-danger"
+                : "rb-btn";
+            const actionDisabled =
+              isBusy ||
+              (act === "grav_enter_comp" && Boolean(gravLive?.active)) ||
+              (act === "grav_exit_lock" && !Boolean(gravLive?.active)) ||
+              ((act === "grav_save_scale" || act === "grav_reset_scale") &&
+                gravLive !== undefined &&
+                !Boolean(gravLive.has_unsaved_changes)) ||
+              (act === "handeye_start_auto" && heAutoRunning) ||
+              (act === "handeye_solve" && Boolean(heLive) && (heLive?.sample_count ?? 0) < 4) ||
+              (act === "handeye_clear_samples" && Boolean(heLive) && (heLive?.sample_count ?? 0) === 0) ||
+              (vgDragActive &&
+                (act === "grasp_pose_enter_drag" ||
+                  act === "grasp_use_default_pose_detect" ||
+                  act === "grasp_home_detect" ||
+                  act === "grasp_execute_full" ||
+                  act === "grasp_execute_now" ||
+                  act === "grasp_move_observe_only")) ||
+              (!vgHasObsPose &&
+                (act === "grasp_use_default_pose_detect" ||
+                  act === "grasp_home_detect" ||
+                  act === "grasp_execute_full" ||
+                  act === "grasp_move_observe_only"));
+            return (
+              <button key={act} type="button" className={cls} disabled={actionDisabled} onClick={() => onAction(act, card)}>
+                {act.includes("approve") ? (
+                  <Play size={11} />
+                ) : act.includes("resume") ? (
+                  <Check size={11} />
+                ) : act === "cancel" ||
+                  act === "reject" ||
+                  act === "stop_teleop" ||
+                  act === "stop_palm_follow" ||
+                  act === "stop_twin_teleop" ||
+                  act === "stop_tcp_pivot" ? (
+                  <X size={11} />
+                ) : null}
+                {meta.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {inlineStatus?.text && (
+        <div className={`rb-sdui-inline-status is-${inlineStatus.tone}`}>
+          {inlineStatus.busy ? (
+            <Loader2 size={12} className="rb-spin" style={{ flexShrink: 0 }} />
+          ) : inlineStatus.tone === "ok" ? (
+            <Check size={12} style={{ flexShrink: 0 }} />
+          ) : (
+            <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+          )}
+          <span>{inlineStatus.text}</span>
+        </div>
+      )}
+    </div>
+  );
+};

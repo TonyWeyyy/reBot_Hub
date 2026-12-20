@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-rl"
+version = "0.1.0"
+description = "ReBot Hub Phase 3 D18 RL training, isomorphic Sim/Real Env, Sim2Real Gauntlet Gate, and PolicyPlugin registration"
+requires-python = ">=3.10"
+dependencies = [
+  "rebot-contracts>=0.1.0",
+  "rebot-core>=0.1.0",
+  "numpy>=1.26",
+  "pydantic>=2.7",
+  "pyyaml>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,32 @@
+graph_id: "skill_scene_scan_and_obstacle_map"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "SIM_RUN"
+global_safety:
+  cbf_enabled: true
+  tactile_guard: false
+nodes:
+  - id: "ready"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params: {}
+    next: "detect"
+  - id: "detect"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+    next: "track_6d"
+  - id: "track_6d"
+    kind: "action"
+    plugin: "perception.track_6d_eskf"
+    params:
+      alpha: 0.65
+      beta: 0.15
+    next: "publish_obstacles"
+  - id: "publish_obstacles"
+    kind: "action"
+    plugin: "perception.update_obstacles"
+    params:
+      exclude_label: ""
+      box_ttl_s: 25.0

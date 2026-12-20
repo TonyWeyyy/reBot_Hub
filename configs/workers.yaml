@@ -1,0 +1,66 @@
+# ReBot Hub Isolated Subprocess Worker Specifications (.envs/workers/<name>)
+# Prevents PyTorch / LeRobot v2 vs v3 / CUDA / vLLM / GR00T dependency conflicts with .envs/rt & .envs/hub.
+
+workers:
+  - name: lerobot_v2
+    label: "LeRobot v2.1 Worker (Legacy ACT/DP3)"
+    role: "mlops_export_train"
+    python_version: "3.10"
+    env_dir: ".envs/workers/lerobot_v2"
+    manifest: "workers/lerobot_v2/pyproject.toml"
+    vram_mb: 16000
+    notes: "Legacy parquet + mp4 LeRobot v2.1 ecosystem"
+
+  - name: lerobot_v3
+    label: "LeRobot v3.0 Worker (Mainline ACT/Diffusion)"
+    role: "mlops_export_train"
+    python_version: "3.10"
+    env_dir: ".envs/workers/lerobot_v3"
+    manifest: "workers/lerobot_v3/pyproject.toml"
+    vram_mb: 24000
+    notes: "Mainline consolidated chunked Parquet + stats.json"
+
+  - name: lerobot_vnext
+    label: "LeRobot vNext Canary Worker"
+    role: "mlops_canary"
+    python_version: "3.11"
+    env_dir: ".envs/workers/lerobot_vnext"
+    manifest: "workers/lerobot_vnext/pyproject.toml"
+    vram_mb: 24000
+    notes: "Forward-compatible adapter canary for future upstream LeRobot releases"
+
+  - name: rl_sim
+    label: "RL Sim Worker (MuJoCo / MJX / RSL-RL / HIL-SERL)"
+    role: "rl_training"
+    python_version: "3.10"
+    env_dir: ".envs/workers/rl_sim"
+    manifest: "workers/rl_sim/pyproject.toml"
+    vram_mb: 26000
+    notes: "Parallel Sim2Real PPO/SAC, HIL-SERL online, and BC->RL fine-tuning"
+
+  - name: vllm
+    label: "Local vLLM Worker (Qwen3-VL-32B AWQ)"
+    role: "agent_brain"
+    python_version: "3.10"
+    env_dir: ".envs/workers/vllm"
+    manifest: "workers/vllm/pyproject.toml"
+    vram_mb: 24000
+    notes: "Evictable local VLM brain; auto-failover to Cloud API during heavy RL/BC training"
+
+  - name: groot
+    label: "NVIDIA GR00T N1.7 VLA Worker"
+    role: "vla_policy"
+    python_version: "3.10"
+    env_dir: ".envs/workers/groot"
+    manifest: "workers/groot/pyproject.toml"
+    vram_mb: 28000
+    notes: "Vision-Language-Action foundation model policy server"
+
+  - name: foundationpose
+    label: "FoundationPose + SAM2 6D Perception Worker"
+    role: "perception_6d"
+    python_version: "3.10"
+    env_dir: ".envs/workers/foundationpose"
+    manifest: "workers/foundationpose/pyproject.toml"
+    vram_mb: 10000
+    notes: "High-precision 6D object pose estimation and tracking"

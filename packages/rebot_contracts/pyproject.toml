@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-contracts"
+version = "0.1.0"
+description = "Universal typed data contracts, hardware profiles, plugin manifests, and POSIX SHM bus for ReBot Hub"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rebot_contracts = ["v13_20261218.json"]

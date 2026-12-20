@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-mlops"
+version = "0.1.0"
+description = "D13 version-immune Canonical MCAP episode store, pluggable LeRobot v2.1/v3.0/vNext adapters, DemoGen augmentation, and VRAM-coordinated BC training"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pydantic>=2.6",
+    "mcap>=1.2",
+    "rebot-contracts>=0.1.0",
+    "rebot-core>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

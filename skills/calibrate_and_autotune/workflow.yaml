@@ -1,0 +1,21 @@
+graph_id: "skill_calibrate_and_autotune"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "SIM_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+nodes:
+  - id: "doctor"
+    kind: "action"
+    plugin: "calibration.doctor"
+    params:
+      probe_mit: false
+    next: "autotune"
+  - id: "autotune"
+    kind: "action"
+    plugin: "calibration.mit_gain_autotuner"
+    params:
+      style: "precision_grasp"
+      step_deg: 2.5
+      backend: "mujoco"

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ReBot Hub Studio",
+  "version": "0.1.0",
+  "identifier": "ai.rebot.hub.studio",
+  "build": {
+    "beforeDevCommand": "npm --workspace @rebot/web run dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm --workspace @rebot/web run build",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "ReBot Hub — B601-RS Embodied AI Studio",
+        "width": 1520,
+        "height": 940,
+        "minWidth": 1100,
+        "minHeight": 720,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

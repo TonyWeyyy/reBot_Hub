@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-sensor-daemon"
+version = "0.1.0"
+description = "L1 multi-camera (Gemini 305 & Gemini 2 metric depth_m) and SEN0705 tactile SHM daemon"
+requires-python = ">=3.10"
+dependencies = [
+    "rebot-contracts",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.11",
+    "opencv-python-headless>=4.9",
+    "pyserial>=3.5",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

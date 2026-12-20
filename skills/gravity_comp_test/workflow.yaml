@@ -1,0 +1,24 @@
+graph_id: "skill_gravity_comp_test"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.30
+nodes:
+  - id: "move_ready"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      max_speed_rad_s: 0.30
+    next: "gravity_comp_test"
+  - id: "gravity_comp_test"
+    kind: "action"
+    plugin: "calibration.gravity_comp_test"
+    params:
+      hover_duration_s: 3.5
+      pass_sag_deg: 2.5
+      pass_drop_mm: 15.0
+      abort_sag_deg: 8.0
+      max_speed_rad_s: 0.30

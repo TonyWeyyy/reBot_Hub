@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">ReBot Mobile</string>
+    <string name="title_activity_main">ReBot Mobile</string>
+    <string name="package_name">ai.rebot.hub.mobile</string>
+    <string name="custom_url_scheme">ai.rebot.hub.mobile</string>
+</resources>

@@ -1,0 +1,9 @@
+[project]
+name = "rebot-worker-lerobot-vnext"
+version = "0.1.0"
+description = "Isolated canary worker environment for upstream LeRobot vNext releases"
+requires-python = ">=3.11"
+dependencies = [
+  "torch>=2.6",
+  "pyarrow>=18.0",
+]

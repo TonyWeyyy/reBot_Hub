@@ -1,0 +1,25 @@
+graph_id: "skill_compliant_wipe_surface"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: true
+nodes:
+  - id: "ready"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params: {}
+    next: "wipe"
+  - id: "wipe"
+    kind: "action"
+    plugin: "force.constant_force_wipe"
+    params:
+      center_m: [0.26, 0.0, 0.05]
+      normal_force_n: 4.0
+      cycles: 2
+    next: "return_ready"
+  - id: "return_ready"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params: {}

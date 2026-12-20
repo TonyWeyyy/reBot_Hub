@@ -1,0 +1,40 @@
+graph_id: "skill_tcp_pivot_multi_pose"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.45
+nodes:
+  - id: "ready_start"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      close_gripper: true
+      wait_in_mock: true
+      settle_s: 0.25
+    next: "tcp_pivot_orbit"
+  - id: "tcp_pivot_orbit"
+    kind: "action"
+    plugin: "teleop.tcp_pivot_orbit"
+    params:
+      preset: "standard"
+      pattern: "multi_pose_medley"
+      offset_preset: "soft_fingertip"
+      tcp_offset_xyz_m: [0.0286, 0.0, 0.0]
+      pitch_amp_deg: 22.0
+      yaw_amp_deg: 22.0
+      roll_amp_deg: 45.0
+      cycles: 1
+      period_s: 9.0
+      max_speed_deg_s: 35.0
+      kp_scale: 1.15
+      kd_scale: 1.0
+      pos_fb_gain: 0.35
+      vel_ff_scale: 0.95
+      dyn_ff_enable: true
+      auto_scale_amplitude: true
+      continuous: true
+      close_gripper: true
+      record_csv_trace: true

@@ -1,0 +1,18 @@
+graph_id: "skill_auto_tactile_zero_calib"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+nodes:
+  - id: "open_jaw"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"
+    next: "tactile_zero"
+  - id: "tactile_zero"
+    kind: "action"
+    plugin: "calibration.tactile_zero"
+    params: {}

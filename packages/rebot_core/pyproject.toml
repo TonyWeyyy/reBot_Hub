@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-core"
+version = "0.1.0"
+description = "L2 orchestration engine for ReBot Hub: PluginRegistry, HybridTaskGraph, BeliefStore, MCAP blackbox, VRAM manager"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+    "mcap>=1.2",
+    "rebot-contracts>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

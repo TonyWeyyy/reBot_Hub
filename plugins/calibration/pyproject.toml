@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-calib-plugins"
+version = "0.1.0"
+description = "Calibration, system identification, MIT kp/kd auto-tuner, and doctor diagnostics plugins"
+requires-python = ">=3.10"
+dependencies = [
+    "rebot-contracts",
+    "rebot-urdf-studio",
+    "rebot-rt-daemon",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.11",
+    "pyyaml>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

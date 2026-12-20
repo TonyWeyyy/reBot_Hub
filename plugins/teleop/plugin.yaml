@@ -1,0 +1,13 @@
+bundle_id: "teleop"
+version: "0.2.0"
+entrypoint: "rebot_teleop_plugins:register_plugins"
+plugins:
+  - teleop.delta_jog
+  - teleop.move_ready
+  - teleop.safe_home
+  - teleop.gripper_set
+  - teleop.device_arm
+  - teleop.device_step
+  - teleop.digital_twin_v15
+  - teleop.tcp_pivot_orbit
+  - visual_servo.palm_follow_v14

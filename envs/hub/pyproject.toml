@@ -1,0 +1,34 @@
+[project]
+name = "rebot-hub-env"
+version = "0.1.0"
+description = "Core platform environment for ReBot Hub (URDF studio, sensor daemon, calibration, autotuner, CLI)"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "numpy>=2.0,<2.4",
+    "scipy>=1.11",
+    "pyyaml>=6.0",
+    "pydantic>=2.6",
+    "pin>=3.0",
+    "mujoco>=3.2",
+    "trimesh>=4.4",
+    "opencv-python-headless>=4.9",
+    "msgpack>=1.0",
+    "typer>=0.12",
+    "rich>=13.7",
+    "pyserial>=3.5",
+    "pyrealsense2>=2.55,<3",
+    "osqp>=0.6.7",
+    "pytest>=8.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.27",
+    "python-multipart>=0.0.12",
+    "mcp>=1.3",
+    "mcap>=1.2",
+    "pillow>=10.4",
+    "openai>=1.55",
+    "google-genai>=1.0",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
+    "ultralytics==8.4.35",
+]

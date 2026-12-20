@@ -1,0 +1,30 @@
+id: "calibration.mit_gain_autotuner"
+version: "0.1.0"
+domain: "calibration"
+archetype: "wizard"
+entrypoint: "rebot_calib_plugins.plugin_entry:register_plugins"
+description: "Four-stage physics-constrained safe closed-loop MIT kp/kd auto-tuner with MuJoCo pre-screen and instant rollback."
+runtime:
+  mode: "in_process"
+  env: "hub"
+  vram_mb: 0
+backends: ["real", "mujoco", "mock"]
+robot_families: ["b601_rs"]
+requires_calibration: ["urdf_kinematics", "gravity"]
+inputs: ["HardwareProfile", "JointState"]
+outputs: ["MITGainPreset", "AutotuneReport"]
+risk_tier: "L3_CONTACT_OR_CALIB"
+requires_lease: true
+ui_schema:
+  params:
+    style:
+      type: "select"
+      options: ["soft_teleop", "precision_grasp", "fast_servo"]
+      default: "precision_grasp"
+      label: "目标控制风格"
+    step_amp_deg:
+      type: "slider"
+      min: 1.0
+      max: 3.5
+      default: 2.5
+      label: "单轴辨识阶跃幅值 (°)"

@@ -1,0 +1,27 @@
+graph_id: "skill_track_moving_target_6d"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "SIM_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+nodes:
+  - id: "detect_ov"
+    kind: "action"
+    plugin: "perception.detect_open_vocab"
+    params:
+      cam_id: "wrist_rgbd"
+      query: "blue cup"
+    next: "track_eskf"
+  - id: "track_eskf"
+    kind: "action"
+    plugin: "perception.track_6d_eskf"
+    params:
+      alpha: 0.72
+      beta: 0.20
+    next: "preplan_grasp"
+  - id: "preplan_grasp"
+    kind: "action"
+    plugin: "grasp.plan_candidates"
+    params:
+      target: "blue_cup"

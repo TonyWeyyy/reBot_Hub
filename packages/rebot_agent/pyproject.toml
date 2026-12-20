@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-agent"
+version = "0.1.0"
+description = "L3 Reflex->Habit->LLM orchestrator, 3-tier memory, multi-backend VLM failover, and official MCP Server"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+    "httpx>=0.27",
+    "mcp>=1.3",
+    "openai>=1.55",
+    "google-genai>=1.0",
+    "rebot-contracts>=0.1.0",
+    "rebot-core>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

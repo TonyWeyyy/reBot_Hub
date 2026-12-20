@@ -1,0 +1,24 @@
+# Standalone uv virtual environments (project-local)
+.envs/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+node_modules/
+apps/desktop-tauri/src-tauri/target/
+
+# Runtime & local secrets
+.env
+*.log
+hub_log/*
+!hub_log/README.md
+var/
+runs/
+*.mcap
+*.npz
+Log/
+mobileclip2_b.ts

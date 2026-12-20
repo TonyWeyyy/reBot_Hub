@@ -1,0 +1,63 @@
+graph_id: "skill_open_vocab_pick_and_place"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: true
+  tactile_guard: true
+  max_speed_rad_s: 0.40
+nodes:
+  - id: "open_jaw"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"
+    next: "move_home"
+  - id: "move_home"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      use_vision_obs_pose: true
+      settle_s: 0.4
+    next: "detect_ov"
+  - id: "detect_ov"
+    kind: "action"
+    plugin: "perception.detect_open_vocab"
+    params:
+      cam_id: "wrist_rgbd"
+      query: "tabletop target object"
+    next: "obstacles"
+  - id: "obstacles"
+    kind: "action"
+    plugin: "perception.update_obstacles"
+    params:
+      exclude_label: ""
+    next: "plan_grasp"
+  - id: "plan_grasp"
+    kind: "action"
+    plugin: "grasp.plan_candidates"
+    params:
+      target: ""
+    next: "pick"
+  - id: "pick"
+    kind: "pipeline_stage"
+    plugin: "grasp.execute_pick"
+    breakpoint: false
+    streaming_nodes:
+      - plugin: "force.cbf_filter_toggle"
+        enabled: true
+      - plugin: "tactile_guard"
+        enabled: true
+    params:
+      target: ""
+      max_speed_rad_s: 0.35
+    next: "place"
+  - id: "place"
+    kind: "pipeline_stage"
+    plugin: "grasp.execute_place"
+    streaming_nodes:
+      - plugin: "force.cbf_filter_toggle"
+        enabled: true
+    params:
+      destination: "green_tray"
+      rim_clearance_m: 0.10

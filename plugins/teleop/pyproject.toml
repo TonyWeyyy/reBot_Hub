@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-teleop-plugins"
+version = "0.1.0"
+description = "Safe delta-jog, ready pose, safe-home, and gripper control plugins routed through L0 v15 teleop guard"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "rebot-contracts>=0.1.0",
+    "rebot-core>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

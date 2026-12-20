@@ -1,0 +1,2740 @@
+"""Registry adapter exposing calibration plugins (Doctor, MIT Auto-Tuner, Auto Gravity/Friction SysID, Auto Hand-Eye EIH/ETH, Tactile Zero) to PluginRegistry and Agent Chat."""
+
+from __future__ import annotations
+
+from rebot_contracts.camera_binding import bind_handeye
+from rebot_contracts.workspace import RightWall, gravity_digest
+
+from datetime import datetime, timezone
+import math
+from pathlib import Path
+import threading
+import time
+from typing import Any, Literal
+
+import numpy as np
+import pinocchio as pin
+import yaml
+from rebot_contracts import (
+    HARD_MAX_FRICTION_COULOMB_NM,
+    HARD_MAX_FRICTION_VISCOUS_NMS,
+    HARD_MAX_GRAVITY_BIAS_NM,
+    HARD_MAX_GRAVITY_TAU_NM,
+    HARD_MAX_PAYLOAD_DELTA_INERTIAL,
+    ControlMode,
+    ExecutionMode,
+    PluginArchetype,
+    PluginManifest,
+    PluginRuntimeSpec,
+    RiskTier,
+    get_assets_root,
+    resolve_asset_path,
+    save_profile_snapshot,
+)
+from rebot_core import CallablePlugin, PluginExecutionContext, PluginRegistry, PluginResult
+
+from .doctor import run_doctor
+from .gravity_friction_sysid import (
+    HOVER_TEST_DEFAULT_POSES,
+    build_gravity_excitation_keyframes,
+    compute_applied_gravity_bias,
+    compute_applied_gravity_scale,
+    compute_applied_payload_delta,
+    compute_applied_static_base,
+    compute_applied_static_delta,
+    fit_gravity_and_friction,
+    select_trim_probe_poses,
+    validate_hover_poses,
+)
+from .two_stage_sysid import (
+    build_static_safe_tour,
+    cpqr_select_base_columns,
+    export_param_id_npz,
+    generate_fourier_excitation_trajectories,
+    run_two_stage_dynamic_identification,
+)
+from .handeye_eih import (
+    detect_aruco_marker_pose,
+    solve_handeye_eih_axxb,
+    solve_handeye_eth_axxb,
+    solve_handeye_rigid,
+)
+from .mit_gain_autotuner import MITGainAutoTuner
+from .tactile_calib import calibrate_tactile_thresholds
+
+# Safe conservative B601-RS joint envelopes for autonomous calibration sweeps (well inside URDF limits)
+_SAFE_Q_MIN = np.array([-1.60, 0.05, 0.05, -1.20, -1.20, -2.20], dtype=np.float64)
+_SAFE_Q_MAX = np.array([1.60, 1.55, 1.55, 1.20, 1.20, 2.20], dtype=np.float64)
+
+
+def _clamp_safe_q(q: np.ndarray) -> np.ndarray:
+    return np.clip(np.asarray(q, dtype=np.float64).reshape(6), _SAFE_Q_MIN, _SAFE_Q_MAX)
+
+
+def _smooth_interp(q_start: np.ndarray, q_goal: np.ndarray, steps: int = 24) -> list[list[float]]:
+    out: list[list[float]] = []
+    n = max(2, int(steps))
+    for i in range(1, n + 1):
+        u = i / float(n)
+        s = u * u * (3.0 - 2.0 * u)
+        q = (1.0 - s) * q_start + s * q_goal
+        out.append([round(float(v), 5) for v in q])
+    return out
+
+
+def _build_pinocchio_model(robot_cfg: Any) -> Any:
+    from rebot_rt_daemon.mit_v15_core import PinocchioDynamicsModel
+
+    urdf_path = resolve_asset_path(str(robot_cfg.assets.urdf))
+    return PinocchioDynamicsModel(
+        urdf_path,
+        tcp_frame=robot_cfg.assets.tcp_frame,
+        joint_offset_rad=list(robot_cfg.joint_offset_rad),
+        extra_payload_mass_kg=float(robot_cfg.mit_v15.gravity_payload_mass_kg),
+        extra_payload_com_link6_m=list(robot_cfg.mit_v15.gravity_payload_com_link6_m),
+        asset_hash=str(getattr(robot_cfg.assets, "compiled_hash", "") or ""),
+    )
+
+
+def _check_real_hw_ready(ctx: PluginExecutionContext, action_label: str) -> PluginResult | None:
+    """Verify safety latches and motor enable status before autonomous real-hardware motion."""
+    safety = ctx.bridge.get_safety_status()
+    if safety.estop_latched:
+        return PluginResult(
+            ok=False,
+            summary=f"急停已锁存，已中止{action_label}",
+            error="estop_latched",
+        )
+    if safety.m6_fault_latched:
+        return PluginResult(
+            ok=False,
+            summary=f"M6 保护故障锁存 ({safety.m6_reason})，请先清除故障后再执行{action_label}",
+            error="m6_fault_latched",
+        )
+    if ctx.bridge.backend_name == "real" and not safety.motors_enabled:
+        return PluginResult(
+            ok=False,
+            summary=f"48V 实机电机尚未使能：请先点击左侧安全栏「使能」让机械臂进入重力保位，再执行{action_label}",
+            error="motors_not_enabled",
+        )
+    return None
+
+
+def _run_doctor_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    rep = run_doctor(probe_mit=bool(params.get("probe_mit", False)), bridge=ctx.bridge)
+    return PluginResult(
+        ok=not rep.has_failures,
+        summary=f"Doctor check: {rep.summary_counts}",
+        data={
+            "counts": rep.summary_counts,
+            "items": [
+                {"name": it.name, "status": it.status, "detail": it.detail, "hint": it.hint}
+                for it in rep.items
+            ],
+        },
+    )
+
+
+def _run_autotuner_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    from rebot_rt_daemon.backends import MockArmBackend, MuJoCoArmBackend, RealB601RSBackend
+    from rebot_urdf_studio import build_and_sync_profile
+
+    style = str(params.get("style", "precision_grasp"))
+    step_deg = float(params.get("step_deg", params.get("step_amp_deg", 2.5)))
+    backend_name = str(
+        params.get(
+            "backend",
+            "mujoco" if ctx.execution_mode in (ExecutionMode.SIM_RUN, ExecutionMode.REAL_DRY_RUN) else ctx.bridge.backend_name,
+        )
+    )
+
+    released_bus = False
+    try:
+        if backend_name == "mujoco":
+            built = build_and_sync_profile(ctx.profile)
+            backend = MuJoCoArmBackend(built.mjcf_path, q_init=ctx.profile.primary_robot().home_joints_rad)
+        elif backend_name == "mock":
+            backend = MockArmBackend(q_init=ctx.profile.primary_robot().home_joints_rad)
+        else:
+            return PluginResult(ok=False, summary="独立自整定缺少 RT 整机保护，请使用 MuJoCo", error="right_wall_unprotected")
+
+        tuner = MITGainAutoTuner(ctx.profile, backend)
+        rep = tuner.run(style=style, step_deg=step_deg)  # type: ignore[arg-type]
+    finally:
+        if released_bus:
+            try:
+                ctx.bridge.reacquire_bus()
+            except Exception:
+                pass
+
+    if rep.accepted:
+        try:
+            ctx.bridge.set_mit_gains(rep.kp_after, rep.kd_near_after, rep.kd_far_after)
+        except Exception:
+            pass
+    return PluginResult(
+        ok=rep.accepted,
+        summary=f"MIT Auto-Tuner ({style}, {backend_name}): {'ACCEPTED' if rep.accepted else 'ROLLED BACK: ' + rep.rollback_reason}",
+        data={
+            "accepted": rep.accepted,
+            "rollback_reason": rep.rollback_reason,
+            "kp_before": rep.kp_before,
+            "kp_after": rep.kp_after,
+            "kd_near_after": rep.kd_near_after,
+            "kd_far_after": rep.kd_far_after,
+            "snapshot_path": str(rep.snapshot_path) if rep.snapshot_path else "",
+        },
+        error="" if rep.accepted else rep.rollback_reason,
+    )
+
+
+def _apply_gravity(ctx, config, stale):
+    keys = ("gravity_ff_scale", "gravity_ff_bias_nm", "gravity_payload_delta_inertial",
+            "gravity_static_delta", "gravity_static_delta_hash", "gravity_model_mode",
+            "gravity_static_base_cols", "gravity_static_base_params",
+            "gravity_static_base_offset_nm", "gravity_static_base_hash")
+    result = ctx.bridge.set_gravity_scale(**{k: getattr(config, k) for k in keys}, gravity_stale=stale)
+    if not result.get("ok"):
+        raise RuntimeError("RT 拒绝重力模型")
+
+
+def _measured(ctx, fallback):
+    if ctx.bridge.backend_name != "real":
+        return np.asarray(fallback)
+    st = ctx.bridge.read_joint_state()
+    if (st is None or not st.motors_enabled or st.m6_fault_latched or st.estop_latched
+            or not 0 <= time.monotonic_ns() - st.monotonic_ns <= 100_000_000):
+        raise RuntimeError("关节反馈不可用或已触发保护")
+    return np.asarray(st.q_act_rad, dtype=float)
+
+
+def _run_auto_gravity_friction_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    if ctx.bridge.backend_name != "real" or ctx.execution_mode == ExecutionMode.REAL_DRY_RUN:
+        return _collect_gravity(ctx, params)
+    robot = ctx.profile.primary_robot()
+    cfg = robot.mit_v15.model_copy(deep=True)
+    status = robot.calibration_status.model_copy(deep=True)
+    save_profile_snapshot(ctx.profile, tag="before_real_gravity_validation")
+    committed = False
+    try:
+        result = _collect_gravity(ctx, params)
+        if not result.ok:
+            return result
+        verification = _run_gravity_comp_test_plugin(ctx, {"test_poses_rad": result.data["validation_poses"]})
+        if not verification.ok or ctx.cancel_event.is_set():
+            return PluginResult(ok=False, summary="重力候选参数未通过悬停验证，回滚",
+                                error="hover_validation_failed", data=verification.data)
+        _measured(ctx, None)
+        wall = RightWall.from_robot(robot)
+        if wall.signature != result.data["wall_signature"] or not wall.check_acceptance(robot):
+            raise RuntimeError("装配或验收记录已变化")
+        snapshot = Path(result.data["snapshot_path"])
+        folder = get_assets_root() / "calibrations" / robot.robot_id
+        folder.mkdir(parents=True, exist_ok=True)
+        verified_snapshot = folder / snapshot.name
+        verified_snapshot.write_bytes(snapshot.read_bytes())
+        latest = folder / "dynamics_latest.yaml"
+        staged = latest.with_suffix(".tmp")
+        staged.write_bytes(verified_snapshot.read_bytes())
+        robot.calibration_status.gravity_verified_digest = gravity_digest(wall.signature, robot.mit_v15)
+        robot.calibration_status.gravity_stale = False
+        _apply_gravity(ctx, robot.mit_v15, False)
+        if not ctx.persist_profile():
+            raise RuntimeError("重力参数未保存")
+        try:
+            staged.replace(latest)
+        except OSError:
+            robot.mit_v15 = cfg
+            robot.calibration_status = status
+            if not ctx.persist_profile():
+                ctx.bridge.trigger_estop("gravity_profile_rollback_failed")
+            raise
+        committed = True
+        result.data.update(profile_persisted=True, hover_validation=verification.data,
+                           snapshot_path=str(verified_snapshot))
+        result.summary += "，已通过悬停验证并保存"
+        return result
+    finally:
+        if not committed:
+            robot.mit_v15 = cfg
+            robot.calibration_status = status
+            try:
+                _apply_gravity(ctx, cfg, status.gravity_stale)
+            except Exception:
+                robot.calibration_status.gravity_stale = True
+                ctx.bridge.trigger_estop("gravity_rollback_failed")
+                raise
+
+
+def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Autonomous bidirectional FK+MuJoCo-verified Stage-1 SysID (CPQR static_base_v2 + low-Kp + tau_ff anchor)."""
+    robot = ctx.profile.primary_robot()
+    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    max_speed = min(float(params.get("max_speed_rad_s", 0.30)), 0.40)
+    preset = str(params.get("preset", "") or "").lower()
+    preset_poses = {"quick": 20, "standard": 40, "thorough": 80}.get(preset, 40)
+    num_poses = int(np.clip(int(params.get("num_poses", preset_poses)), 6, 100))
+    bidirectional = bool(params.get("bidirectional", True))
+    use_low_kp = bool(params.get("use_low_kp_collect", True))
+    mjcf_path = getattr(getattr(robot, "assets", None), "mjcf", None)
+
+    st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    q_start = np.asarray(st0.q_act_rad, dtype=np.float64)
+
+    dyn = _build_pinocchio_model(robot)
+    keyframes, excite_diag = build_static_safe_tour(
+        dyn,
+        mjcf_path=mjcf_path,
+        num_poses=num_poses,
+        safety_cfg=robot.safety_shield,
+        bidirectional=bidirectional,
+    )
+    visits = list(excite_diag.get("visits") or [])
+    if not visits:
+        visits = [
+            {"pose_id": i, "direction": 1, "pre_q": None, "post_q": None, "target_q": k.tolist()}
+            for i, k in enumerate(keyframes)
+        ]
+    unique_kf = [
+        np.asarray(v["target_q"], dtype=np.float64) for v in visits if int(v.get("direction", 1)) == 1
+    ] or list(keyframes)
+    probe_plan = select_trim_probe_poses(dyn, unique_kf, safety_cfg=robot.safety_shield, num_probes=6)
+
+    wall = RightWall.from_robot(robot)
+    if ctx.bridge.backend_name == "real" and not dry_run:
+        if not wall.check_acceptance(robot):
+            return PluginResult(ok=False, summary="尚未完成工作站安全验收", error="right_wall")
+        q_start = _measured(ctx, None)
+    full_preview: list[list[float]] = []
+    prev_q = q_start
+    for v in visits:
+        if "via_q" in v:
+            via = np.asarray(v["via_q"])
+            full_preview.extend(_smooth_interp(prev_q, via, steps=12))
+            prev_q = via
+        if v.get("pre_q") is not None:
+            pq = np.asarray(v["pre_q"], dtype=np.float64)
+            full_preview.extend(_smooth_interp(prev_q, pq, steps=10))
+            prev_q = pq
+        tq = np.asarray(v["target_q"], dtype=np.float64)
+        full_preview.extend(_smooth_interp(prev_q, tq, steps=14))
+        prev_q = tq
+
+    wall.require_path(q_start, full_preview)
+    for pr in probe_plan:
+        for sign, key in ((1, "pre_q_plus"), (-1, "pre_q_minus")):
+            over = np.array(pr["q_rad"], float)
+            over[1:5] += sign*.015
+            wall.require_path(prev_q, [pr[key], over, pr["q_rad"]])
+            prev_q = np.asarray(pr["q_rad"])
+    validation_poses = []
+    if ctx.bridge.backend_name == "real":
+        # Hold out three J2/J3/J4 configurations from both fitting and trim.
+        used = unique_kf + [np.asarray(pr["q_rad"]) for pr in probe_plan]
+        for _, base in HOVER_TEST_DEFAULT_POSES:
+            for sign in (1, -1):
+                q = np.asarray(base) + sign*np.array([0.,.045,-.03,.035,0.,0.])
+                if any(np.linalg.norm(q[1:5] - old[1:5]) < .035 for old in used):
+                    continue
+                try:
+                    _, target = validate_hover_poses(dyn, [("验证",q)], safety_cfg=robot.safety_shield)[0]
+                except ValueError:
+                    continue
+                if np.allclose(q, target) and wall.segment_safe(prev_q, target):
+                    validation_poses.append(target.tolist())
+                    prev_q = target
+                    break
+            if len(validation_poses) == 3:
+                break
+        if len(validation_poses) < 3:
+            return PluginResult(ok=False, summary="独立验证姿态不足", error="unsafe_validation")
+    if dry_run:
+        dir_label = "双向往返" if bidirectional else "单向"
+        return PluginResult(
+            ok=True,
+            summary=(
+                f"无奇异{dir_label}静态重力/摩擦辨识轨迹已生成影子预演"
+                f"（{excite_diag.get('pose_count', len(keyframes))} 个姿态 · {len(visits)} 次停靠 · "
+                f"自碰撞检测={'MuJoCo' if excite_diag.get('self_collision_checked') else 'FK包络'} · "
+                f"重力秩={excite_diag.get('base_regressor_rank', '-')}/10 · "
+                f"基底条件数={excite_diag.get('base_regressor_cond', '-')}）"
+            ),
+            data={
+                "dry_run": True,
+                "preset": preset or "standard",
+                "pose_count": int(excite_diag.get("pose_count", len(keyframes))),
+                "visit_count": len(visits),
+                "trim_probe_count": len(probe_plan),
+                "bidirectional": bidirectional,
+                "keyframes": [k.tolist() for k in keyframes],
+                "max_speed_rad_s": max_speed,
+                "excitation_diag": excite_diag,
+            },
+            shadow_trajectory=full_preview,
+        )
+
+    blocked = _check_real_hw_ready(ctx, "自动重力/摩擦辨识")
+    if blocked is not None:
+        return blocked
+
+    # Background telemetry recorder synchronized with dynamic transitions + steady-state pose dwells
+    recorded_t: list[float] = []
+    recorded_q: list[list[float]] = []
+    recorded_dq: list[list[float]] = []
+    recorded_tau: list[list[float]] = []
+    recorded_tau_cmd: list[list[float]] = []
+    recorded_pose_id: list[int] = []
+    recorded_approach_sign: list[int] = []
+    active_pose_id = [-1]
+    active_approach_sign = [0]
+    pass_target_q = [np.zeros(6, dtype=np.float64)]
+    pass_pose_id = [-1]
+    pass_dir = [0]
+    rec_lock = threading.Lock()
+    rec_stop = threading.Event()
+    is_real_hw = ctx.bridge.backend_name == "real"
+    sample_dt_s = 0.02 if is_real_hw else 0.005
+
+    def _sampler_loop() -> None:
+        last_stamp = 0
+        while not rec_stop.is_set() and not ctx.cancel_event.is_set():
+            st = ctx.bridge.read_joint_state()
+            if st is not None and (not is_real_hw or (
+                st.monotonic_ns > last_stamp and 0 <= time.monotonic_ns() - st.monotonic_ns < 100_000_000
+                and st.motors_enabled and not st.estop_latched and not st.m6_fault_latched)):
+                last_stamp = st.monotonic_ns
+                with rec_lock:
+                    pid_cur = int(active_pose_id[0])
+                    sgn_cur = int(active_approach_sign[0])
+                    pt_id = int(pass_pose_id[0])
+                    if is_real_hw and pid_cur >= 0:
+                        if (np.max(np.abs(np.asarray(st.q_act_rad)-unique_kf[pid_cur])) > .015 or
+                                np.max(np.abs(st.dq_act_rad_s)) > .045):
+                            pid_cur = -1
+                    if not is_real_hw and pid_cur < 0 and pt_id >= 0:
+                        pt_q = pass_target_q[0]
+                        pt_dir = int(pass_dir[0])
+                        q_now = np.asarray(st.q_act_rad, dtype=np.float64)
+                        dq_now = np.asarray(st.dq_act_rad_s, dtype=np.float64)
+                        if (
+                            float(np.max(np.abs(q_now[1:5] - pt_q[1:5]))) <= 0.022
+                            and int(np.sum((pt_dir * dq_now[1:5]) >= 0.015)) >= 3
+                        ):
+                            pid_cur = pt_id
+                            sgn_cur = pt_dir
+                    recorded_t.append(time.monotonic())
+                    recorded_q.append(list(st.q_act_rad))
+                    recorded_dq.append(list(st.dq_act_rad_s))
+                    recorded_tau.append(list(st.tau_act_nm))
+                    recorded_tau_cmd.append(list(getattr(st, "tau_cmd_nm", [0.0] * 6)))
+                    recorded_pose_id.append(pid_cur)
+                    recorded_approach_sign.append(sgn_cur)
+            time.sleep(sample_dt_s)
+
+    orig_kp = [float(m.kp) for m in robot.motors[:6]]
+    orig_kd_near = [float(v) for v in robot.mit_v15.gain_sched_kd_near[:6]]
+    orig_kd_far = [float(v) for v in robot.mit_v15.gain_sched_kd_far[:6]]
+    low_kp_applied = False
+    apply_low_kp = bool(use_low_kp and (is_real_hw or bool(params.get("low_kp_in_sim", False))))
+
+    skipped_visits: list[dict[str, Any]] = []
+    sampler = threading.Thread(target=_sampler_loop, name="gravity-sysid-sampler", daemon=True)
+    sampler.start()
+    try:
+        if apply_low_kp and hasattr(ctx.bridge, "set_mit_gains"):
+            try:
+                ctx.bridge.set_mit_gains(
+                    [50.0, 50.0, 50.0, 25.0, 20.0, 15.0],
+                    [5.0, 5.0, 5.0, 1.0, 0.8, 0.5],
+                    [5.0, 5.0, 5.0, 1.0, 0.8, 0.5],
+                )
+                low_kp_applied = True
+                ctx.log_fn("info", "阶段一采集已切换至低刚度 RS MIT 增益 [50/50/50/25/20/15]（消除高刚度偏置失真）")
+                time.sleep(0.15 if is_real_hw else 0.02)
+            except Exception:
+                if is_real_hw:
+                    raise
+                low_kp_applied = False
+
+        prev = q_start
+        seg_steps = 18 if is_real_hw else 3
+        seg_dt_s = 0.02 if is_real_hw else 0.002
+        tol_main = 0.015 if is_real_hw else 0.08
+        tol_pre = 0.025 if is_real_hw else 0.08
+        for idx, v in enumerate(visits, start=1):
+            if ctx.cancel_event.is_set():
+                return PluginResult(ok=False, summary="自动重力/摩擦辨识已被人工取消", error="cancelled")
+            sf = ctx.bridge.get_safety_status()
+            if sf.estop_latched or sf.m6_fault_latched:
+                return PluginResult(
+                    ok=False,
+                    summary=f"安全保护触发（E-Stop={sf.estop_latched}, M6={sf.m6_reason}），已中止辨识扫动",
+                    error="safety_aborted",
+                )
+            with rec_lock:
+                active_pose_id[0] = -1
+                active_approach_sign[0] = 0
+            dir_sym = "+" if int(v["direction"]) >= 0 else "-"
+            if is_real_hw or idx in (1, len(visits)) or idx % 10 == 0:
+                ctx.log_fn(
+                    "info",
+                    f"静力学重力采集 {idx}/{len(visits)} (位姿#{int(v['pose_id']) + 1} · {dir_sym}向 · v≤{max_speed:.2f} rad/s)",
+                )
+
+            for waypoint in (v.get("via_q"), v.get("pre_q")):
+                if waypoint is None:
+                    continue
+                pq = np.asarray(waypoint, dtype=np.float64)
+                prev = _measured(ctx, prev)
+                pre_seg = _smooth_interp(prev, pq, steps=max(6, seg_steps - 4) if is_real_hw else 2)
+                res_pre = ctx.bridge.stream_joint_trajectory(
+                    pre_seg,
+                    gripper_deg=float(st0.gripper_deg),
+                    holder="auto_gravity_sysid",
+                    mode=ControlMode.TRAJ_TRACK,
+                    max_speed_rad_s=max_speed,
+                    cbf_enabled=False,
+                    dt_s=seg_dt_s,
+                    dry_run=False,
+                    cancel_event=ctx.cancel_event,
+                    require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
+                    arrival_tol_rad=tol_pre,
+                )
+                if not res_pre.get("ok", False):
+                    err_str = str(res_pre.get("error", "stream_failed"))
+                    if err_str == "estop_or_m6_latched":
+                        return PluginResult(ok=False, summary=f"安全保护触发，已中止停靠 {idx}", error="safety_aborted")
+                    return PluginResult(ok=False, summary=f"停靠 {idx} 预备位未到达", error=err_str)
+                prev = _measured(ctx, pq)
+
+            tq = np.asarray(v["target_q"], dtype=np.float64)
+            pid_v = int(v["pose_id"])
+            sgn_v = int(v["direction"])
+            seg = _smooth_interp(prev, tq, steps=seg_steps if is_real_hw else 2)
+            res = ctx.bridge.stream_joint_trajectory(
+                seg,
+                gripper_deg=float(st0.gripper_deg),
+                holder="auto_gravity_sysid",
+                mode=ControlMode.TRAJ_TRACK,
+                max_speed_rad_s=min(0.28, max_speed) if is_real_hw else max_speed,
+                cbf_enabled=False,
+                dt_s=seg_dt_s,
+                dry_run=False,
+                cancel_event=ctx.cancel_event,
+                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
+                arrival_tol_rad=tol_main,
+            )
+            if not res.get("ok", False):
+                err_str = str(res.get("error", "stream_failed"))
+                if err_str == "estop_or_m6_latched":
+                    return PluginResult(ok=False, summary=f"安全保护触发，已中止停靠 {idx}", error="safety_aborted")
+                return PluginResult(ok=False, summary=f"停靠 {idx} 未到达", error=err_str)
+            prev = _measured(ctx, tq)
+
+            if is_real_hw:
+                # Dual standstill gate (velocity <= 0.04 rad/s + step diff < 0.003 rad over 0.15s) matching rebot_arm_collect_data.py
+                settle_start = time.monotonic()
+                quiet_since = 0.0
+                q_prev_chk: np.ndarray | None = None
+                while time.monotonic() - settle_start < 1.4 and not ctx.cancel_event.is_set():
+                    st_chk = ctx.bridge.read_joint_state()
+                    if st_chk is not None:
+                        q_now_chk = np.asarray(st_chk.q_act_rad, dtype=np.float64)
+                        dq_ok = float(np.max(np.abs(st_chk.dq_act_rad_s))) <= 0.045
+                        step_ok = q_prev_chk is not None and float(np.max(np.abs(q_now_chk - q_prev_chk))) <= 0.003
+                        q_prev_chk = q_now_chk
+                        if dq_ok and step_ok:
+                            if quiet_since <= 0.0:
+                                quiet_since = time.monotonic()
+                            elif time.monotonic() - quiet_since >= 0.15:
+                                break
+                        else:
+                            quiet_since = 0.0
+                    time.sleep(0.03)
+                else:
+                    return PluginResult(ok=False, summary="标定停靠未稳定", error="settle_timeout")
+                if np.max(np.abs(_measured(ctx, tq)-tq)) > tol_main:
+                    return PluginResult(ok=False, summary="静止位置超差", error="position_error")
+            else:
+                time.sleep(0.001)
+
+            with rec_lock:
+                active_pose_id[0] = pid_v
+                active_approach_sign[0] = sgn_v
+            time.sleep(0.45 if is_real_hw else 0.004)
+            with rec_lock:
+                active_pose_id[0] = -1
+                active_approach_sign[0] = 0
+    finally:
+        rec_stop.set()
+        sampler.join(timeout=1.0)
+        if low_kp_applied and hasattr(ctx.bridge, "set_mit_gains"):
+            try:
+                ctx.bridge.set_mit_gains(orig_kp, orig_kd_near, orig_kd_far)
+            except Exception:
+                if is_real_hw:
+                    ctx.bridge.trigger_estop("gain_restore_failed")
+                    raise
+
+    with rec_lock:
+        t_arr = np.asarray(recorded_t, dtype=np.float64)
+        q_arr = np.asarray(recorded_q, dtype=np.float64)
+        dq_arr = np.asarray(recorded_dq, dtype=np.float64)
+        tau_arr = np.asarray(recorded_tau, dtype=np.float64)
+        pose_id_arr = np.asarray(recorded_pose_id, dtype=np.int64)
+        approach_arr = np.asarray(recorded_approach_sign, dtype=np.int64)
+
+    if ctx.cancel_event.is_set():
+        return PluginResult(ok=False, summary="取消标定", error="cancelled")
+    if is_real_hw:
+        _measured(ctx, None)
+        if any(np.count_nonzero((pose_id_arr == v["pose_id"]) & (approach_arr == v["direction"])) < 10 for v in visits):
+            return PluginResult(ok=False, summary="实测停靠样本不完整", error="missing_visits")
+    if len(q_arr) < 16:
+        return PluginResult(
+            ok=False,
+            summary=f"采集到的遥测帧不足（仅 {len(q_arr)} 帧），无法拟合重力与摩擦参数",
+            error="insufficient_samples",
+        )
+
+    q_spread = float(np.max(np.std(q_arr[:, :4], axis=0)))
+    if is_real_hw and q_spread < 0.05:
+        return PluginResult(
+            ok=False,
+            summary=f"真机扫动幅度不足 (std={q_spread:.3f} rad < 0.05 rad)，请检查电机使能与限位",
+            error="insufficient_motion_spread",
+        )
+
+    ddq_arr: np.ndarray | None = None
+    if len(t_arr) >= 5:
+        t_rel = np.cumsum(np.concatenate([[0.0], np.maximum(np.diff(t_arr), 1e-3)]))
+        ddq_arr = np.gradient(dq_arr, t_rel, axis=0)
+
+    tau_g = np.asarray([dyn.gravity(row) for row in q_arr], dtype=np.float64)
+    payload_reg = np.asarray([dyn.payload_gravity_regressor(row) for row in q_arr], dtype=np.float64)
+    static_reg = np.asarray([dyn.static_gravity_regressor(row) for row in q_arr], dtype=np.float64)
+    arm6_static_reg = np.asarray([dyn.arm6_static_gravity_regressor(row) for row in q_arr], dtype=np.float64)
+
+    # On pure mock backend without physical gravity load, synthesize realistic bidirectional sweep torques
+    tau_act_diag: np.ndarray | None = None
+    tau_cmd_diag: np.ndarray | None = None
+    torque_source = "sim_mock_pinocchio"
+    if ctx.bridge.backend_name == "mock" or (not is_real_hw and float(np.std(tau_arr)) < 1e-4):
+        if float(np.std(q_arr[:, :4])) < 0.25 or int(np.sum(approach_arr < 0)) < 10:
+            syn_q, syn_dq, syn_pid, syn_sign = [], [], [], []
+            prev_k = q_start
+            for v in visits:
+                kf = np.asarray(v["target_q"], dtype=np.float64)
+                sgn = int(v["direction"])
+                pid = int(v["pose_id"])
+                for m_i in range(1, 10):
+                    u = m_i / 9.0
+                    s = u * u * (3.0 - 2.0 * u)
+                    ds = (6.0 * u * (1.0 - u)) / 2.0
+                    syn_q.append((1.0 - s) * prev_k + s * kf)
+                    syn_dq.append(ds * (kf - prev_k))
+                    syn_pid.append(-1)
+                    syn_sign.append(0)
+                for _ in range(6):
+                    syn_q.append(kf.copy())
+                    syn_dq.append(np.zeros(6, dtype=np.float64))
+                    syn_pid.append(pid)
+                    syn_sign.append(sgn)
+                prev_k = kf
+            q_arr = np.asarray(syn_q, dtype=np.float64)
+            dq_arr = np.asarray(syn_dq, dtype=np.float64)
+            pose_id_arr = np.asarray(syn_pid, dtype=np.int64)
+            approach_arr = np.asarray(syn_sign, dtype=np.int64)
+            ddq_arr = np.zeros_like(dq_arr)
+            q_spread = float(np.max(np.std(q_arr[:, :4], axis=0)))
+            tau_g = np.asarray([dyn.gravity(row) for row in q_arr], dtype=np.float64)
+            payload_reg = np.asarray([dyn.payload_gravity_regressor(row) for row in q_arr], dtype=np.float64)
+            static_reg = np.asarray([dyn.static_gravity_regressor(row) for row in q_arr], dtype=np.float64)
+            arm6_static_reg = np.asarray([dyn.arm6_static_gravity_regressor(row) for row in q_arr], dtype=np.float64)
+
+        rng = np.random.default_rng(19)
+        pi_nom6 = dyn.arm6_nominal_inertial_params()
+        pi_pert6 = np.zeros(24, dtype=np.float64)
+        # Synthesize realistic proximal/distal inertia deviation on canonical 6-DOF links
+        for b_i in range(6):
+            g_b = np.array([pi_nom6[10 * b_i + k] for k in range(4)], dtype=np.float64)
+            scale_b = 0.10 if b_i == 1 else (-0.15 if b_i == 5 else 0.03)
+            pi_pert6[4 * b_i : 4 * b_i + 4] = scale_b * g_b
+        motion_sign = np.where(np.abs(dq_arr) > 0.01, np.tanh(dq_arr / 0.03), approach_arr[:, None] * 0.85)
+        tau_arr = (
+            tau_g
+            + np.einsum("nij,j->ni", arm6_static_reg, pi_pert6)
+            + 0.14 * motion_sign
+            + 0.05 * dq_arr
+            + rng.normal(0.0, 0.008, size=tau_g.shape)
+        )
+        data_source = "sim_mock_pinocchio"
+        torque_source = "sim_mock_pinocchio"
+    else:
+        data_source = "real_auto_sweep_pinocchio" if is_real_hw else "mujoco_auto_sweep_pinocchio"
+        with rec_lock:
+            tau_cmd_arr = np.asarray(recorded_tau_cmd, dtype=np.float64)
+        # Use tau_act_nm (free from kp=216 quantization blowup) as primary Stage 1 torque;
+        # keep tau_cmd_nm as telemetry diagnostic and refine exact tau_ff channel in Stage 2!
+        if tau_cmd_arr.shape == tau_arr.shape and float(np.max(np.abs(tau_cmd_arr[:, 1:5]))) > 0.05:
+            tau_cmd_diag = tau_cmd_arr
+        torque_source = "tau_act_nm"
+
+    before_scale = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]]
+    before_bias = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]]
+    before_pdelta = [round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]]
+    asset_hash = str(getattr(robot.assets, "compiled_hash", "") or "")
+    hover_eval_reg = [
+        (lbl, dyn.gravity(np.asarray(hq, dtype=np.float64)), dyn.static_gravity_regressor(np.asarray(hq, dtype=np.float64)))
+        for lbl, hq in HOVER_TEST_DEFAULT_POSES
+    ]
+    mock_save_dir = (
+        (get_assets_root() / "calibrations" / f"{robot.robot_id}_mock")
+        if ctx.bridge.backend_name == "mock"
+        else None
+    )
+
+    # Stage 2: 6-pose low-Kp closed-loop pure-tau_ff equilibrium trim probe on real/mujoco hardware
+    trim_probe_results: list[dict[str, Any]] = []
+    run_stage2_probe = bool(
+        (is_real_hw or bool(params.get("run_probe_in_mock", False)))
+        and bool(params.get("enable_trim_probe", True))
+        and probe_plan
+        and hasattr(ctx.bridge, "start_gravity_trim_probe")
+    )
+    if run_stage2_probe and not ctx.cancel_event.is_set():
+        # Preliminary Stage 1 fit hot-reloaded into L0 so the Stage 2 integrator starts near true equilibrium
+        prelim_fit = fit_gravity_and_friction(
+            tau_g,
+            tau_arr,
+            dq_arr,
+            ddq_meas=ddq_arr,
+            robot_id=robot.robot_id,
+            write_snapshot=False,
+            prev_gravity_scale=before_scale,
+            payload_regressors=payload_reg,
+            pose_ids=pose_id_arr,
+            static_regressors=static_reg,
+            arm6_static_regressors=arm6_static_reg,
+            approach_signs=approach_arr,
+            q_meas=q_arr,
+            static_delta_hash=asset_hash,
+            nominal_static_params=dyn.nominal_static_params(),
+            hover_eval_regressors=hover_eval_reg,
+            tau_cmd_meas=tau_cmd_diag,
+            torque_source=torque_source,
+        )
+        if not math.isfinite(prelim_fit.residual_rmse_nm) or prelim_fit.residual_rmse_nm > 1.2:
+            return PluginResult(ok=False, summary="初拟合误差过大", error="preliminary_fit_failed")
+        if is_real_hw:
+            try:
+                pre_rt = ctx.bridge.set_gravity_scale(
+                    compute_applied_gravity_scale(prelim_fit, before_scale),
+                    gravity_stale=True,
+                    gravity_ff_bias_nm=compute_applied_gravity_bias(prelim_fit),
+                    gravity_payload_delta_inertial=compute_applied_payload_delta(prelim_fit),
+                    gravity_static_delta=compute_applied_static_delta(prelim_fit)[0],
+                    gravity_static_delta_hash=compute_applied_static_delta(prelim_fit)[1],
+                )
+                if not pre_rt.get("ok"):
+                    raise RuntimeError("精校前 RT 参数加载失败")
+            except Exception as exc:
+                return PluginResult(ok=False, summary=str(exc), error="preliminary_rt_failed")
+
+        ctx.log_fn(
+            "info",
+            f"开始第二阶段 {len(probe_plan)} 姿态低刚度纯 tau_ff 闭环平衡精校（直测 FREE_TEACH 生效通道真值）…",
+        )
+        st_cur = ctx.bridge.read_joint_state()
+        prev_p = np.asarray(st_cur.q_act_rad, dtype=np.float64) if st_cur is not None else prev
+        for p_idx, pr in enumerate(probe_plan, start=1):
+            if ctx.cancel_event.is_set():
+                break
+            qt_arr = np.asarray(pr["q_rad"], dtype=np.float64)
+            dir_outcomes: dict[int, dict[str, Any]] = {}
+            for sgn in (1, -1):
+                if ctx.cancel_event.is_set():
+                    break
+                pq_arr = np.asarray(pr["pre_q_plus"] if sgn > 0 else pr["pre_q_minus"], dtype=np.float64)
+                mv = ctx.bridge.stream_joint_trajectory(
+                    _smooth_interp(prev_p, pq_arr, steps=16 if is_real_hw else 4),
+                    gripper_deg=float(st0.gripper_deg),
+                    holder="auto_gravity_sysid_probe",
+                    mode=ControlMode.TRAJ_TRACK,
+                    max_speed_rad_s=min(0.26, max_speed),
+                    cbf_enabled=False,
+                    dt_s=0.02 if is_real_hw else 0.005,
+                    dry_run=False,
+                    cancel_event=ctx.cancel_event,
+                    require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
+                    arrival_tol_rad=0.015 if is_real_hw else 0.03,
+                    wait_in_mock=not is_real_hw,
+                )
+                if not mv.get("ok", False):
+                    if mv.get("error") == "estop_or_m6_latched":
+                        return PluginResult(ok=False, summary="安全保护触发，已中止 Stage 2 精校", error="safety_aborted")
+                    return PluginResult(ok=False, summary="精校移动失败", error=str(mv.get("error")))
+                prev_p = _measured(ctx, pq_arr)
+                time.sleep(0.12 if is_real_hw else 0.02)
+
+                st_res = ctx.bridge.start_gravity_trim_probe(
+                    pr["q_rad"],
+                    direction=sgn,
+                    creep_speed_rad_s=0.040 if is_real_hw else 0.055,
+                    settle_timeout_s=1.6 if is_real_hw else 1.2,
+                    capture_s=0.35 if is_real_hw else 0.12,
+                )
+                if not st_res.get("ok", False):
+                    return PluginResult(ok=False, summary="精校启动失败", error=str(st_res.get("error")))
+                probe_res: dict[str, Any] = {}
+                try:
+                    t_wait0 = time.monotonic()
+                    while time.monotonic() - t_wait0 < 6.5:
+                        if ctx.cancel_event.is_set():
+                            ctx.bridge.stop_gravity_trim_probe("cancelled")
+                            return PluginResult(ok=False, summary="自动重力/摩擦辨识已被人工取消", error="cancelled")
+                        probe_res = ctx.bridge.get_gravity_trim_probe()
+                        if probe_res.get("done"):
+                            break
+                        time.sleep(0.05 if is_real_hw else 0.015)
+                finally:
+                    if not probe_res.get("done"):
+                        ctx.bridge.stop_gravity_trim_probe("timeout_or_interrupted")
+                if probe_res.get("ok") and probe_res.get("done"):
+                    dir_outcomes[sgn] = probe_res
+                    prev_p = _measured(ctx, qt_arr)
+                elif is_real_hw:
+                    return PluginResult(ok=False, summary="精校未通过", error="trim_failed")
+
+            if 1 in dir_outcomes and -1 in dir_outcomes:
+                rp, rn = dir_outcomes[1], dir_outcomes[-1]
+                ff_p = np.asarray(rp["tau_ff_med_nm"][:6], dtype=np.float64)
+                ff_n = np.asarray(rn["tau_ff_med_nm"][:6], dtype=np.float64)
+                kp_p = np.asarray(rp.get("tau_kp_err_med_nm", [0.0] * 6)[:6], dtype=np.float64)
+                kp_n = np.asarray(rn.get("tau_kp_err_med_nm", [0.0] * 6)[:6], dtype=np.float64)
+                act_p = np.asarray(rp.get("tau_act_med_nm", [0.0] * 6)[:6], dtype=np.float64)
+                act_n = np.asarray(rn.get("tau_act_med_nm", [0.0] * 6)[:6], dtype=np.float64)
+                kp_err_avg = 0.5 * (kp_p + kp_n)
+                if float(np.max(np.abs(kp_err_avg[1:5]))) <= 0.14:
+                    q_avg = 0.5 * (
+                        np.asarray(rp.get("q_act_med_rad", pr["q_rad"])[:6], dtype=np.float64)
+                        + np.asarray(rn.get("q_act_med_rad", pr["q_rad"])[:6], dtype=np.float64)
+                    )
+                    tau_ff_true = 0.5 * (ff_p + ff_n) + kp_err_avg
+                    fc_est = 0.5 * (ff_p - ff_n)
+                    tau_act_avg = 0.5 * (act_p + act_n)
+                    trim_probe_results.append(
+                        {
+                            "label": pr["label"],
+                            "q_rad": q_avg.tolist(),
+                            "g_model_nm": dyn.gravity(q_avg).tolist(),
+                            "static_regressor": dyn.static_gravity_regressor(q_avg).tolist(),
+                            "arm6_static_regressor": dyn.arm6_static_gravity_regressor(q_avg).tolist(),
+                            "payload_regressor": dyn.payload_gravity_regressor(q_avg).tolist(),
+                            "tau_ff_plus_nm": ff_p.tolist(),
+                            "tau_ff_minus_nm": ff_n.tolist(),
+                            "tau_ff_true_nm": tau_ff_true.tolist(),
+                            "fc_est_nm": fc_est.tolist(),
+                            "kp_err_nm": kp_err_avg.tolist(),
+                            "tau_act_med_nm": tau_act_avg.tolist(),
+                        }
+                    )
+                    ctx.log_fn(
+                        "info",
+                        f"[Stage2 精校 {p_idx}/{len(probe_plan)} · {pr['label']}] "
+                        f"J2={tau_ff_true[1]:+.2f} (±{abs(fc_est[1]):.2f}, kp残差={kp_err_avg[1]:+.3f}) · "
+                        f"J3={tau_ff_true[2]:+.2f} · J4={tau_ff_true[3]:+.2f} · J5={tau_ff_true[4]:+.2f} Nm",
+                    )
+
+        if len(trim_probe_results) >= 3:
+            torque_source = "two_stage_tau_ff_probe"
+
+    # Compute numerical gravity Jacobians dg/dq at Stage 1 poses for read-only zero-offset diagnostic
+    distinct_s1 = sorted({int(p) for p in pose_id_arr.tolist() if int(p) >= 0})
+    jg_s1: np.ndarray | None = None
+    if len(distinct_s1) >= 6:
+        jg_list: list[np.ndarray] = []
+        eps_j = 1e-4
+        for pid in distinct_s1:
+            pm = (pose_id_arr == pid) & np.all(np.isfinite(q_arr), axis=1)
+            q_med = np.median(q_arr[pm], axis=0)
+            Jg_p = np.zeros((6, 6), dtype=np.float64)
+            for j in range(6):
+                qp = q_med.copy()
+                qm = q_med.copy()
+                qp[j] += eps_j
+                qm[j] -= eps_j
+                Jg_p[:, j] = (dyn.gravity(qp) - dyn.gravity(qm)) / (2.0 * eps_j)
+            jg_list.append(Jg_p)
+        jg_s1 = np.asarray(jg_list, dtype=np.float64)
+
+    fit = fit_gravity_and_friction(
+        tau_g,
+        tau_arr,
+        dq_arr,
+        ddq_meas=ddq_arr,
+        robot_id=robot.robot_id,
+        save_dir=mock_save_dir or (get_assets_root() / "calibrations" / (robot.robot_id + ("_candidate" if is_real_hw else "_mujoco"))),
+        prev_gravity_scale=before_scale,
+        payload_regressors=payload_reg,
+        pose_ids=pose_id_arr,
+        static_regressors=static_reg,
+        arm6_static_regressors=arm6_static_reg,
+        approach_signs=approach_arr,
+        q_meas=q_arr,
+        static_delta_hash=asset_hash,
+        nominal_static_params=dyn.nominal_static_params(),
+        hover_eval_regressors=hover_eval_reg,
+        tau_act_meas=tau_act_diag,
+        tau_cmd_meas=tau_cmd_diag,
+        torque_source=torque_source,
+        trim_probe_poses=trim_probe_results or None,
+        gravity_jacobians=jg_s1,
+    )
+    fit_quality_ok = bool(math.isfinite(fit.residual_rmse_nm) and fit.residual_rmse_nm <= 1.2)
+    applied_scale = compute_applied_gravity_scale(fit, before_scale)
+    applied_bias = compute_applied_gravity_bias(fit)
+    applied_pdelta = compute_applied_payload_delta(fit)
+    applied_sdelta, applied_sdelta_hash = compute_applied_static_delta(fit)
+    applied_sbase = compute_applied_static_base(fit)
+    static_delta_active = bool(fit.base_delta_accepted and applied_sdelta)
+    static_base_active = bool(fit.static_base_accepted and applied_sbase["gravity_model_mode"] == "static_base_v2")
+    applied_to_rt = False
+    profile_persisted = False
+    backup_snapshot_path = ""
+    snap_after_path = ""
+
+    if ctx.cancel_event.is_set():
+        return PluginResult(ok=False, summary="取消标定", error="cancelled")
+    if fit_quality_ok:
+        try:
+            backup_snapshot_path = str(save_profile_snapshot(ctx.profile, tag="pre_auto_gravity_sysid"))
+        except Exception:
+            backup_snapshot_path = ""
+        robot.mit_v15.gravity_ff_scale = list(applied_scale)
+        robot.mit_v15.gravity_ff_bias_nm = list(applied_bias)
+        robot.mit_v15.gravity_payload_delta_inertial = list(applied_pdelta)
+        robot.mit_v15.gravity_static_delta = list(applied_sdelta)
+        robot.mit_v15.gravity_static_delta_hash = applied_sdelta_hash
+        robot.mit_v15.gravity_model_mode = applied_sbase["gravity_model_mode"]
+        robot.mit_v15.gravity_static_base_cols = list(applied_sbase["gravity_static_base_cols"])
+        robot.mit_v15.gravity_static_base_params = list(applied_sbase["gravity_static_base_params"])
+        robot.mit_v15.gravity_static_base_offset_nm = list(applied_sbase["gravity_static_base_offset_nm"])
+        robot.mit_v15.gravity_static_base_hash = str(applied_sbase["gravity_static_base_hash"])
+        robot.calibration_status.gravity_stale = is_real_hw
+        robot.calibration_status.gravity_verified_digest = ""
+        robot.calibration_status.last_updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            rt_res = ctx.bridge.set_gravity_scale(
+                applied_scale,
+                gravity_ff_bias_nm=applied_bias,
+                gravity_payload_delta_inertial=applied_pdelta,
+                gravity_static_delta=applied_sdelta,
+                gravity_static_delta_hash=applied_sdelta_hash,
+                gravity_model_mode=applied_sbase["gravity_model_mode"],
+                gravity_static_base_cols=applied_sbase["gravity_static_base_cols"],
+                gravity_static_base_params=applied_sbase["gravity_static_base_params"],
+                gravity_static_base_offset_nm=applied_sbase["gravity_static_base_offset_nm"],
+                gravity_static_base_hash=applied_sbase["gravity_static_base_hash"],
+                gravity_stale=is_real_hw,
+            )
+            applied_to_rt = bool(isinstance(rt_res, dict) and rt_res.get("ok"))
+        except Exception:
+            applied_to_rt = False
+        if is_real_hw and not applied_to_rt:
+            return PluginResult(ok=False, summary="实时重力参数加载失败", error="rt_failed")
+        profile_persisted = not is_real_hw and bool(ctx.persist_profile())
+        try:
+            snap_after_path = "" if is_real_hw else str(save_profile_snapshot(ctx.profile, tag="auto_gravity_sysid"))
+        except Exception:
+            snap_after_path = ""
+
+    rt_tag = "已热生效至 RT 底层" if applied_to_rt else "RT 未热重载"
+    persist_tag = "并已保存 Profile" if profile_persisted else ""
+    warn_tag = "" if fit_quality_ok else f"（RMSE={fit.residual_rmse_nm:.3f} Nm 超过 1.2 Nm 阈值，未自动覆盖参数）"
+    bias_src_log = applied_sbase["gravity_static_base_offset_nm"] if static_base_active else applied_bias
+    bias_tag = (
+        f" · 偏置 J2={bias_src_log[1]:+.3f}, J3={bias_src_log[2]:+.3f}"
+        if any(abs(b) >= 0.01 for b in bias_src_log[1:5])
+        else ""
+    )
+    cv_tag = "LOO-CV" if fit.cv_method == "loo" else "5折CV"
+    if static_base_active:
+        model_tag = f" · 精确10维CPQR基底(秩{fit.static_base_rank}/10 · Tukey剔除{fit.tukey_rejected_count}点 · {cv_tag} {fit.cv_rmse_base_nm:.3f} Nm)"
+    elif static_delta_active and fit.cv_rmse_legacy_nm is not None and fit.cv_rmse_base_nm is not None:
+        model_tag = f" · 全臂基底模型({cv_tag} {fit.cv_rmse_legacy_nm:.3f}→{fit.cv_rmse_base_nm:.3f} Nm)"
+    elif fit.payload_delta_accepted:
+        model_tag = f" · 负载增量 Δm={applied_pdelta[0]:+.3f} kg"
+    else:
+        model_tag = ""
+    if fit.tau_act_vs_cmd:
+        j2_ac = fit.tau_act_vs_cmd[1]
+        if abs(float(j2_ac.get("gain", 1.0)) - 1.0) > 0.03 or abs(float(j2_ac.get("offset_nm", 0.0))) > 0.06:
+            ctx.log_fn(
+                "info",
+                f"检测到 J2 电机电流估算偏差 (tau_act={j2_ac['gain']:.4f}*tau_cmd{j2_ac['offset_nm']:+.3f} Nm)，"
+                f"本次已直接基于 L0 指令力矩 ({fit.torque_source}) 完成无偏拟合",
+            )
+
+    if fit.zero_offset_diag_deg and max(abs(float(fit.zero_offset_diag_deg[1])), abs(float(fit.zero_offset_diag_deg[2]))) >= 3.0:
+        ctx.log_fn(
+            "info",
+            f"[零点诊断] 检测到等效关节零偏 J2={fit.zero_offset_diag_deg[1]:+.1f}°, "
+            f"J3={fit.zero_offset_diag_deg[2]:+.1f}°（仅诊断提示，不改动 joint_offset_rad）",
+        )
+    probe_tag = (
+        f" · Stage2精校 {fit.trim_probe_count} 姿 (RMSE {fit.trim_probe_rmse_nm:.3f} Nm)"
+        if fit.trim_probe_count and fit.trim_probe_rmse_nm is not None
+        else ""
+    )
+
+    return PluginResult(
+        ok=fit_quality_ok,
+        summary=(
+            f"自动重力/负载/摩擦辨识完成（{fit.static_pose_count or int(excite_diag.get('pose_count', len(keyframes)))} 位姿 · "
+            f"{len(visits)} 次停靠 · {len(q_arr)} 帧 · RMSE {fit.residual_rmse_nm:.4f} Nm · "
+            f"J2={applied_scale[1]:.3f}, J3={applied_scale[2]:.3f}, J4={applied_scale[3]:.3f}, J5={applied_scale[4]:.3f}"
+            f"{bias_tag}{model_tag}{probe_tag} · {rt_tag}{persist_tag}{warn_tag}）"
+        ),
+        data={
+            "data_source": data_source,
+            "torque_source": fit.torque_source,
+            "cv_method": fit.cv_method,
+            "tau_act_vs_cmd": fit.tau_act_vs_cmd,
+            "channel_align": fit.channel_align,
+            "zero_offset_diag_deg": fit.zero_offset_diag_deg,
+            "trim_probe_count": int(fit.trim_probe_count),
+            "trim_probe_rmse_nm": fit.trim_probe_rmse_nm,
+            "trim_probe_worst_nm": fit.trim_probe_worst_nm,
+            "pose_count": int(excite_diag.get("pose_count", len(keyframes))),
+            "visit_count": len(visits),
+            "bidirectional": bidirectional,
+            "validation_poses": validation_poses,
+            "wall_signature": wall.signature,
+            "skipped_visits": skipped_visits,
+            "static_pose_count": int(fit.static_pose_count),
+            "samples_collected": int(len(q_arr)),
+            "filtered_samples_per_joint": fit.filtered_samples_per_joint or [],
+            "q_spread_rad": round(q_spread, 4),
+            "fit_quality_ok": fit_quality_ok,
+            "model_type": fit.model_type,
+            "base_delta_accepted": bool(fit.base_delta_accepted),
+            "static_delta_active": static_delta_active,
+            "static_delta_hash": applied_sdelta_hash,
+            "static_base_accepted": bool(fit.static_base_accepted),
+            "static_base_active": static_base_active,
+            "static_base_rank": int(fit.static_base_rank),
+            "static_base_hash": str(applied_sbase.get("gravity_static_base_hash", "")),
+            "tukey_rejected_count": int(fit.tukey_rejected_count),
+            "low_kp_collected": low_kp_applied,
+            "static_npz_path": str(fit.static_npz_path or ""),
+            "cv_rmse_legacy_nm": fit.cv_rmse_legacy_nm,
+            "cv_rmse_base_nm": fit.cv_rmse_base_nm,
+            "per_joint_cv_legacy_nm": fit.per_joint_cv_legacy_nm,
+            "per_joint_cv_base_nm": fit.per_joint_cv_base_nm,
+            "per_joint_rmse_after_nm": fit.per_joint_rmse_after_nm,
+            "static_friction_est_nm": fit.static_friction_est_nm,
+            "worst_pose_residual_nm": fit.worst_pose_residual_nm,
+            "worst_pose": fit.worst_pose_info,
+            "gravity_scale": applied_scale if fit_quality_ok else fit.gravity_scale,
+            "gravity_scale_before": before_scale,
+            "gravity_scale_after": applied_scale,
+            "gravity_bias_nm_before": before_bias,
+            "gravity_bias_nm_after": applied_bias,
+            "payload_delta_inertial": applied_pdelta,
+            "payload_delta_before": before_pdelta,
+            "payload_delta_accepted": bool(fit.payload_delta_accepted),
+            "cv_rmse_before_payload_nm": fit.cv_rmse_before_payload_nm,
+            "cv_rmse_after_payload_nm": fit.cv_rmse_after_payload_nm,
+            "gravity_excitation_span_nm": fit.gravity_excitation_span_nm or [],
+            "excitation_diag": {k: v for k, v in excite_diag.items() if k != "visits"},
+            "applied_to_rt": applied_to_rt,
+            "profile_persisted": profile_persisted,
+            "backup_snapshot_path": backup_snapshot_path,
+            "profile_snapshot_path": snap_after_path,
+            "torque_bias_nm": fit.torque_bias_nm,
+            "coulomb_nm": fit.coulomb_nm,
+            "viscous_nms_rad": fit.viscous_nms_rad,
+            "residual_rmse_nm": fit.residual_rmse_nm,
+            "snapshot_path": str(fit.snapshot_path) if fit.snapshot_path else "",
+        },
+        error="" if fit_quality_ok else "residual_rmse_too_high",
+        shadow_trajectory=full_preview,
+    )
+
+
+def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Stage-2 multi-segment C2 Fourier excitation + CAD-free physically feasible SDP identification."""
+    robot = ctx.profile.primary_robot()
+    phase = str(params.get("phase", "preflight") or "preflight").lower()
+    if ctx.execution_mode == ExecutionMode.REAL_DRY_RUN:
+        phase = "preflight"
+    n_train = int(np.clip(int(params.get("n_train_segments", 6)), 2, 10))
+    n_val = int(np.clip(int(params.get("n_val_segments", 2)), 1, 4))
+    filter_cutoff_hz = float(params.get("filter_cutoff_hz", 2.5))
+    trim_edges = int(np.clip(int(params.get("trim_edges", 80)), 0, 200))
+    default_spd = 0.5 if phase == "half_speed_test" else 1.0
+    speed_scale = float(np.clip(float(params.get("speed_scale", default_spd)), 0.2, 1.0))
+    max_vel = float(np.clip(float(params.get("max_vel_rad_s", 1.0)) * speed_scale, 0.25, 1.35))
+    max_acc = float(np.clip(float(params.get("max_acc_rad_s2", 3.5)) * speed_scale, 0.5, 4.5))
+    apply_to_rt = bool(params.get("apply_to_rt", True))
+    enable_traj_dyn_ff = bool(params.get("enable_traj_dyn_ff", False))
+    fric_assist_scale = float(np.clip(float(params.get("free_teach_fric_assist_scale", robot.mit_v15.free_teach_fric_assist_scale)), 0.0, 0.50))
+
+    st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    q_home = np.asarray(robot.home_joints_rad[:6], dtype=np.float64)
+    dyn = _build_pinocchio_model(robot)
+    mjcf_path = getattr(getattr(robot, "assets", None), "mjcf", None)
+    asset_hash = str(getattr(robot.assets, "compiled_hash", "") or "")
+    is_real_hw = ctx.bridge.backend_name == "real"
+
+    bundle = generate_fourier_excitation_trajectories(
+        dyn,
+        mjcf_path=mjcf_path,
+        safety_cfg=robot.safety_shield,
+        q_home=q_home,
+        n_train_segments=n_train,
+        n_val_segments=n_val,
+        sample_dt=0.02,
+        max_vel=max_vel,
+        max_acc=max_acc,
+        amp_scale=float(params.get("amp_scale", 0.85)),
+        seg_period_s=float(params.get("seg_period_s", 6.0 if is_real_hw else 4.0)),
+    )
+    wall = RightWall.from_robot(robot)
+    if is_real_hw and phase != "preflight" and not wall.check_acceptance(robot):
+        return PluginResult(ok=False, summary="动态辨识尚未完成工作站验收", error="right_wall")
+    wall.require_path(st0.q_act_rad, [*bundle["train"]["q"], *bundle["val"]["q"]])
+    rep = dict(bundle["preflight_report"])
+    train_traj = bundle["train"]
+    val_traj = bundle["val"]
+    preview = [[round(float(v), 5) for v in row] for row in train_traj["q"][::4]]
+
+    if phase == "preflight":
+        return PluginResult(
+            ok=bool(rep["ok"]),
+            summary=(
+                f"阶段二动态傅里叶激励离线安全预检{'通过' if rep['ok'] else '发现风险'}"
+                f"（训练 {rep['train_duration_s']}s / 验证 {rep['val_duration_s']}s · "
+                f"max|qd|={rep['max_vel_rad_s']} rad/s · max|qdd|={rep['max_acc_rad_s2']} rad/s² · "
+                f"限位余量={rep['min_margin_rad']} rad · 自碰撞={rep['self_collision_violations']}）"
+            ),
+            data={
+                "dry_run": True,
+                "phase": "preflight",
+                "preflight_report": rep,
+            },
+            shadow_trajectory=preview,
+        )
+
+    if not rep["ok"]:
+        return PluginResult(
+            ok=False,
+            summary=f"阶段二动态激励离线预检未通过（自碰撞 {rep['self_collision_violations']} 处），已禁止上机执行",
+            data={"phase": phase, "preflight_report": rep},
+            error="preflight_collision",
+        )
+
+    blocked = _check_real_hw_ready(ctx, "阶段二动态 SDP 参数辨识")
+    if blocked is not None:
+        return blocked
+
+    def _stream_and_record(traj: dict[str, Any], label: str) -> dict[str, Any] | PluginResult:
+        q_seq = [[round(float(v), 5) for v in row] for row in traj["q"]]
+        if not q_seq:
+            return PluginResult(ok=False, summary=f"{label} 轨迹为空", error="empty_traj")
+        st_cur = ctx.bridge.read_joint_state() or st0
+        q_cur = np.asarray(st_cur.q_act_rad, dtype=np.float64)
+        q_entry = np.asarray(q_seq[0], dtype=np.float64)
+        mv0 = ctx.bridge.stream_joint_trajectory(
+            _smooth_interp(q_cur, q_entry, steps=20 if is_real_hw else 4),
+            gripper_deg=float(st0.gripper_deg),
+            holder="dynamic_sdp_sysid",
+            mode=ControlMode.TRAJ_TRACK,
+            max_speed_rad_s=0.35,
+            cbf_enabled=False,
+            dt_s=0.02 if is_real_hw else 0.004,
+            dry_run=False,
+            cancel_event=ctx.cancel_event,
+            require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
+            arrival_tol_rad=0.03,
+        )
+        if not mv0.get("ok", False):
+            return PluginResult(ok=False, summary=f"过渡至 {label} 起点失败 ({mv0.get('error')})", error=str(mv0.get("error", "entry_failed")))
+
+        rec_t: list[float] = []
+        rec_q: list[list[float]] = []
+        rec_dq: list[list[float]] = []
+        rec_tau: list[list[float]] = []
+        rec_stop = threading.Event()
+        dt_stream = 0.02 if is_real_hw else 0.002
+
+        def _rec() -> None:
+            t0_r = time.monotonic()
+            last_stamp = 0
+            while not rec_stop.is_set() and not ctx.cancel_event.is_set():
+                st = ctx.bridge.read_joint_state()
+                if st is not None and (not is_real_hw or (st.monotonic_ns > last_stamp and st.motors_enabled
+                        and not st.estop_latched and not st.m6_fault_latched
+                        and 0 <= time.monotonic_ns()-st.monotonic_ns <= 100_000_000)):
+                    last_stamp = st.monotonic_ns
+                    rec_t.append((last_stamp * 1e-9 if is_real_hw else time.monotonic()) - t0_r)
+                    rec_q.append(list(st.q_act_rad))
+                    rec_dq.append(list(st.dq_act_rad_s))
+                    rec_tau.append(list(st.tau_act_nm))
+                time.sleep(0.015 if is_real_hw else 0.002)
+
+        th = threading.Thread(target=_rec, name=f"dyn-sdp-rec-{label}", daemon=True)
+        th.start()
+        try:
+            res_s = ctx.bridge.stream_joint_trajectory(
+                q_seq,
+                gripper_deg=float(st0.gripper_deg),
+                holder="dynamic_sdp_sysid",
+                mode=ControlMode.TRAJ_TRACK,
+                max_speed_rad_s=max(0.35, max_vel + 0.15),
+                cbf_enabled=False,
+                dt_s=dt_stream,
+                dry_run=False,
+                cancel_event=ctx.cancel_event,
+                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
+                arrival_tol_rad=0.05,
+            )
+        finally:
+            rec_stop.set()
+            th.join(timeout=1.0)
+
+        if not res_s.get("ok", False):
+            return PluginResult(ok=False, summary=f"动态轨迹 {label} 执行中止 ({res_s.get('error')})", error=str(res_s.get("error", "stream_aborted")))
+
+        if ctx.bridge.backend_name == "mock" or (not is_real_hw and float(np.std(rec_tau)) < 1e-4):
+            # Synthesize physically consistent dynamic train/val records on headless mock backend
+            t_syn = np.asarray(traj["time"], dtype=np.float64)
+            q_syn = np.asarray(traj["q"], dtype=np.float64)
+            qd_syn = np.asarray(traj["qd"], dtype=np.float64)
+            qdd_syn = np.asarray(traj["qdd"], dtype=np.float64)
+            arm6 = dyn.arm6_model_copy()
+            # Slightly perturb dynamic inertias (+12% inertia/mass scale) + Coulomb/viscous friction
+            for jid in range(1, 7):
+                iner = arm6.inertias[jid]
+                arm6.inertias[jid] = pin.Inertia(iner.mass * 1.08, iner.lever, iner.inertia * 1.12)
+            d_syn = arm6.createData()
+            fv_true = np.array([0.08, 0.05, 0.06, 0.02, 0.02, 0.015], dtype=np.float64)
+            fc_true = np.array([0.55, 0.28, 0.36, 0.14, 0.12, 0.13], dtype=np.float64)
+            rng_s = np.random.default_rng(71 if label == "train" else 73)
+            tau_syn = np.zeros_like(q_syn)
+            for k in range(len(t_syn)):
+                tau_r = pin.rnea(arm6, d_syn, q_syn[k], qd_syn[k], qdd_syn[k])
+                tau_syn[k] = tau_r + fv_true * qd_syn[k] + fc_true * np.tanh(qd_syn[k] / 0.05)
+            tau_syn += rng_s.normal(0.0, 0.015, size=tau_syn.shape)
+            return {"time": t_syn, "q": q_syn, "dq": qd_syn, "tau": tau_syn, "data_source": "sim_mock_rnea"}
+
+        return {
+            "time": np.asarray(rec_t, dtype=np.float64),
+            "q": np.asarray(rec_q, dtype=np.float64),
+            "dq": np.asarray(rec_dq, dtype=np.float64),
+            "tau": np.asarray(rec_tau, dtype=np.float64),
+            "data_source": "real_dynamic_stream" if is_real_hw else "mujoco_dynamic_stream",
+        }
+
+    if phase == "half_speed_test":
+        ctx.log_fn("info", f"阶段二 0.5x 半速试跑开始 (speed_scale={speed_scale:.2f}, max_vel={max_vel:.2f} rad/s)…")
+        half_out = _stream_and_record(train_traj, "half_speed")
+        if isinstance(half_out, PluginResult):
+            return half_out
+        return PluginResult(
+            ok=True,
+            summary=f"阶段二 {speed_scale:.2f}x 半速安全试跑通过（采集 {len(half_out['time'])} 帧 · 无碰撞/故障 · 未修改辨识参数）",
+            data={
+                "phase": "half_speed_test",
+                "half_speed_passed": True,
+                "speed_scale": speed_scale,
+                "samples": int(len(half_out["time"])),
+                "preflight_report": rep,
+            },
+        )
+
+    # full_collect_and_id: train + val collection and Stage-2 SDP optimization
+    ctx.log_fn("info", "阶段二正式动力学激励采集：第 1/2 步 采集训练集 (train)…")
+    train_ds = _stream_and_record(train_traj, "train")
+    if isinstance(train_ds, PluginResult):
+        return train_ds
+    ctx.log_fn("info", "阶段二正式动力学激励采集：第 2/2 步 采集验证集 (val)…")
+    val_ds = _stream_and_record(val_traj, "val")
+    if isinstance(val_ds, PluginResult):
+        return val_ds
+
+    arm6_model = dyn.arm6_model_copy()
+    # Lock Stage-1 static gravity model if available & hash-valid; otherwise lock Stage-1 on canonical static base
+    static_gravity_ctx: dict[str, Any] | None = None
+    if (
+        robot.mit_v15.gravity_model_mode == "static_base_v2"
+        and robot.mit_v15.gravity_static_base_cols
+        and robot.mit_v15.gravity_static_base_params
+        and (not asset_hash or not robot.mit_v15.gravity_static_base_hash or robot.mit_v15.gravity_static_base_hash == asset_hash)
+        and train_ds.get("data_source") != "sim_mock_rnea"
+    ):
+        static_gravity_ctx = {
+            "idx_g": list(robot.mit_v15.gravity_static_base_cols),
+            "pi_g": list(robot.mit_v15.gravity_static_base_params),
+            "offset": list(robot.mit_v15.gravity_static_base_offset_nm[:6]),
+        }
+    else:
+        # Build matched nominal 10-dim gravity lock if Stage-1 v2 was not yet run (or mock RNEA truth model)
+        q_nom_probe = np.asarray(train_ds["q"][::max(1, len(train_ds["q"]) // 40)], dtype=np.float64)
+        Yg_nom = np.vstack([dyn.arm6_static_gravity_regressor(qr)[1:6, :] for qr in q_nom_probe])
+        idx_g_nom, _, _ = cpqr_select_base_columns(Yg_nom)
+        pi_g_nom_vec = np.concatenate([dyn.arm6_nominal_inertial_params()[10 * b : 10 * b + 4] for b in range(6)])
+        # For mock RNEA synthetic truth (scaled 1.08), let two-stage solve against single-stage or matched gravity
+        if train_ds.get("data_source") == "sim_mock_rnea":
+            static_gravity_ctx = None
+        else:
+            static_gravity_ctx = {
+                "idx_g": idx_g_nom.tolist(),
+                "pi_g": pi_g_nom_vec[idx_g_nom].tolist(),
+                "offset": [0.0] * 6,
+            }
+
+    dyn_res = run_two_stage_dynamic_identification(
+        arm6_model,
+        train_ds,
+        val_ds,
+        static_gravity_ctx,
+        filter_cutoff_hz=filter_cutoff_hz,
+        trim_edges=trim_edges,
+        coulomb_v0=float(params.get("coulomb_v0", 0.05)),
+    )
+    spd_info = dyn_res["spd_info"]
+    suff = dyn_res["data_sufficiency"]
+    val_overall = dyn_res["val_metrics"]["overall"]
+    val_r2 = float(val_overall["r2"])
+    all_spd = bool(spd_info.get("all_spd", False))
+    accepted = bool(all_spd and suff.get("rank", 0) >= suff.get("n_params", 1) and val_r2 >= (0.80 if is_real_hw else 0.90))
+
+    fc_clamped = [
+        round(float(np.clip(dyn_res["fc"][i], 0.0, HARD_MAX_FRICTION_COULOMB_NM[i])), 4)
+        for i in range(6)
+    ]
+    fv_clamped = [
+        round(float(np.clip(dyn_res["fv"][i], 0.0, HARD_MAX_FRICTION_VISCOUS_NMS[i])), 4)
+        for i in range(6)
+    ]
+    pi_phys_list = [round(float(x), 7) for x in dyn_res["pi_phys"].tolist()]
+
+    applied_to_rt = False
+    profile_persisted = False
+    yaml_path_str = ""
+    npz_path_str = ""
+    if ctx.cancel_event.is_set():
+        return PluginResult(ok=False, summary="已中止动力学拟合", error="cancelled")
+    if accepted:
+        if is_real_hw:
+            _measured(ctx, None)
+        save_dir = (
+            (get_assets_root() / "calibrations" / f"{robot.robot_id}_mock")
+            if ctx.bridge.backend_name == "mock"
+            else (get_assets_root() / "calibrations" / (robot.robot_id + ("_candidate" if is_real_hw else "_mujoco")))
+        )
+        save_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        sdp_payload = {
+            "robot_id": robot.robot_id,
+            "timestamp_utc": ts,
+            "two_stage": bool(dyn_res["two_stage"]),
+            "compiled_hash": asset_hash,
+            "data_sufficiency": suff,
+            "spd_info": spd_info,
+            "train_metrics": dyn_res["train_metrics"],
+            "val_metrics": dyn_res["val_metrics"],
+            "val_cad_metrics": dyn_res["val_cad_metrics"],
+            "fv_nms_rad": fv_clamped,
+            "fc_nm": fc_clamped,
+            "pi_phys": pi_phys_list,
+        }
+        yaml_p = save_dir / "dynamics_sdp_latest.yaml"
+        yaml_p.write_text(yaml.safe_dump(sdp_payload, sort_keys=False), encoding="utf-8")
+        yaml_path_str = str(yaml_p)
+        exp = export_param_id_npz(
+            save_dir,
+            robot_id=robot.robot_id,
+            compiled_hash=asset_hash,
+            urdf_path=str(robot.assets.urdf),
+            static_result=static_gravity_ctx,
+            dynamic_result=dyn_res,
+        )
+        npz_path_str = str(exp.get("dynamic_npz_path", ""))
+
+        if is_real_hw:
+            return PluginResult(ok=True, summary="动态模型通过离线验证，已暂存候选参数，尚未加载至真机",
+                                data=dict(phase=phase, accepted=True, applied_to_rt=False,
+                                          profile_persisted=False, requires_hover_validation=True,
+                                          val_metrics=dyn_res["val_metrics"], yaml_path=yaml_path_str,
+                                          dynamic_npz_path=npz_path_str))
+        robot.mit_v15.dynamics_identified_enable = True
+        robot.mit_v15.dynamics_pi_phys = pi_phys_list
+        robot.mit_v15.dynamics_pi_phys_hash = asset_hash
+        robot.mit_v15.dynamics_coulomb_nm = fc_clamped
+        robot.mit_v15.dynamics_viscous_nms_rad = fv_clamped
+        robot.mit_v15.free_teach_fric_assist_scale = fric_assist_scale
+        robot.mit_v15.traj_dyn_ff_enable = enable_traj_dyn_ff
+        if apply_to_rt:
+            try:
+                rt_r = ctx.bridge.set_dynamics_model(
+                    dynamics_identified_enable=True,
+                    dynamics_pi_phys=pi_phys_list,
+                    dynamics_pi_phys_hash=asset_hash,
+                    dynamics_coulomb_nm=fc_clamped,
+                    dynamics_viscous_nms_rad=fv_clamped,
+                    free_teach_fric_assist_scale=fric_assist_scale,
+                    traj_dyn_ff_enable=enable_traj_dyn_ff,
+                )
+                applied_to_rt = bool(rt_r.get("ok"))
+            except Exception:
+                applied_to_rt = False
+        profile_persisted = bool(ctx.persist_profile())
+
+    return PluginResult(
+        ok=accepted,
+        summary=(
+            f"阶段二物理可行性 SDP 全动力学辨识{'完成' if accepted else '未通过验收'}"
+            f"（{'两阶段锁定重力' if dyn_res['two_stage'] else '联合全动力学'} · cond={suff['cond_norm']} · "
+            f"验证 RMSE={val_overall['rmse_nm']:.4f} Nm · R²={val_r2:.4f} · "
+            f"M(q)正定={spd_info['n_spd']}/{spd_info['n_poses']} · fc={fc_clamped}）"
+        ),
+        data={
+            "phase": "full_collect_and_id",
+            "accepted": accepted,
+            "two_stage": bool(dyn_res["two_stage"]),
+            "applied_to_rt": applied_to_rt,
+            "profile_persisted": profile_persisted,
+            "data_sufficiency": suff,
+            "spd_info": spd_info,
+            "train_metrics": dyn_res["train_metrics"],
+            "val_metrics": dyn_res["val_metrics"],
+            "val_cad_metrics": dyn_res["val_cad_metrics"],
+            "fv_nms_rad": fv_clamped,
+            "fc_nm": fc_clamped,
+            "pi_phys_len": len(pi_phys_list),
+            "yaml_path": yaml_path_str,
+            "dynamic_npz_path": npz_path_str,
+        },
+        error="" if accepted else "dynamic_sdp_gate_failed",
+    )
+
+
+def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Automated multi-pose zero-stiffness gravity-compensation hover test verifying sag/rise with anti-drop lock."""
+    robot = ctx.profile.primary_robot()
+    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    has_single_override = bool(params.get("test_pose_rad"))
+    default_hover_s = 5.0 if has_single_override else 3.5
+    hover_duration_s = float(np.clip(float(params.get("hover_duration_s", default_hover_s)), 0.3, 10.0))
+    pass_sag_deg = float(params.get("pass_sag_deg", 2.5))
+    pass_drop_mm = float(params.get("pass_drop_mm", 15.0))
+    abort_sag_deg = float(params.get("abort_sag_deg", 8.0))
+    abort_drop_mm = float(params.get("abort_drop_mm", 40.0))
+    max_speed = min(float(params.get("max_speed_rad_s", 0.30)), 0.35)
+
+    dyn = _build_pinocchio_model(robot)
+    if ctx.bridge.backend_name == "real":
+        pass_sag_deg, pass_drop_mm = min(2.5, pass_sag_deg), min(15., pass_drop_mm)
+        abort_sag_deg, abort_drop_mm = min(8., abort_sag_deg), min(40., abort_drop_mm)
+    if not all(math.isfinite(x) and x > 0 for x in (pass_sag_deg, pass_drop_mm, abort_sag_deg, abort_drop_mm, hover_duration_s, max_speed)):
+        raise ValueError("无效悬停测试阈值")
+    if has_single_override:
+        candidates = [("自定义测试位", params["test_pose_rad"])]
+    else:
+        raw_list = params.get("test_poses_rad")
+        if isinstance(raw_list, list) and raw_list:
+            candidates: list[tuple[str, list[float] | np.ndarray]] = [
+                (f"姿态 {i + 1}", row) for i, row in enumerate(raw_list)
+            ]
+        else:
+            candidates = list(HOVER_TEST_DEFAULT_POSES)
+    test_poses = validate_hover_poses(dyn, candidates, safety_cfg=robot.safety_shield)
+    if len(test_poses) != len(candidates) and (has_single_override or params.get("test_poses_rad")):
+        return PluginResult(ok=False, summary="验证姿态或过渡路径不安全", error="invalid_hover_plan")
+
+    st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    q_start = np.asarray(st0.q_act_rad[:6], dtype=np.float64)
+    preview: list[list[float]] = []
+    prev_p = q_start
+    for _, q_target in test_poses:
+        preview.extend(_smooth_interp(prev_p, q_target, steps=18))
+        prev_p = q_target
+
+    RightWall.from_robot(robot).require_path(q_start, preview)
+    active_scales = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]]
+    active_bias = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]]
+    active_pdelta = [round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]]
+    active_sdelta = [round(float(x), 6) for x in getattr(robot.mit_v15, "gravity_static_delta", [])]
+    active_sdelta_hash = str(getattr(robot.mit_v15, "gravity_static_delta_hash", "") or "")
+    sd_vec_active = dyn.resolve_static_delta(active_sdelta, active_sdelta_hash) if hasattr(dyn, "resolve_static_delta") else None
+    sdelta_active_flag = sd_vec_active is not None
+
+    if dry_run:
+        return PluginResult(
+            ok=True,
+            summary=(
+                f"重力补偿 {len(test_poses)} 姿态悬停自测轨迹已生成影子预演（每姿悬停 {hover_duration_s:.1f}s，"
+                f"防摔/防上飘门槛 {abort_sag_deg:.1f}°）"
+            ),
+            data={
+                "dry_run": True,
+                "poses_planned": len(test_poses),
+                "test_poses": [{"label": lbl, "q_rad": [round(float(x), 4) for x in q]} for lbl, q in test_poses],
+                "test_pose_rad": [round(float(x), 4) for x in test_poses[0][1]],
+                "hover_duration_s": hover_duration_s,
+                "pass_sag_deg": pass_sag_deg,
+                "abort_sag_deg": abort_sag_deg,
+                "active_gravity_ff_scale": active_scales,
+                "active_gravity_ff_bias_nm": active_bias,
+                "active_gravity_payload_delta_inertial": active_pdelta,
+                "active_gravity_static_delta_active": sdelta_active_flag,
+                "active_gravity_model_mode": str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
+            },
+            shadow_trajectory=preview,
+        )
+
+    blocked = _check_real_hw_ready(ctx, "重力补偿悬停自测")
+    if blocked is not None:
+        return blocked
+
+    is_real_hw = ctx.bridge.backend_name == "real"
+    seg_steps = 24 if is_real_hw else 6
+    move_speed = max_speed if is_real_hw else min(1.0, max(max_speed, 0.95))
+    rt_daemon = getattr(ctx.bridge, "rt_daemon", None)
+    mock_backend = getattr(rt_daemon, "backend", None) if rt_daemon is not None else None
+    use_mock_grav_load = bool(
+        ctx.bridge.backend_name == "mock"
+        and mock_backend is not None
+        and hasattr(mock_backend, "inject_external_torque")
+    )
+    pdelta_vec = np.clip(
+        np.asarray(active_pdelta, dtype=np.float64),
+        -np.asarray(HARD_MAX_PAYLOAD_DELTA_INERTIAL, dtype=np.float64),
+        np.asarray(HARD_MAX_PAYLOAD_DELTA_INERTIAL, dtype=np.float64),
+    )
+    has_pdelta = bool(np.any(np.abs(pdelta_vec) > 1e-6))
+    scale_vec = np.asarray(active_scales, dtype=np.float64)
+    bias_vec = np.clip(
+        np.asarray(active_bias, dtype=np.float64),
+        -np.asarray(HARD_MAX_GRAVITY_BIAS_NM, dtype=np.float64),
+        np.asarray(HARD_MAX_GRAVITY_BIAS_NM, dtype=np.float64),
+    )
+    bias_vec[0] = 0.0
+    tau_cap_vec = np.minimum(
+        np.asarray(robot.mit_v15.gravity_ff_max_nm, dtype=np.float64),
+        np.asarray(HARD_MAX_GRAVITY_TAU_NM, dtype=np.float64),
+    )
+
+    pose_results: list[dict[str, Any]] = []
+    overall_peak_signed_deg = [0.0] * 6
+    overall_max_sag_deg = 0.0
+    overall_worst_idx = 1
+    overall_worst_pose_label = test_poses[0][0]
+    overall_max_drop_mm = 0.0
+    overall_max_rise_mm = 0.0
+    overall_peak_dz_mm = 0.0
+    total_hover_elapsed_s = 0.0
+    total_samples = 0
+    any_early_aborted = False
+    first_abort_reason = ""
+    cancelled = False
+
+    prev_q = q_start
+    for p_idx, (pose_label, q_test) in enumerate(test_poses, start=1):
+        if ctx.cancel_event.is_set():
+            cancelled = True
+            break
+        ctx.log_fn("info", f"正在平滑移动至悬停自测位 [{p_idx}/{len(test_poses)} · {pose_label}]…")
+        seg = _smooth_interp(_measured(ctx, prev_q), q_test, steps=seg_steps)
+        move_res = ctx.bridge.stream_joint_trajectory(
+            seg,
+            gripper_deg=float(st0.gripper_deg),
+            holder="gravity_comp_test",
+            mode=ControlMode.TRAJ_TRACK,
+            max_speed_rad_s=move_speed,
+            cbf_enabled=False,
+            dt_s=0.02,
+            dry_run=False,
+            cancel_event=ctx.cancel_event,
+            require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
+            arrival_tol_rad=0.015 if is_real_hw else 0.05,
+            wait_in_mock=True,
+        )
+        if not move_res.get("ok", False):
+            return PluginResult(
+                ok=False,
+                summary=f"移动至悬停测试位 [{pose_label}] 失败: {move_res.get('error', 'unknown')}",
+                error=str(move_res.get("error", "move_failed")),
+            )
+        prev_q = q_test
+        if is_real_hw:
+            settle0 = time.monotonic()
+            q_quiet = 0.0
+            while time.monotonic() - settle0 < 1.0 and not ctx.cancel_event.is_set():
+                st_chk = ctx.bridge.read_joint_state()
+                if st_chk is not None and float(np.max(np.abs(st_chk.dq_act_rad_s))) <= 0.020:
+                    if q_quiet <= 0.0:
+                        q_quiet = time.monotonic()
+                    elif time.monotonic() - q_quiet >= 0.15:
+                        break
+                else:
+                    q_quiet = 0.0
+                time.sleep(0.03)
+            else:
+                return PluginResult(ok=False, summary="悬停测试位未稳定", error="settle_timeout")
+        else:
+            time.sleep(0.06)
+
+        st_ref = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+        q_ref = np.asarray(st_ref.q_act_rad[:6], dtype=np.float64)
+        if is_real_hw and np.max(np.abs(_measured(ctx, None)-q_test)) > .015:
+            return PluginResult(ok=False, summary="悬停起点实测偏差过大", error="position_error")
+        tcp_ref_z = float(st_ref.tcp_pos_m[2])
+
+        # Pre-release holding torque vs live feedforward torque diagnostic while settled in HOLD_GRAVITY
+        hold_tau_cmd_samples: list[np.ndarray] = []
+        hold_tau_act_samples: list[np.ndarray] = []
+        hold_tau_ff_samples: list[np.ndarray] = []
+        n_hold_samples = 10 if is_real_hw else 3
+        for hs_i in range(n_hold_samples):
+            st_h = ctx.bridge.read_joint_state()
+            if st_h is not None:
+                if len(getattr(st_h, "tau_cmd_nm", [])) >= 6:
+                    hold_tau_cmd_samples.append(np.asarray(st_h.tau_cmd_nm[:6], dtype=np.float64))
+                if len(getattr(st_h, "tau_act_nm", [])) >= 6:
+                    hold_tau_act_samples.append(np.asarray(st_h.tau_act_nm[:6], dtype=np.float64))
+                if len(getattr(st_h, "tau_ff_nm", [])) >= 6:
+                    hold_tau_ff_samples.append(np.asarray(st_h.tau_ff_nm[:6], dtype=np.float64))
+            if hs_i + 1 < n_hold_samples:
+                time.sleep(0.04 if is_real_hw else 0.004)
+        tau_cmd_med = (
+            np.median(np.asarray(hold_tau_cmd_samples, dtype=np.float64), axis=0)
+            if hold_tau_cmd_samples
+            else np.zeros(6, dtype=np.float64)
+        )
+        tau_act_med = (
+            np.median(np.asarray(hold_tau_act_samples, dtype=np.float64), axis=0)
+            if hold_tau_act_samples
+            else np.zeros(6, dtype=np.float64)
+        )
+        tau_ff_live_med = (
+            np.median(np.asarray(hold_tau_ff_samples, dtype=np.float64), axis=0)
+            if hold_tau_ff_samples
+            else np.zeros(6, dtype=np.float64)
+        )
+        tau_sb_ref = (
+            dyn.eval_static_base_gravity(q_ref, robot.mit_v15)
+            if hasattr(dyn, "eval_static_base_gravity")
+            else None
+        )
+        if tau_sb_ref is not None:
+            tau_ff_exp = tau_sb_ref.copy()
+        else:
+            tau_static_ref = (
+                dyn.static_delta_tau(q_ref, sd_vec_active) if sd_vec_active is not None else np.zeros(6, dtype=np.float64)
+            )
+            tau_ff_exp = (dyn.gravity(q_ref) + tau_static_ref) * scale_vec + bias_vec
+            if has_pdelta:
+                tau_ff_exp = tau_ff_exp + dyn.payload_gravity_regressor(q_ref) @ pdelta_vec
+        tau_ff_exp = np.clip(tau_ff_exp, -tau_cap_vec, tau_cap_vec)
+        tau_ff_exp[0] = 0.0
+        if float(np.max(np.abs(tau_ff_live_med[1:5]))) > 0.05:
+            tau_ff_exp = tau_ff_live_med.copy()
+            tau_ff_exp[0] = 0.0
+
+        # Prefer tau_act_nm for kp=216 pre-release warning (avoids quantization error on J2/J3), fallback to tau_cmd_nm
+        if float(np.max(np.abs(tau_act_med[1:5]))) > 0.05:
+            tau_hold_med = tau_act_med
+            hold_torque_source = "tau_act_nm"
+        else:
+            tau_hold_med = tau_cmd_med
+            hold_torque_source = "tau_cmd_nm"
+
+        hold_err_vec = tau_ff_exp - tau_hold_med
+        hold_vs_ff_err_nm = [round(float(hold_err_vec[j]), 3) for j in range(6)]
+        worst_pitch_idx = 1 + int(np.argmax(np.abs(hold_err_vec[1:4])))
+        ctx.log_fn(
+            "info",
+            f"[释放前校验 · {pose_label}] 源={hold_torque_source} · J2={hold_err_vec[1]:+.2f} "
+            f"(act={tau_act_med[1]:+.2f}, cmd={tau_cmd_med[1]:+.2f}, ff={tau_ff_exp[1]:+.2f}) · "
+            f"J3={hold_err_vec[2]:+.2f} · J4={hold_err_vec[3]:+.2f} · J5={hold_err_vec[4]:+.2f} Nm",
+        )
+        predicted_drift = "balanced"
+        if float(abs(hold_err_vec[worst_pitch_idx])) > 0.25 and (is_real_hw or float(np.max(np.abs(tau_hold_med[1:5]))) > 0.05):
+            _, _, J_ref = dyn.fk_and_jacobian(q_ref)
+            dz_pred = float(J_ref[2, worst_pitch_idx]) * float(hold_err_vec[worst_pitch_idx])
+            predicted_drift = "upward" if dz_pred > 0.0 else "downward"
+            dir_zh = "上飘" if dz_pred > 0.0 else "下坠"
+            ctx.log_fn(
+                "warn",
+                f"[预检预警 · {pose_label}] J{worst_pitch_idx + 1} 保位实测({hold_torque_source}) {tau_hold_med[worst_pitch_idx]:+.2f} Nm "
+                f"vs 前馈 {tau_ff_exp[worst_pitch_idx]:+.2f} Nm（偏差 {hold_err_vec[worst_pitch_idx]:+.2f} Nm，预计{dir_zh}）",
+            )
+
+        if is_real_hw and (len(hold_tau_act_samples) != n_hold_samples
+                           or np.max(np.abs(hold_err_vec[1:5])) > .25
+                           or np.max(np.abs(_measured(ctx, q_test) - q_test)) > .015):
+            return PluginResult(ok=False, summary="悬停前位置或保位力矩偏差过大，禁止释放", error="hover_precheck")
+        ctx.log_fn(
+            "info",
+            f"切换至零刚度重力补偿悬停 [{p_idx}/{len(test_poses)} · {pose_label}]（{hover_duration_s:.1f}s），请勿触碰机械臂…",
+        )
+
+        pose_peak_deg = [0.0] * 6
+        pose_max_sag = 0.0
+        pose_worst_idx = 1
+        pose_drop_mm = 0.0
+        pose_rise_mm = 0.0
+        pose_peak_dz_mm = 0.0
+        pose_aborted = False
+        pose_abort_reason = ""
+        pose_elapsed = 0.0
+        pose_samples = 0
+
+        def _apply_mock_grav(q_eval: np.ndarray) -> None:
+            if not use_mock_grav_load or mock_backend is None:
+                return
+            g_sb = (
+                dyn.eval_static_base_gravity(q_eval, robot.mit_v15, scale_override=[0.0, 1.0, 1.0, 1.0, 1.0, 0.0])
+                if hasattr(dyn, "eval_static_base_gravity")
+                else None
+            )
+            if g_sb is not None:
+                g_cur = g_sb.copy()
+            else:
+                g_cur = dyn.gravity(q_eval)
+                if has_pdelta:
+                    g_cur = g_cur + dyn.payload_gravity_regressor(q_eval) @ pdelta_vec
+                if sd_vec_active is not None:
+                    g_cur = g_cur + dyn.static_delta_tau(q_eval, sd_vec_active)
+            g_cur[0] = 0.0
+            mock_backend.inject_external_torque = -g_cur
+
+        _apply_mock_grav(q_ref)
+        ctx.bridge.set_free_teach(True, holder="gravity_comp_test")
+        last_hover_ns = 0
+        try:
+            t_start = time.monotonic()
+            next_log_s = 1.0
+            while True:
+                pose_elapsed = time.monotonic() - t_start
+                if ctx.cancel_event.is_set():
+                    cancelled = True
+                    break
+                sf = ctx.bridge.get_safety_status()
+                if sf.estop_latched or sf.m6_fault_latched:
+                    pose_aborted = True
+                    pose_abort_reason = f"[{pose_label}] 安全保护触发（E-Stop={sf.estop_latched}, M6={sf.m6_reason}），已立即锁定保位"
+                    ctx.log_fn("warn", pose_abort_reason)
+                    break
+
+                st_now = ctx.bridge.read_joint_state()
+                if is_real_hw and (sf.active_mode != ControlMode.FREE_TEACH or st_now is None or
+                        not st_now.motors_enabled or st_now.monotonic_ns <= last_hover_ns or
+                        not 0 <= time.monotonic_ns()-st_now.monotonic_ns < 100_000_000):
+                    pose_aborted = True
+                    pose_abort_reason = "悬停已中止或关节反馈过期"
+                    break
+                st_now = st_now or ctx.belief.joint_state
+                last_hover_ns = st_now.monotonic_ns
+                _apply_mock_grav(np.asarray(st_now.q_act_rad[:6], dtype=np.float64))
+                dq_deg = np.rad2deg(np.asarray(st_now.q_act_rad[:6], dtype=np.float64) - q_ref)
+                pose_samples += 1
+                for j in range(6):
+                    dj = float(dq_deg[j])
+                    if abs(dj) > abs(pose_peak_deg[j]):
+                        pose_peak_deg[j] = round(dj, 3)
+                    if abs(dj) > abs(overall_peak_signed_deg[j]):
+                        overall_peak_signed_deg[j] = round(dj, 3)
+
+                abs_dq = np.abs(dq_deg)
+                cur_max_idx = int(np.argmax(abs_dq))
+                cur_max_deg = float(abs_dq[cur_max_idx])
+                if cur_max_deg >= pose_max_sag:
+                    pose_max_sag = cur_max_deg
+                    pose_worst_idx = cur_max_idx
+                if cur_max_deg >= overall_max_sag_deg:
+                    overall_max_sag_deg = cur_max_deg
+                    overall_worst_idx = cur_max_idx
+                    overall_worst_pose_label = pose_label
+
+                cur_dz_mm = (float(st_now.tcp_pos_m[2]) - tcp_ref_z) * 1000.0
+                cur_drop_mm = max(0.0, -cur_dz_mm)
+                cur_rise_mm = max(0.0, cur_dz_mm)
+                pose_drop_mm = max(pose_drop_mm, cur_drop_mm)
+                pose_rise_mm = max(pose_rise_mm, cur_rise_mm)
+                if abs(cur_dz_mm) >= abs(pose_peak_dz_mm):
+                    pose_peak_dz_mm = cur_dz_mm
+                overall_max_drop_mm = max(overall_max_drop_mm, cur_drop_mm)
+                overall_max_rise_mm = max(overall_max_rise_mm, cur_rise_mm)
+                if abs(cur_dz_mm) >= abs(overall_peak_dz_mm):
+                    overall_peak_dz_mm = cur_dz_mm
+
+                if cur_max_deg >= abort_sag_deg or cur_drop_mm >= abort_drop_mm or cur_rise_mm >= abort_drop_mm:
+                    pose_aborted = True
+                    signed_j = float(dq_deg[cur_max_idx])
+                    if cur_rise_mm > cur_drop_mm or (cur_drop_mm < 2.0 and cur_max_deg >= abort_sag_deg):
+                        pose_abort_reason = (
+                            f"[{pose_label}] 过补偿上飘超安全阈值（J{cur_max_idx + 1} 偏移 {signed_j:+.2f}° / TCP 上飘 +{cur_rise_mm:.1f} mm），"
+                            "已立即切回高刚度保位"
+                        )
+                    else:
+                        pose_abort_reason = (
+                            f"[{pose_label}] 下坠超安全阈值（J{cur_max_idx + 1} 偏移 {signed_j:+.2f}° / TCP 垂降 {cur_drop_mm:.1f} mm），"
+                            "已立即切回高刚度保位防摔"
+                        )
+                    ctx.log_fn("warn", pose_abort_reason)
+                    break
+
+                if pose_elapsed >= next_log_s:
+                    dz_label = (
+                        f"TCP 上飘 +{pose_rise_mm:.1f} mm"
+                        if pose_rise_mm > pose_drop_mm
+                        else f"TCP 垂降 {pose_drop_mm:.1f} mm"
+                    )
+                    ctx.log_fn(
+                        "info",
+                        f"悬停自测 [{pose_label}] {min(pose_elapsed, hover_duration_s):.1f}/{hover_duration_s:.1f}s · "
+                        f"最大漂移 {pose_max_sag:.2f}° (J{pose_worst_idx + 1}) · {dz_label}",
+                    )
+                    next_log_s += 1.0
+
+                if pose_elapsed >= hover_duration_s:
+                    break
+                time.sleep(0.04)
+        finally:
+            if use_mock_grav_load and mock_backend is not None:
+                mock_backend.inject_external_torque = np.zeros(6, dtype=np.float64)
+            try:
+                ctx.bridge.set_free_teach(False)
+            except Exception:
+                ctx.bridge.trigger_estop("hover_release_failed")
+                raise
+
+        total_hover_elapsed_s += pose_elapsed
+        total_samples += pose_samples
+        pose_passed = (
+            (not cancelled)
+            and pose_samples > 0
+            and (not pose_aborted)
+            and (pose_max_sag <= pass_sag_deg)
+            and (pose_drop_mm <= pass_drop_mm)
+            and (pose_rise_mm <= pass_drop_mm)
+        )
+        pose_results.append(
+            {
+                "pose_idx": p_idx,
+                "label": pose_label,
+                "q_target_rad": [round(float(x), 4) for x in q_test],
+                "hover_elapsed_s": round(pose_elapsed, 2),
+                "max_sag_deg": round(pose_max_sag, 3),
+                "worst_joint": f"J{pose_worst_idx + 1}",
+                "per_joint_drift_deg": pose_peak_deg,
+                "tcp_drop_mm": round(pose_drop_mm, 2),
+                "tcp_rise_mm": round(pose_rise_mm, 2),
+                "peak_tcp_dz_mm": round(pose_peak_dz_mm, 2),
+                "hold_vs_ff_err_nm": hold_vs_ff_err_nm,
+                "hold_torque_source": hold_torque_source,
+                "tau_hold_med_nm": [round(float(v), 3) for v in tau_hold_med],
+                "tau_hold_act_med_nm": [round(float(v), 3) for v in tau_act_med],
+                "tau_ff_expected_nm": [round(float(v), 3) for v in tau_ff_exp],
+                "predicted_drift": predicted_drift,
+                "passed": pose_passed,
+                "early_aborted": pose_aborted,
+                "early_abort_reason": pose_abort_reason,
+            }
+        )
+        if pose_aborted:
+            any_early_aborted = True
+            if not first_abort_reason:
+                first_abort_reason = pose_abort_reason
+            break
+        if cancelled or not pose_passed:
+            break
+
+    max_sag_deg = round(overall_max_sag_deg, 3)
+    max_tcp_drop_mm = round(overall_max_drop_mm, 2)
+    max_tcp_rise_mm = round(overall_max_rise_mm, 2)
+    peak_tcp_dz_mm = round(overall_peak_dz_mm, 2)
+    hover_elapsed_s = round(total_hover_elapsed_s, 2)
+    worst_joint = f"J{overall_worst_idx + 1}"
+    poses_tested = len(pose_results)
+    poses_passed = sum(1 for pr in pose_results if pr["passed"])
+
+    base_data = {
+        "dry_run": False,
+        "poses_planned": len(test_poses),
+        "poses_tested": poses_tested,
+        "poses_passed": poses_passed,
+        "worst_pose_label": overall_worst_pose_label,
+        "pose_results": pose_results,
+        "hover_elapsed_s": hover_elapsed_s,
+        "hover_duration_s": hover_duration_s,
+        "samples": total_samples,
+        "max_sag_deg": max_sag_deg,
+        "worst_joint": worst_joint,
+        "per_joint_drift_deg": overall_peak_signed_deg,
+        "tcp_drop_mm": max_tcp_drop_mm,
+        "tcp_rise_mm": max_tcp_rise_mm,
+        "peak_tcp_dz_mm": peak_tcp_dz_mm,
+        "pass_sag_deg": pass_sag_deg,
+        "pass_drop_mm": pass_drop_mm,
+        "abort_sag_deg": abort_sag_deg,
+        "early_aborted": any_early_aborted,
+        "early_abort_reason": first_abort_reason,
+        "active_gravity_ff_scale": active_scales,
+        "active_gravity_ff_bias_nm": active_bias,
+        "active_gravity_payload_delta_inertial": active_pdelta,
+        "active_gravity_static_delta_active": sdelta_active_flag,
+        "test_pose_rad": [round(float(x), 4) for x in test_poses[0][1]],
+    }
+
+    if is_real_hw and (cancelled or any_early_aborted or poses_passed != len(test_poses)):
+        robot.calibration_status.gravity_stale = True
+        _apply_gravity(ctx, robot.mit_v15, True)
+    if cancelled:
+        return PluginResult(
+            ok=False,
+            summary="重力补偿悬停自测已取消，机械臂已安全恢复高刚度 HOLD_GRAVITY 保位",
+            error="cancelled",
+            data={**base_data, "passed": False, "diagnosis": "人工取消测试，已安全锁定当前位置。"},
+            shadow_trajectory=preview,
+        )
+
+    passed = (
+        (not any_early_aborted)
+        and (poses_tested == len(test_poses))
+        and (poses_passed == len(test_poses))
+    )
+    aborted_pose_res = next((pr for pr in pose_results if pr.get("early_aborted")), None)
+    abort_direction = ""
+    upward_dominant = max_tcp_rise_mm > max_tcp_drop_mm and max_tcp_rise_mm >= 2.0
+    worst_pose_res = next((pr for pr in reversed(pose_results) if pr["label"] == overall_worst_pose_label), pose_results[-1] if pose_results else None)
+    hold_err_desc = ""
+    if worst_pose_res and isinstance(worst_pose_res.get("hold_vs_ff_err_nm"), list):
+        herr = worst_pose_res["hold_vs_ff_err_nm"]
+        if len(herr) > overall_worst_idx:
+            hold_err_desc = f"，释放前 {worst_joint} 前馈偏差 {float(herr[overall_worst_idx]):+.2f} Nm"
+
+    if passed:
+        diagnosis = (
+            f"全部 {poses_passed}/{len(test_poses)} 个姿态悬停自测通过（总计 {hover_elapsed_s:.1f}s），"
+            f"最差姿态「{overall_worst_pose_label}」最大漂移仅 {max_sag_deg:.2f}° ({worst_joint})、"
+            f"TCP 垂降 {max_tcp_drop_mm:.1f} mm / 上飘 +{max_tcp_rise_mm:.1f} mm{hold_err_desc}，全工作区平衡良好。"
+        )
+        summary = (
+            f"重力补偿 {poses_passed}/{len(test_poses)} 姿态悬停自测通过（最差「{overall_worst_pose_label}」"
+            f"{max_sag_deg:.2f}° @ {worst_joint}，TCP 垂降 {max_tcp_drop_mm:.1f} mm）"
+        )
+    elif any_early_aborted:
+        ref_pr = aborted_pose_res or worst_pose_res or {}
+        ref_label = str(ref_pr.get("label", overall_worst_pose_label))
+        ref_worst_j = str(ref_pr.get("worst_joint", worst_joint))
+        ref_worst_idx = (
+            max(0, min(5, int(ref_worst_j[1:]) - 1))
+            if ref_worst_j.startswith("J") and ref_worst_j[1:].isdigit()
+            else overall_worst_idx
+        )
+        ref_rise_mm = float(ref_pr.get("tcp_rise_mm", max_tcp_rise_mm))
+        ref_drop_mm = float(ref_pr.get("tcp_drop_mm", max_tcp_drop_mm))
+        ref_max_sag = float(ref_pr.get("max_sag_deg", max_sag_deg))
+        ref_drift_arr = ref_pr.get("per_joint_drift_deg") or overall_peak_signed_deg
+        ref_signed_deg = float(ref_drift_arr[ref_worst_idx]) if len(ref_drift_arr) > ref_worst_idx else overall_peak_signed_deg[overall_worst_idx]
+        ref_herr_desc = hold_err_desc
+        if isinstance(ref_pr.get("hold_vs_ff_err_nm"), list) and len(ref_pr["hold_vs_ff_err_nm"]) > ref_worst_idx:
+            ref_herr_desc = f"，释放前 {ref_worst_j} 前馈偏差 {float(ref_pr['hold_vs_ff_err_nm'][ref_worst_idx]):+.2f} Nm"
+        is_upward_abort = bool(
+            (ref_rise_mm > ref_drop_mm and ref_rise_mm >= 2.0)
+            or ("上飘" in first_abort_reason)
+            or (ref_drop_mm < 2.0 and ref_rise_mm > 0.5)
+        )
+        upward_dominant = is_upward_abort
+        abort_direction = "upward" if is_upward_abort else "downward"
+        if is_upward_abort:
+            diagnosis = (
+                f"{first_abort_reason}。说明「{ref_label}」下 {ref_worst_j} 存在过补偿{ref_herr_desc}"
+                f"（请重跑 16 姿态双向自动辨识或在手动拖拽测试中将 {ref_worst_j} 下调 -0.02），已中止后续姿态。"
+            )
+            summary = f"重力补偿悬停自测在「{ref_label}」触发防上飘保护（{ref_worst_j} 偏移 {ref_signed_deg:+.2f}°，TCP 上飘 +{ref_rise_mm:.1f} mm）"
+        else:
+            diagnosis = (
+                f"{first_abort_reason}{ref_herr_desc}。请检查 {ref_worst_j} 对应补偿或重跑 16 姿态双向重力/负载辨识，已中止后续姿态。"
+            )
+            summary = f"重力补偿悬停自测在「{ref_label}」触发防摔保护（{ref_worst_j} 漂移 {ref_max_sag:.2f}° / TCP 垂降 {ref_drop_mm:.1f} mm）"
+    else:
+        dz_desc = f"TCP 上飘 +{max_tcp_rise_mm:.1f} mm" if upward_dominant else f"TCP 垂降 {max_tcp_drop_mm:.1f} mm"
+        diagnosis = (
+            f"{poses_passed}/{poses_tested} 个姿态达标，最差姿态「{overall_worst_pose_label}」"
+            f"最大漂移 {max_sag_deg:.2f}° ({worst_joint}，偏移 {overall_peak_signed_deg[overall_worst_idx]:+.2f}°) / {dz_desc}{hold_err_desc} "
+            f"超出门槛（≤{pass_sag_deg:.1f}° / ≤{pass_drop_mm:.0f} mm），建议重新执行 16 姿态双向重力与负载辨识。"
+        )
+        summary = f"重力补偿悬停自测 {poses_passed}/{poses_tested} 通过（最差「{overall_worst_pose_label}」{max_sag_deg:.2f}° @ {worst_joint}，{dz_desc}）"
+
+    base_data["abort_direction"] = abort_direction
+
+    return PluginResult(
+        ok=passed,
+        error="" if passed else "hover_protection" if any_early_aborted else "hover_failed",
+        summary=summary,
+        data={**base_data, "passed": passed, "diagnosis": diagnosis},
+        shadow_trajectory=preview,
+    )
+
+
+_HANDEYE_HOOKS_LOCK = threading.RLock()
+_HANDEYE_RUNTIME_HOOKS: dict[str, Any] = {
+    "on_progress": None,
+    "on_sample": None,
+    "on_result": None,
+}
+
+
+def set_handeye_runtime_hooks(
+    *,
+    on_progress: Any = None,
+    on_sample: Any = None,
+    on_result: Any = None,
+) -> None:
+    """Register Gateway callbacks so autonomous hand-eye calibration streams live progress & samples."""
+    with _HANDEYE_HOOKS_LOCK:
+        _HANDEYE_RUNTIME_HOOKS["on_progress"] = on_progress
+        _HANDEYE_RUNTIME_HOOKS["on_sample"] = on_sample
+        _HANDEYE_RUNTIME_HOOKS["on_result"] = on_result
+
+
+def _notify_handeye_hook(key: str, payload: dict[str, Any]) -> None:
+    with _HANDEYE_HOOKS_LOCK:
+        fn = _HANDEYE_RUNTIME_HOOKS.get(key)
+    if callable(fn):
+        try:
+            fn(payload)
+        except Exception:
+            pass
+
+
+def _fk_check_handeye_pose(
+    dyn: Any,
+    q: np.ndarray,
+    *,
+    min_tcp_z_m: float = 0.06,
+    max_radius_m: float = 0.41,
+    min_manipulability: float = 0.0025,
+) -> bool:
+    """Verify joint limits, safe tabletop TCP height, reach radius, and manipulability via Pinocchio FK."""
+    q_arr = np.asarray(q, dtype=np.float64).reshape(6)
+    if np.any(q_arr < _SAFE_Q_MIN - 1e-4) or np.any(q_arr > _SAFE_Q_MAX + 1e-4):
+        return False
+    if dyn is None:
+        return True
+    try:
+        jac = None
+        if hasattr(dyn, "fk_and_jacobian"):
+            tcp_pos, _, jac = dyn.fk_and_jacobian(q_arr)
+        elif hasattr(dyn, "forward_kinematics"):
+            tcp_pos, _ = dyn.forward_kinematics(q_arr)
+        else:
+            return True
+        if float(tcp_pos[2]) < float(min_tcp_z_m):
+            return False
+        if math.hypot(float(tcp_pos[0]), float(tcp_pos[1])) > float(max_radius_m):
+            return False
+        if jac is not None:
+            manip = math.sqrt(max(0.0, float(np.linalg.det(jac @ jac.T))))
+            if manip < float(min_manipulability):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _run_auto_handeye_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Autonomous anchor-based multi-view ArUco hand-eye calibration (supports both Eye-in-Hand and Eye-to-Hand)."""
+    robot = ctx.profile.primary_robot()
+    mode_raw = str(params.get("mode", "eye_in_hand")).strip().lower()
+    mode: Literal["eye_in_hand", "eye_to_hand"] = "eye_to_hand" if mode_raw in ("eye_to_hand", "eth") else "eye_in_hand"
+    cam_id = str(params.get("cam_id", "")).strip() or ("front_rgb" if mode == "eye_to_hand" else "wrist_rgbd")
+    marker_size_m = float(params.get("marker_size_m", 0.05))
+    aruco_dict = str(params.get("aruco_dict", "DICT_4X4_50"))
+    max_speed = min(float(params.get("max_speed_rad_s", 0.35)), 0.45)
+    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    force_save = bool(params.get("force_save", False))
+
+    st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    q_start = np.asarray(st0.q_act_rad, dtype=np.float64)
+
+    # Default elevated observation poses:
+    # - EIH: pitched down (-j4) with same-sign (j1, j5) inward orbit looking at ~40cm front workbench
+    # - ETH: elevated arm presentation with diverse wrist orientations avoiding near-singularities
+    if mode == "eye_in_hand":
+        q_obs_default = _clamp_safe_q(np.array([0.0, 0.72, 0.90, -0.96, 0.0, 0.0]))
+        candidate_offsets = [
+            [0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+            [0.24, 0.04, -0.02, -0.04, 0.26, 0.42],
+            [-0.24, 0.04, -0.02, -0.04, -0.26, -0.42],
+            [0.00, -0.14, 0.10, -0.14, 0.00, 0.55],
+            [0.00, 0.16, -0.10, 0.14, 0.00, -0.55],
+            [0.28, -0.08, 0.08, -0.10, 0.30, -0.38],
+            [-0.28, -0.08, 0.08, -0.10, -0.30, 0.38],
+            [0.20, 0.14, -0.08, 0.08, 0.22, 0.60],
+            [-0.20, 0.14, -0.08, 0.08, -0.22, -0.60],
+            [-0.14, -0.06, 0.06, -0.06, -0.16, 0.25],
+        ]
+    else:
+        q_obs_default = _clamp_safe_q(np.array([0.0, 0.60, 0.80, -0.22, 0.0, 0.0]))
+        candidate_offsets = [
+            [0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+            [-0.25, -0.04, 0.04, 0.18, -0.25, 0.35],
+            [0.25, -0.04, 0.04, -0.22, 0.25, -0.35],
+            [-0.20, 0.12, -0.12, -0.24, 0.28, 0.42],
+            [0.20, 0.12, -0.12, 0.22, -0.28, -0.42],
+            [0.00, -0.06, 0.06, 0.20, 0.30, 0.15],
+            [-0.30, 0.04, -0.04, 0.22, -0.18, -0.28],
+            [0.30, 0.04, -0.04, -0.24, 0.18, 0.28],
+            [-0.16, 0.08, -0.08, -0.28, -0.24, 0.48],
+            [0.16, 0.08, -0.08, 0.26, 0.24, -0.48],
+        ]
+
+    # Anchor around current pose if arm is already lifted above fold-zero and currently sees the ArUco board
+    q_anchor = q_obs_default
+    if float(np.linalg.norm(q_start[:4])) > 0.25:
+        frm0 = ctx.bridge.read_camera(cam_id, max_age_s=None if ctx.bridge.mock_sensors else 1.5)
+        if frm0 is not None:
+            try:
+                det0 = detect_aruco_marker_pose(
+                    frm0[0], frm0[1], frm0[2], marker_size_m=marker_size_m, dict_name=aruco_dict
+                )
+                if det0 and det0.get("detected"):
+                    q_anchor = _clamp_safe_q(q_start)
+            except Exception:
+                pass
+
+    try:
+        dyn = _build_pinocchio_model(robot)
+    except Exception:
+        dyn = None
+
+    min_tcp_z = float(robot.safety_shield.table_z_m) + float(robot.safety_shield.table_clearance_m) + 0.04
+    max_radius_m = max(0.35, float(robot.safety_shield.workspace_max_radius_m) - 0.01)
+    min_manip = max(0.002, float(robot.safety_shield.manipulability_threshold))
+    safe_poses: list[np.ndarray] = []
+    for off in candidate_offsets:
+        cand = _clamp_safe_q(q_anchor + np.asarray(off, dtype=np.float64))
+        if _fk_check_handeye_pose(
+            dyn,
+            cand,
+            min_tcp_z_m=min_tcp_z,
+            max_radius_m=max_radius_m,
+            min_manipulability=min_manip,
+        ):
+            safe_poses.append(cand)
+    if len(safe_poses) < 4:
+        return PluginResult(ok=False, summary="安全手眼标定姿态不足", error="insufficient_safe_poses")
+
+    num_poses = max(4, min(len(safe_poses), int(params.get("num_poses", 8))))
+    target_poses = safe_poses[:num_poses]
+    from rebot_contracts.workspace import task_scope, MotionSafetyScope
+    if task_scope.get() == MotionSafetyScope.GRASP:
+        RightWall.from_robot(robot).require_path(q_start, [*target_poses, q_anchor])
+
+    full_preview: list[list[float]] = []
+    prev_q = q_start
+    for tp in [*target_poses, q_anchor]:
+        full_preview.extend(_smooth_interp(prev_q, tp, steps=18))
+        prev_q = tp
+
+    if dry_run:
+        _notify_handeye_hook(
+            "on_progress",
+            {
+                "active": False,
+                "status": "preview",
+                "mode": mode,
+                "cam_id": cam_id,
+                "current": num_poses,
+                "total": num_poses,
+                "message": f"已完成 3D 预演轨迹生成（{num_poses} 个视角），可在「3D 数字孪生」查看",
+            },
+        )
+        return PluginResult(
+            ok=True,
+            summary=(
+                f"自动{'眼在手外 (ETH)' if mode == 'eye_to_hand' else '眼在手上 (EIH)'}手眼标定 ({cam_id}) "
+                f"FK 预检多视角轨迹已预演（{num_poses} 个非共面位姿，ArUco {aruco_dict} {marker_size_m*1000:.0f}mm）"
+            ),
+            data={
+                "dry_run": True,
+                "mode": mode,
+                "cam_id": cam_id,
+                "num_poses": num_poses,
+                "marker_size_m": marker_size_m,
+                "aruco_dict": aruco_dict,
+            },
+            shadow_trajectory=full_preview,
+        )
+
+    terminal_sent = False
+    try:
+        blocked = _check_real_hw_ready(ctx, "自动手眼标定")
+        if blocked is not None:
+            _notify_handeye_hook(
+                "on_progress",
+                {
+                    "active": False,
+                    "status": "failed",
+                    "mode": mode,
+                    "cam_id": cam_id,
+                    "current": 0,
+                    "total": num_poses,
+                    "error": blocked.error,
+                    "message": blocked.summary,
+                },
+            )
+            terminal_sent = True
+            return blocked
+
+        cam_cfg = next((c for c in ctx.profile.cameras if c.cam_id == cam_id), None)
+        cam_model = str(getattr(cam_cfg, "product_name", "") or "")
+        cam_serial = str(getattr(cam_cfg, "serial", "") or "")
+        t_l6_g = None
+        if dyn is not None and hasattr(dyn, "model") and dyn.model.existFrame("link6") and dyn.model.existFrame("gripper_end"):
+            try:
+                import pinocchio as pin
+
+                with dyn._lock:
+                    q_z = pin.neutral(dyn.model)
+                    pin.forwardKinematics(dyn.model, dyn.data, q_z)
+                    pin.updateFramePlacements(dyn.model, dyn.data)
+                    oMf_l6 = dyn.data.oMf[dyn.model.getFrameId("link6")]
+                    oMf_tcp = dyn.data.oMf[dyn.model.getFrameId("gripper_end")]
+                    t_l6_g = np.asarray((oMf_l6.inverse() * oMf_tcp).homogeneous, dtype=np.float64)
+            except Exception:
+                t_l6_g = None
+
+        aruco_samples: list[dict[str, Any]] = []
+        visited_tcp: list[list[float]] = []
+        prev = q_start
+        _notify_handeye_hook(
+            "on_progress",
+            {
+                "active": True,
+                "status": "running",
+                "mode": mode,
+                "cam_id": cam_id,
+                "current": 0,
+                "total": num_poses,
+                "message": "已启动 FK 预检多视角手眼扫描，正在移动至第 1 个视角…",
+            },
+        )
+
+        for idx, tp in enumerate(target_poses, start=1):
+            if ctx.cancel_event.is_set():
+                _notify_handeye_hook(
+                    "on_progress",
+                    {
+                        "active": False,
+                        "status": "cancelled",
+                        "mode": mode,
+                        "cam_id": cam_id,
+                        "current": idx - 1,
+                        "total": num_poses,
+                        "message": "已被人工取消",
+                    },
+                )
+                terminal_sent = True
+                return PluginResult(ok=False, summary="自动手眼标定已被人工取消", error="cancelled")
+            sf = ctx.bridge.get_safety_status()
+            if sf.estop_latched or sf.m6_fault_latched:
+                err_msg = f"安全保护触发（E-Stop={sf.estop_latched}, M6={sf.m6_reason}），已中止自动手眼标定"
+                _notify_handeye_hook(
+                    "on_progress",
+                    {
+                        "active": False,
+                        "status": "failed",
+                        "mode": mode,
+                        "cam_id": cam_id,
+                        "current": idx - 1,
+                        "total": num_poses,
+                        "error": "safety_aborted",
+                        "message": err_msg,
+                    },
+                )
+                terminal_sent = True
+                return PluginResult(ok=False, summary=err_msg, error="safety_aborted")
+            seg = _smooth_interp(prev, tp, steps=20)
+            res = ctx.bridge.stream_joint_trajectory(
+                seg,
+                gripper_deg=float(st0.gripper_deg),
+                holder="auto_handeye_calib",
+                mode=ControlMode.TRAJ_TRACK,
+                max_speed_rad_s=max_speed,
+                cbf_enabled=False,
+                dt_s=0.02,
+                dry_run=False,
+                cancel_event=ctx.cancel_event,
+                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
+            )
+            if not res.get("ok", False):
+                err_str = str(res.get("error", "stream_failed"))
+                err_msg = f"手眼标定位姿 {idx}/{num_poses} 运动失败: {err_str}"
+                _notify_handeye_hook(
+                    "on_progress",
+                    {
+                        "active": False,
+                        "status": "failed",
+                        "mode": mode,
+                        "cam_id": cam_id,
+                        "current": idx - 1,
+                        "total": num_poses,
+                        "error": err_str,
+                        "message": err_msg,
+                    },
+                )
+                terminal_sent = True
+                return PluginResult(ok=False, summary=err_msg, error=err_str)
+            prev = tp
+            # Settle vibration before capturing crisp ArUco frame
+            time.sleep(0.45 if ctx.bridge.backend_name == "real" else 0.05)
+
+            st_now = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+            visited_tcp.append(list(st_now.tcp_pos_m))
+            det = None
+            for _ in range(5):
+                frm = ctx.bridge.read_camera(cam_id, max_age_s=None if ctx.bridge.mock_sensors else 1.5)
+                if frm is not None:
+                    rgb, depth_m, meta = frm
+                    try:
+                        det = detect_aruco_marker_pose(
+                            rgb,
+                            depth_m,
+                            meta,
+                            marker_size_m=marker_size_m,
+                            dict_name=aruco_dict,
+                        )
+                    except Exception:
+                        det = None
+                    if det is not None and det.get("detected"):
+                        break
+                time.sleep(0.08)
+
+            if det is not None and det.get("detected"):
+                aligned_idx = len(aruco_samples) + 1
+                sample_item = {
+                    "sample_idx": aligned_idx,
+                    "pose_idx": idx,
+                    "q_act_rad": list(st_now.q_act_rad),
+                    "tcp_pos_m": list(st_now.tcp_pos_m),
+                    "tcp_quat_wxyz": list(st_now.tcp_quat_wxyz),
+                    "marker_detected": True,
+                    "marker_id": det.get("marker_id"),
+                    "marker_cam_xyz": det["marker_cam_xyz"],
+                    "marker_cam_quat_wxyz": det["marker_cam_quat_wxyz"],
+                    "depth_refined": bool(det.get("depth_refined", False)),
+                    "sharpness": float(det.get("sharpness", 0.0)),
+                    "area_ratio": float(det.get("area_ratio", 0.0)),
+                    "marker_size_m": marker_size_m,
+                    "dict_name": aruco_dict,
+                }
+                aruco_samples.append(sample_item)
+                _notify_handeye_hook(
+                    "on_sample",
+                    {
+                        "cam_id": cam_id,
+                        "mode": mode,
+                        "label": f"auto_{aligned_idx}",
+                        "marker_info": det,
+                        "source": "auto",
+                        "q_act_rad": list(st_now.q_act_rad),
+                        "tcp_pos_m": list(st_now.tcp_pos_m),
+                        "tcp_quat_wxyz": list(st_now.tcp_quat_wxyz),
+                    },
+                )
+                ctx.log_fn(
+                    "info",
+                    f"手眼标定位姿 {idx}/{num_poses}: ArUco ID={det.get('marker_id')} 检出 ✓ (累计 {len(aruco_samples)} 组)",
+                )
+            else:
+                ctx.log_fn("warn", f"手眼标定位姿 {idx}/{num_poses}: 未检测到 ArUco ({aruco_dict}) 标定板")
+            _notify_handeye_hook(
+                "on_progress",
+                {
+                    "active": True,
+                    "status": "running",
+                    "mode": mode,
+                    "cam_id": cam_id,
+                    "current": idx,
+                    "total": num_poses,
+                    "message": f"已完成视角 {idx}/{num_poses} · 有效 ArUco {len(aruco_samples)} 组",
+                },
+            )
+
+        # Return smoothly to anchor observation pose
+        if not ctx.cancel_event.is_set():
+            ret = ctx.bridge.stream_joint_trajectory(
+                _smooth_interp(_measured(ctx, prev), q_anchor, steps=18),
+                gripper_deg=float(st0.gripper_deg),
+                holder="auto_handeye_calib",
+                mode=ControlMode.TRAJ_TRACK,
+                max_speed_rad_s=max_speed,
+                cbf_enabled=False,
+                dt_s=0.02,
+                dry_run=False,
+                cancel_event=ctx.cancel_event,
+                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
+            )
+
+            if not ret.get("ok"):
+                return PluginResult(ok=False, summary="手眼标定返回失败", error=str(ret.get("error")))
+        else:
+            return PluginResult(ok=False, summary="已取消", error="cancelled")
+        is_real_mode = (ctx.bridge.backend_name == "real") or (not ctx.bridge.mock_sensors)
+        if len(aruco_samples) >= 4:
+            data_source = "real_aruco_3d"
+            if mode == "eye_in_hand":
+                he_res = solve_handeye_eih_axxb(
+                    aruco_samples,
+                    cam_id=cam_id,
+                    data_source=data_source,
+                    force_save=force_save,
+                    t_link6_to_tcp_4x4=t_l6_g,
+                    camera_model=cam_model,
+                    camera_serial=cam_serial,
+                    marker_size_m=marker_size_m,
+                    aruco_dict=aruco_dict,
+                )
+            else:
+                he_res = solve_handeye_eth_axxb(
+                    aruco_samples,
+                    cam_id=cam_id,
+                    data_source=data_source,
+                    force_save=force_save,
+                    camera_model=cam_model,
+                    camera_serial=cam_serial,
+                    marker_size_m=marker_size_m,
+                    aruco_dict=aruco_dict,
+                )
+        elif not is_real_mode:
+            # Simulation/mock mode without physical printed ArUco board in virtual RGB frame
+            rng = np.random.default_rng(23 if mode == "eye_to_hand" else 11)
+            pts_t = np.asarray(visited_tcp, dtype=np.float64)
+            offset = np.array([-0.55, 0.0, -0.35]) if mode == "eye_to_hand" else np.array([0.045, 0.0, 0.065])
+            pts_c = pts_t + offset + rng.normal(0.0, 0.001, size=pts_t.shape)
+            data_source = "sim_synthetic"
+            he_res = solve_handeye_rigid(
+                pts_c,
+                pts_t,
+                cam_id=cam_id,
+                mode=mode,
+                data_source=data_source,
+                force_save=force_save,
+                camera_model=cam_model,
+                camera_serial=cam_serial,
+                marker_size_m=marker_size_m,
+                aruco_dict=aruco_dict,
+            )
+        else:
+            insuff_msg = (
+                f"已完成 {num_poses} 个自动视角扫描，但仅在 {len(aruco_samples)}/{num_poses} 帧中检测到 ArUco ({aruco_dict}) 标定板（至少需 4 组）。"
+                f"请确认{'把标定板放到机械臂正前方约 40cm 桌面且无反光' if mode == 'eye_in_hand' else '标定板固定在夹爪上并正对外部相机'}后重试。"
+            )
+            _notify_handeye_hook(
+                "on_progress",
+                {
+                    "active": False,
+                    "status": "failed",
+                    "mode": mode,
+                    "cam_id": cam_id,
+                    "current": num_poses,
+                    "total": num_poses,
+                    "error": "insufficient_aruco_detections",
+                    "message": insuff_msg,
+                },
+            )
+            terminal_sent = True
+            return PluginResult(
+                ok=False,
+                summary=insuff_msg,
+                data={
+                    "mode": mode,
+                    "cam_id": cam_id,
+                    "poses_visited": num_poses,
+                    "aruco_detected_count": len(aruco_samples),
+                },
+                error="insufficient_aruco_detections",
+                shadow_trajectory=full_preview,
+            )
+
+        if he_res.saved_to_shared or (he_res.calibrated and data_source == "sim_synthetic"):
+            if data_source == "sim_synthetic":
+                if ctx.bridge.backend_name != "real":
+                    robot.calibration_status.handeye_stale = False
+            elif not bind_handeye(ctx.profile, he_res):
+                robot.calibration_status.handeye_stale = True
+            elif he_res.mode == "eye_in_hand":
+                robot.calibration_status.handeye_stale = False
+            try:
+                ctx.bridge.reload_handeye(cam_id)
+            except Exception:
+                pass
+            save_profile_snapshot(ctx.profile, tag=f"auto_handeye_{mode}_{cam_id}")
+
+        t_mat = he_res.transform_4x4
+        eval_dict = he_res.evaluation or {}
+        res_payload = {
+            "ok": bool(he_res.calibrated),
+            "calibrated": bool(he_res.calibrated),
+            "mode": mode,
+            "cam_id": cam_id,
+            "transform_name": he_res.transform_name,
+            "data_source": data_source,
+            "poses_visited": num_poses,
+            "aruco_detected_count": len(aruco_samples),
+            "samples_used": len(aruco_samples) if len(aruco_samples) >= 4 else num_poses,
+            "residual_pos_rmse_m": round(he_res.residual_pos_rmse_m, 6),
+            "residual_rot_rmse_deg": round(he_res.residual_rot_rmse_deg, 4),
+            "grade": he_res.grade,
+            "verdict_label": str(eval_dict.get("verdict_label") or ""),
+            "evaluation": eval_dict,
+            "saved_to_shared": he_res.saved_to_shared,
+            "protected_existing": he_res.protected_existing,
+            "shared_file_path": str(he_res.shared_file_path) if he_res.shared_file_path else "",
+            "registry_path": str(he_res.registry_path) if he_res.registry_path else "",
+            "transform_4x4": [[round(float(v), 5) for v in row] for row in t_mat.tolist()],
+            "t_cam2tcp_4x4": [[round(float(v), 5) for v in row] for row in he_res.t_cam2tcp_4x4.tolist()],
+            "t_cam2link6_4x4": [[round(float(v), 5) for v in row] for row in he_res.t_cam2link6_4x4.tolist()] if he_res.t_cam2link6_4x4 is not None else None,
+            "t_cam2base_4x4": [[round(float(v), 5) for v in row] for row in he_res.t_cam2base_4x4.tolist()] if he_res.t_cam2base_4x4 is not None else None,
+            "snapshot_path": str(he_res.snapshot_path) if he_res.snapshot_path else "",
+        }
+        _notify_handeye_hook("on_result", res_payload)
+        _notify_handeye_hook(
+            "on_progress",
+            {
+                "active": False,
+                "status": "succeeded",
+                "mode": mode,
+                "cam_id": cam_id,
+                "current": num_poses,
+                "total": num_poses,
+                "message": f"已完成 · 评判 {he_res.grade} · 位置 RMSE {he_res.residual_pos_rmse_m * 1000.0:.2f} mm",
+            },
+        )
+        terminal_sent = True
+
+        save_note = (
+            f"已写入共享标定库 ({he_res.shared_file_path}) 并热生效"
+            if he_res.saved_to_shared
+            else "本次评判不合格，未覆盖已有共享标定，请剔除异常样本或重拍"
+        )
+        return PluginResult(
+            ok=bool(he_res.calibrated),
+            summary=(
+                f"自动{'眼在手外 (ETH)' if mode == 'eye_to_hand' else '眼在手上 (EIH)'}手眼标定完成 "
+                f"({cam_id} · 评判 {he_res.grade} · 位置 RMSE {he_res.residual_pos_rmse_m * 1000.0:.2f} mm · "
+                f"旋转 {he_res.residual_rot_rmse_deg:.2f}°) · {save_note}"
+            ),
+            data=res_payload,
+            shadow_trajectory=full_preview,
+        )
+    except Exception as exc:
+        _notify_handeye_hook(
+            "on_progress",
+            {
+                "active": False,
+                "status": "failed",
+                "mode": mode,
+                "cam_id": cam_id,
+                "current": 0,
+                "total": num_poses,
+                "error": str(exc),
+                "message": f"自动手眼标定执行异常: {exc}",
+            },
+        )
+        terminal_sent = True
+        raise
+    finally:
+        if not terminal_sent:
+            _notify_handeye_hook(
+                "on_progress",
+                {
+                    "active": False,
+                    "status": "failed",
+                    "mode": mode,
+                    "cam_id": cam_id,
+                    "current": 0,
+                    "total": num_poses,
+                    "message": "自动手眼标定意外中断",
+                },
+            )
+
+
+def _run_tactile_zero_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    from .tactile_calib import run_tactile_check
+    if ctx.execution_mode == ExecutionMode.REAL_DRY_RUN:
+        return PluginResult(ok=True, summary="仅预览触觉归零流程")
+    try:
+        result = run_tactile_check(ctx, params.get("step", "tare"))
+    except (ValueError, RuntimeError) as exc:
+        return PluginResult(ok=False, summary=str(exc), error="tactile_check_failed")
+    return PluginResult(ok=True, summary="空载归零完成，请继续左右指尖核验" if result["next_step"] != "done"
+                        else "触觉核验完成", data=result)
+
+
+def register_plugins(registry: PluginRegistry) -> list[str]:
+    specs = [
+        (
+            PluginManifest(
+                id="calibration.doctor",
+                version="0.1.0",
+                domain="calibration",
+                archetype=PluginArchetype.SYNC_TOOL,
+                description="Run full ReBot Hub workstation, ROS isolation, CAN0, udev, and zero-AI env diagnostics.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["probe_mit"],
+                outputs=["counts", "items"],
+                risk_tier=RiskTier.L0_READONLY,
+            ),
+            _run_doctor_plugin,
+        ),
+        (
+            PluginManifest(
+                id="calibration.mit_gain_autotuner",
+                version="0.1.0",
+                domain="calibration",
+                archetype=PluginArchetype.WIZARD,
+                description="Run 4-stage physics-constrained closed-loop MIT kp/kd auto-tuner with oscillation rollback.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["style", "step_deg", "backend"],
+                outputs=["accepted", "kp_after", "kd_near_after", "kd_far_after", "snapshot_path"],
+                risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                requires_lease=True,
+            ),
+            _run_autotuner_plugin,
+        ),
+        (
+            PluginManifest(
+                id="calibration.auto_gravity_friction",
+                version="0.1.0",
+                domain="calibration",
+                archetype=PluginArchetype.WIZARD,
+                description="Stage-1 MuJoCo-checked wide-workspace bidirectional SysID (10-dim CPQR static_base_v2 + Tukey robust_wls + low-Kp + pure tau_ff anchor).",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["max_speed_rad_s", "num_poses", "preset", "bidirectional", "use_low_kp_collect"],
+                outputs=[
+                    "pose_count",
+                    "visit_count",
+                    "static_pose_count",
+                    "gravity_scale",
+                    "gravity_scale_before",
+                    "gravity_scale_after",
+                    "static_base_accepted",
+                    "static_base_active",
+                    "static_base_rank",
+                    "tukey_rejected_count",
+                    "payload_delta_inertial",
+                    "payload_delta_accepted",
+                    "cv_rmse_before_payload_nm",
+                    "cv_rmse_after_payload_nm",
+                    "applied_to_rt",
+                    "profile_persisted",
+                    "torque_bias_nm",
+                    "coulomb_nm",
+                    "viscous_nms_rad",
+                    "residual_rmse_nm",
+                    "static_npz_path",
+                ],
+                risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                requires_lease=True,
+            ),
+            _run_auto_gravity_friction_plugin,
+        ),
+        (
+            PluginManifest(
+                id="calibration.dynamic_sdp_sysid",
+                version="0.1.0",
+                domain="calibration",
+                archetype=PluginArchetype.WIZARD,
+                description="Stage-2 C2 Fourier excitation (preflight / 0.5x test / 1.0x collect) + CAD-free physically feasible SDP identification (60-dim pi_phys + nonneg friction).",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=[
+                    "phase",
+                    "speed_scale",
+                    "max_vel_rad_s",
+                    "max_acc_rad_s2",
+                    "filter_cutoff_hz",
+                    "trim_edges",
+                    "n_train_segments",
+                    "n_val_segments",
+                    "apply_to_rt",
+                    "enable_traj_dyn_ff",
+                    "free_teach_fric_assist_scale",
+                ],
+                outputs=[
+                    "phase",
+                    "accepted",
+                    "two_stage",
+                    "applied_to_rt",
+                    "profile_persisted",
+                    "data_sufficiency",
+                    "spd_info",
+                    "val_metrics",
+                    "fv_nms_rad",
+                    "fc_nm",
+                    "dynamic_npz_path",
+                ],
+                risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                requires_lease=True,
+            ),
+            _run_dynamic_sdp_sysid_plugin,
+        ),
+        (
+            PluginManifest(
+                id="calibration.gravity_comp_test",
+                version="0.1.0",
+                domain="calibration",
+                archetype=PluginArchetype.WIZARD,
+                description="Automated 4-pose zero-stiffness gravity-compensation hover test monitoring 6-axis sag/rise with anti-drop early abort and automatic restore to HOLD_GRAVITY.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["hover_duration_s", "pass_sag_deg", "pass_drop_mm", "abort_sag_deg", "max_speed_rad_s", "test_pose_rad", "test_poses_rad"],
+                outputs=["passed", "poses_tested", "poses_passed", "worst_pose_label", "pose_results", "early_aborted", "hover_elapsed_s", "max_sag_deg", "worst_joint", "per_joint_drift_deg", "tcp_drop_mm", "tcp_rise_mm", "diagnosis"],
+                risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                requires_lease=True,
+            ),
+            _run_gravity_comp_test_plugin,
+        ),
+        (
+            PluginManifest(
+                id="calibration.auto_handeye",
+                version="0.1.0",
+                domain="calibration",
+                archetype=PluginArchetype.WIZARD,
+                description="Autonomously sweep 8 non-coplanar poses, detect ArUco (DICT_4X4_50) markers live, solve Eye-in-Hand (AX=XB) or Eye-to-Hand (Kabsch SVD), and hot-reload camera extrinsics.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["mode", "cam_id", "marker_size_m", "aruco_dict", "num_poses", "max_speed_rad_s"],
+                outputs=["mode", "cam_id", "calibrated", "residual_pos_rmse_m", "transform_4x4"],
+                risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                requires_lease=True,
+            ),
+            _run_auto_handeye_plugin,
+        ),
+        (
+            PluginManifest(
+                id="calibration.tactile_zero",
+                version="0.1.0",
+                domain="calibration",
+                archetype=PluginArchetype.SYNC_TOOL,
+                description="Zero-load tare and L1-L6 force-tier calibration for dual SEN0705 tactile sensor pads.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=[],
+                outputs=["noise_floor_adc", "tiers"],
+                risk_tier=RiskTier.L1_SIM_OR_FILTER,
+            ),
+            _run_tactile_zero_plugin,
+        ),
+    ]
+    ids: list[str] = []
+    for manifest, fn in specs:
+        registry.register(CallablePlugin(manifest, fn))
+        ids.append(manifest.id)
+    return ids

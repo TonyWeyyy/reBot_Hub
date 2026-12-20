@@ -1,0 +1,75 @@
+graph_id: "skill_fragile_gentle_pick_place"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: true
+  tactile_guard: true
+  max_speed_rad_s: 0.25
+nodes:
+  - id: "open_jaw"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"
+    next: "move_home"
+  - id: "move_home"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      use_vision_obs_pose: true
+      settle_s: 0.4
+    next: "detect"
+  - id: "detect"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+      query: "cup"
+    next: "obstacles"
+  - id: "obstacles"
+    kind: "action"
+    plugin: "perception.update_obstacles"
+    params:
+      exclude_label: "cup"
+    next: "plan_grasp"
+  - id: "plan_grasp"
+    kind: "action"
+    plugin: "grasp.plan_candidates"
+    params:
+      target: "cup"
+    next: "gentle_pick"
+  - id: "gentle_pick"
+    kind: "pipeline_stage"
+    plugin: "grasp.execute_pick"
+    streaming_nodes:
+      - plugin: "force.cbf_filter_toggle"
+        enabled: true
+      - plugin: "tactile_guard"
+        enabled: true
+    params:
+      target: "cup"
+      force_tier: "L1_ultra_fragile"
+      fragility_score: 5
+      max_speed_rad_s: 0.25
+    next: "soft_place"
+  - id: "soft_place"
+    kind: "action"
+    plugin: "force.compliant_place"
+    params:
+      place_pos_m: [0.24, -0.15, 0.04]
+      stiffness_z: 65.0
+      contact_torque_nm: 1.8
+      down_force_n: 1.0
+    next: "release"
+  - id: "release"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"
+    next: "retreat"
+  - id: "retreat"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      max_speed_rad_s: 0.30

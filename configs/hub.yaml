@@ -1,0 +1,64 @@
+# ReBot Hub master runtime configuration
+hub:
+  name: "rebot_hub"
+  default_profile: "b601_rs_workstation"
+  assets_root: "${REBOT_ASSETS_ROOT:-/home/tony/wey/rebot_assets}"
+  unix_socket_dir: "/tmp/rebot_hub"
+
+safety:
+  lazy_arm_default: true
+  watchdog_timeout_s: 0.200
+  default_max_joint_vel_rad_s: 0.50
+  hard_max_joint_vel_rad_s: 1.00
+  keyboard:
+    enable_evdev: true
+    estop_keys: ["KEY_PAUSE", "KEY_F12"]
+    safe_home_combo: ["KEY_RIGHTCTRL", "KEY_RIGHTALT", "KEY_H"]
+    deadman_key: "KEY_RIGHTCTRL"
+    deadman_enabled_by_default: false
+
+vram_budget:
+  total_mb: 49140
+  reserve_mb: 4096
+  default_vlm_mode: "local_qwen3_vl_32b"
+  cloud_failover_provider: "gemini"
+
+gateway:
+  host: "0.0.0.0"
+  port: 8080
+  mjpeg_fps: 15.0
+  pointcloud_fps: 8.0
+  telemetry_hz: 20.0
+  cors_origins: ["*"]
+
+agent:
+  primary_backend: "auto"  # auto (ollama -> local_vllm -> configured cloud -> mock) | ollama | local_vllm | gemini | deepseek | mock
+  ollama_base_url: "http://127.0.0.1:11434"
+  ollama_model: "qwen3:14b"
+  local_base_url: "http://127.0.0.1:8000/v1"
+  local_model: "Qwen/Qwen3-VL-32B-Instruct-AWQ"
+  cloud_failover: "gemini_4_hydrogen"
+  gemini_model: "gemini-4-hydrogen"
+  dashscope_model: "qwen3-vl-235b-a22b-instruct"
+  require_approval_for_risk: ["L2_REAL_MOTION", "L3_CONTACT_OR_CALIB"]
+
+mcap:
+  output_dir: "${REBOT_ASSETS_ROOT:-/home/tony/wey/rebot_assets}/recordings"
+  camera_jpeg_fps: 5.0
+
+voice:
+  enabled: true
+  safety_intercept_budget_ms: 50.0
+  yahboom_config: "configs/voice_yahboom.yaml"
+  usb_serial_port: "/dev/myspeech"  # auto-detects VID 1a86:7522 (Yahboom CI1302+STC8H) if symlink absent
+  usb_serial_baudrate: 115200
+  uac_device: "default"
+  asr_backend: "auto"  # auto | faster_whisper | vosk | mock
+  tts_enabled: true
+  tts_backend: "auto"  # auto | spd-say | silent
+
+mobile:
+  heartbeat_timeout_ms: 300
+  require_swipe_approval_risk: ["L2_REAL_MOTION", "L3_CONTACT_OR_CALIB"]
+  max_6d_step_m: 0.025
+  max_6d_rot_rad: 0.15

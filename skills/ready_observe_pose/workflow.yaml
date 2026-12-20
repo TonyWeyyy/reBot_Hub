@@ -1,0 +1,25 @@
+graph_id: "skill_ready_observe_pose"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+nodes:
+  - id: "open_jaw"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"
+    next: "move_ready"
+  - id: "move_ready"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      max_speed_rad_s: 0.40
+    next: "refresh_scene"
+  - id: "refresh_scene"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"

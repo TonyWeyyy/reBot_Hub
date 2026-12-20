@@ -1,0 +1,3441 @@
+"""L0 ReBotRTDaemon: zero-AI hard real-time safety & control daemon + Unix Socket RPC client."""
+
+from __future__ import annotations
+
+from collections import deque
+import json
+import math
+import os
+import signal
+import socket
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from rebot_contracts import (
+    HARD_MAX_FRIC_ASSIST_SCALE,
+    HARD_MAX_FRICTION_COULOMB_NM,
+    HARD_MAX_FRICTION_VISCOUS_NMS,
+    HARD_MAX_GRAVITY_BIAS_NM,
+    HARD_MAX_GRAVITY_TAU_NM,
+    HARD_MAX_PAYLOAD_DELTA_INERTIAL,
+    HARD_MAX_STATIC_BASE_PARAM,
+    HARD_MAX_STATIC_DELTA_PARAM,
+    HARD_MOTOR_PEAK_TAU_NM,
+    HARD_RS00_KD_RANGE,
+    HARD_RS06_KD_RANGE,
+    CARTESIAN_IMPEDANCE_PRESETS,
+    TCP_PIVOT_OFFSET_PRESETS,
+    TCP_PIVOT_PATTERNS,
+    TCP_PIVOT_PRESETS,
+    ControlMode,
+    HardwareProfile,
+    JointState,
+    LeaseInfo,
+    RTCommandPacket,
+    RobotConfig,
+    SafetyStatus,
+    ShmCommandChannel,
+    ShmStateChannel,
+    ShmTactileChannel,
+    ShmWorldChannel,
+    init_hub_logging,
+    load_profile,
+    log_hub_event,
+    resolve_asset_path,
+    sanitize_ros_env,
+    shutdown_hub_logging,
+)
+
+from rebot_contracts.workspace import RightWall, gravity_digest, MotionSafetyScope, motion_scope
+from rebot_contracts import v13, can_link
+from rebot_contracts.can_maintenance import owner_alive
+from .backends import ArmBackend, MockArmBackend, MuJoCoArmBackend, ParallelGripperAdapter, RealB601RSBackend
+from .cbf_qp import CBFQPFilter
+from .gmo_osc import CartesianImpedanceController, GeneralizedMomentumObserver, OperationalSpaceController
+from .gripper_force import RSGripperForceController
+from .keyboard_safety import EvdevKeyboardSafetyAdapter, SafetyEvent, SafetyInputAdapter
+from .mit_v15_core import (
+    CanFaultMonitor,
+    GainScheduler,
+    PinocchioDynamicsModel,
+    SafetySupervisor,
+    compute_p1_mit_step,
+)
+from .safety_shield import HARD_MAX_JOINT_SPEED, ControlCommand, SafetyShield
+from .tactile_guard import TactileGraspGuard
+from .tcp_pivot import TCP_PIVOT_STAGE_LABELS, TcpPivotController
+from .teleop_guard import SafeTeleopConfig, SafeTeleopController
+
+# FREE_TEACH progressive speed governor & emergency runaway lock thresholds.
+# Normal human hand-guiding easily reaches 85-120 deg/s (1.5-2.1 rad/s) when moving between poses;
+# ramp viscous damping smoothly above ~70 deg/s and reserve hard HOLD_GRAVITY latching for true flyaways.
+FREE_TEACH_VISCOUS_START_RAD_S = 1.22  # ~70 deg/s
+FREE_TEACH_PITCH_RUNAWAY_RAD_S = 2.62  # ~150 deg/s
+FREE_TEACH_PITCH_RUNAWAY_WINDOW_S = 0.20
+FREE_TEACH_ALL_RUNAWAY_RAD_S = 3.23    # ~185 deg/s
+FREE_TEACH_ALL_RUNAWAY_WINDOW_S = 0.08
+
+# CARTESIAN_IMPEDANCE progressive speed governor & emergency runaway lock thresholds.
+IMPEDANCE_VISCOUS_START_RAD_S = 2.10   # ~120 deg/s (let Q-bounce swing freely before governor engages)
+IMPEDANCE_PITCH_RUNAWAY_RAD_S = 2.80   # ~160 deg/s
+IMPEDANCE_PITCH_RUNAWAY_WINDOW_S = 0.20
+IMPEDANCE_ALL_RUNAWAY_RAD_S = 3.50     # ~200 deg/s
+IMPEDANCE_ALL_RUNAWAY_WINDOW_S = 0.08
+IMPEDANCE_NOMINAL_COULOMB_NM = np.array([0.45, 0.70, 0.70, 0.22, 0.18, 0.14], dtype=np.float64)
+
+
+def _rot_to_quat_wxyz(R: np.ndarray) -> tuple[float, float, float, float]:
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        return (0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s)
+    if R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+        return ((R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s)
+    if R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+        return ((R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s)
+    s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+    return ((R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s)
+
+
+class ReBotRTDaemon:
+    """Standalone zero-AI hard real-time L0 control daemon owning CAN0 / MuJoCo / Mock."""
+
+    def __init__(
+        self,
+        profile: HardwareProfile,
+        *,
+        backend_override: str | None = None,
+        backend_instance: ArmBackend | None = None,
+        socket_path: str | Path | None = None,
+        shm_prefix: str = "rebot_shm",
+        watchdog_timeout_s: float = 0.200,
+        enable_keyboard_evdev: bool = True,
+        keyboard_adapter: SafetyInputAdapter | None = None,
+    ) -> None:
+        sanitize_ros_env()
+        self.profile = profile
+        self.robot_cfg: RobotConfig = profile.primary_robot()
+        self.robot_id = self.robot_cfg.robot_id
+        self.watchdog_timeout_s = float(watchdog_timeout_s)
+
+        # Resolve backend BEFORE socket_path / shm_prefix so non-real runs auto-isolate IPC
+        backend_kind = backend_override or self.robot_cfg.backend
+        if socket_path is not None:
+            self.socket_path = Path(socket_path)
+        elif backend_kind == "real":
+            self.socket_path = Path(f"/tmp/rebot_hub/rt_{self.robot_id}.sock")
+        else:
+            self.socket_path = Path(
+                f"/tmp/rebot_hub/rt_{self.robot_id}_{backend_kind}_{os.getpid()}_{uuid.uuid4().hex[:6]}.sock"
+            )
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        if shm_prefix == "rebot_shm" and backend_kind != "real":
+            self._shm_prefix = f"rb_{backend_kind[:3]}_{os.getpid()}_{uuid.uuid4().hex[:4]}"
+        else:
+            self._shm_prefix = shm_prefix
+        self._socket_bound_by_me: bool = False
+
+        # 1. Build backend (LazyArm: never enables motors during __init__)
+        if backend_instance is not None:
+            self.backend: ArmBackend = backend_instance
+        elif backend_kind == "mock":
+            self.backend = MockArmBackend(q_init=[0.0] * 6, dt_s=1.0 / self.robot_cfg.control_hz)
+        elif backend_kind == "mujoco":
+            mjcf_p = resolve_asset_path(self.robot_cfg.assets.mjcf)
+            self.backend = MuJoCoArmBackend(
+                mjcf_p,
+                # The folded zero pose has sub-millimetre link2/link5 clearance.
+                # Start simulation at the configured HOME with the motors disabled.
+                q_init=list(self.robot_cfg.home_joints_rad),
+                closed_deg=self.robot_cfg.end_effector.closed_deg,
+                open_deg=self.robot_cfg.end_effector.open_deg,
+            )
+        elif backend_kind == "real":
+            self.backend = RealB601RSBackend(self.robot_cfg)
+        else:
+            raise ValueError(f"Unsupported backend: {backend_kind}")
+
+        self.right_wall = RightWall.from_robot(self.robot_cfg)
+        self._motion_scope = MotionSafetyScope.NORMAL
+        self._wall_status = (None, "", None, "")
+        self._history = deque(maxlen=300)
+        self._record_until = None
+        self._motion_fault_recorded = False
+        if isinstance(self.backend, RealB601RSBackend):
+            try:
+                manifest = resolve_asset_path(self.robot_cfg.assets.urdf).with_name("threejs_manifest.json")
+                model = json.loads(manifest.read_text())
+                self.right_wall.asset_pair_ok &= (model["assembly_hash"] == self.robot_cfg.assets.compiled_hash
+                    and model["assembly"] == profile.assembly.model_dump(mode="json")
+                    and {"rigid_gripper_official":"standard", "soft_gripper_tpu":"soft_gripper",
+                         "tactile_gripper_v13":"tactile_gripper_v13"}[profile.assembly.end_effector] == self.robot_cfg.urdf_variant)
+            except (OSError, ValueError, KeyError, TypeError):
+                self.right_wall.asset_pair_ok = False
+            self.right_wall.check_acceptance(self.robot_cfg)
+            status = self.robot_cfg.calibration_status
+            if status.gravity_verified_digest != gravity_digest(self.right_wall.signature, self.robot_cfg.mit_v15):
+                status.gravity_stale = True
+        self.ee_adapter = ParallelGripperAdapter(
+            closed_deg=self.robot_cfg.end_effector.closed_deg,
+            open_deg=self.robot_cfg.end_effector.open_deg,
+        )
+
+        # 2. Isolated Pinocchio dynamics + v15 core + SafetyShield + GMO-OSC + CBF-QP + TactileGuard
+        urdf_p = resolve_asset_path(self.robot_cfg.assets.urdf)
+        self.dyn = PinocchioDynamicsModel(
+            urdf_p,
+            tcp_frame=self.robot_cfg.assets.tcp_frame,
+            joint_offset_rad=self.robot_cfg.joint_offset_rad,
+            extra_payload_mass_kg=self.robot_cfg.mit_v15.gravity_payload_mass_kg,
+            extra_payload_com_link6_m=self.robot_cfg.mit_v15.gravity_payload_com_link6_m,
+            asset_hash=str(self.robot_cfg.assets.compiled_hash or ""),
+        )
+        self.dyn.sync_runtime_dynamics_config(self.robot_cfg.mit_v15)
+        kp_init = np.array([m.kp for m in self.robot_cfg.motors[:6]], dtype=np.float64)
+        kd_init = np.array([m.kd for m in self.robot_cfg.motors[:6]], dtype=np.float64)
+        tau_soft = [m.torque_soft_nm for m in self.robot_cfg.motors[:6]]
+
+        self.can_monitor = CanFaultMonitor(self.robot_cfg.mit_v15.can_fault_window_s, self.robot_cfg.control_hz)
+        self.gain_sched = GainScheduler(kp_init, kd_init, self.robot_cfg.mit_v15)
+        self.supervisor = SafetySupervisor(self.robot_cfg.mit_v15, tau_soft)
+        self.shield = SafetyShield(self.robot_cfg.safety_shield, self.dyn.q_min, self.dyn.q_max)
+        self.teleop_guard = SafeTeleopController(SafeTeleopConfig(), self.shield.q_min, self.shield.q_max)
+        self.gmo = GeneralizedMomentumObserver()
+        self.osc = OperationalSpaceController(self.dyn, tau_soft)
+        self.cart_imp = CartesianImpedanceController(self.dyn, tau_soft)
+        self.tcp_pivot = TcpPivotController(
+            self.dyn,
+            closed_deg=self.robot_cfg.end_effector.closed_deg,
+            open_deg=self.robot_cfg.end_effector.open_deg,
+            joint_margin_rad=float(self.robot_cfg.safety_shield.ik_limit_margin_rad),
+        )
+        self.cbf = CBFQPFilter()
+        self.tactile_guard = TactileGraspGuard(
+            closed_deg=self.robot_cfg.end_effector.closed_deg,
+            open_deg=self.robot_cfg.end_effector.open_deg,
+        )
+        self.tactile_guard.v13_enabled = v13.installed(profile)
+        self.tactile_guard.require_verified = profile.assembly.end_effector == "tactile_gripper_v13" and isinstance(self.backend, RealB601RSBackend)
+        self._v13_held = ""
+        self.gripper_force = RSGripperForceController(
+            closed_deg=self.robot_cfg.end_effector.closed_deg,
+            open_deg=self.robot_cfg.end_effector.open_deg,
+        )
+
+        # 3. Safety input adapter (Linux evdev keyboard)
+        self.keyboard_adapter: SafetyInputAdapter | None = (
+            keyboard_adapter
+            if keyboard_adapter is not None
+            else (EvdevKeyboardSafetyAdapter() if enable_keyboard_evdev else None)
+        )
+
+        # 4. Runtime state & locks (reentrant lock prevents request_safe_home -> get_safety_status deadlock)
+        self._state_lock = threading.RLock()
+        self._model_lock = threading.Lock()
+        self._assembly_busy = False
+        self._stop_evt = threading.Event()
+        self._mode = ControlMode.STANDBY_ZERO
+        self._estop_latched = False
+        self._estop_source = ""
+        self._watchdog_tripped = False
+        self._deadman_required = False
+        self._deadman_pressed = False
+        self._bus_released = False
+        self._can_operation = ""
+        self._can_last_finished = ""
+        self._can_original_ifindex = None
+        self._can_recovery = ""
+        self._can_error = ""
+        self._can_fault_homing_triggered = False
+        self._tactile_guard_active = False
+        self._osc_q_null_ref = np.zeros(6, dtype=np.float64)
+        self._lease = LeaseInfo(robot_id=self.robot_id)
+
+        self._q_cmd = np.zeros(6, dtype=np.float64)
+        self._dq_prev_send = np.zeros(6, dtype=np.float64)
+        self._ddq_des_filt = np.zeros(6, dtype=np.float64)
+        self._gripper_cmd_deg = self.robot_cfg.end_effector.open_deg
+        self._last_cmd_rx_mono = 0.0
+        self._last_cmd_hb_seq = -1
+        self._state_seq = 0
+        self._perf_step_ms: deque[float] = deque(maxlen=256)
+        self._perf_last_log_mono = time.monotonic()
+        self._perf_ticks = 0
+
+        # Homing trajectory state
+        self._home_start_q = np.zeros(6, dtype=np.float64)
+        self._home_start_gripper_deg = 0.0
+        self._home_target_gripper_deg = 0.0
+        self._home_start_t = 0.0
+        self._home_duration_s = 3.0
+        self._home_settle_since = 0.0
+        self._home_disable_on_done = False
+        self._m6_logged_latched = False
+        self._ft_runaway_accum_s = 0.0
+        self._ft_fast_runaway_accum_s = 0.0
+        self._ft_last_guard_reason = ""
+        self._imp_runaway_accum_s = 0.0
+        self._imp_fast_runaway_accum_s = 0.0
+        self._imp_last_guard_reason = ""
+        self._imp_perf_pos_err_max_mm = 0.0
+        self._imp_perf_rot_err_max_deg = 0.0
+        self._imp_perf_f_max_n = 0.0
+        self._imp_perf_m_max_nm = 0.0
+        self._imp_perf_dq_max_rad_s = 0.0
+        self._imp_perf_tau_max_nm = 0.0
+        self._imp_perf_sat_ticks = 0
+        self._pivot_last_guard_reason = ""
+        self._pivot_perf_act_err_max_mm = 0.0
+        self._pivot_perf_cmd_err_max_mm = 0.0
+        self._pivot_perf_act_err_samples: list[float] = []
+        self._pivot_perf_vel_scale_min = 1.0
+        self._pivot_perf_dq_max_rad_s = 0.0
+        self._pivot_perf_tau_max_nm = 0.0
+        self._pivot_perf_sat_ticks = 0
+        self._trim_probe: dict[str, Any] | None = None
+        self._trim_probe_last_result: dict[str, Any] = {
+            "ok": False,
+            "active": False,
+            "done": False,
+            "aborted": False,
+            "reason": "idle",
+        }
+
+        # SHM channels (created on start)
+        self.shm_state: ShmStateChannel | None = None
+        self.shm_cmd: ShmCommandChannel | None = None
+        self.shm_tactile: ShmTactileChannel | None = None
+        self.shm_world: ShmWorldChannel | None = None
+
+        # Threads
+        self._ctrl_thread: threading.Thread | None = None
+        self._rpc_thread: threading.Thread | None = None
+        self._rpc_sock: socket.socket | None = None
+        self._last_state = JointState(robot_id=self.robot_id, arm_group=self.robot_cfg.arm_group)
+
+    # ── Safety event handler (<2 ms from evdev) ───────────────────────────
+    def _on_safety_event(self, evt: SafetyEvent) -> None:
+        if evt.kind == "estop":
+            self.trigger_estop(source=f"{evt.source}:{evt.key_name}")
+        elif evt.kind == "safe_home":
+            self.request_safe_home(disable_on_done=False)
+        elif evt.kind == "deadman_down":
+            with self._state_lock:
+                self._deadman_pressed = True
+        elif evt.kind == "deadman_up":
+            with self._state_lock:
+                self._deadman_pressed = False
+
+    def trigger_estop(self, source: str = "rpc") -> SafetyStatus:
+        """Immediate high-damping stop -> HOLD_GRAVITY latch (never cuts torque mid-air)."""
+        with self._state_lock:
+            if not self._estop_latched and self.backend.enabled and self._record_until is None:
+                self._record_until = (self._state_seq + 40, source)
+            self._estop_latched = True
+            self._estop_source = source
+            self._mode = ControlMode.ESTOP_LATCHED
+            self._lease = LeaseInfo(robot_id=self.robot_id)
+            if not self._bus_released:
+                try:
+                    fb = self.backend.read_feedback()
+                except Exception:
+                    fb = None
+                if fb is not None and np.isfinite(fb.q_act).all():
+                    self._q_cmd = fb.q_act.copy()
+                if fb is not None and math.isfinite(fb.gripper_deg):
+                    self._gripper_cmd_deg = float(fb.gripper_deg)
+            self._dq_prev_send[:] = 0.0
+            self._ft_runaway_accum_s = 0.0
+            self._ft_fast_runaway_accum_s = 0.0
+            self._imp_runaway_accum_s = 0.0
+            self._imp_fast_runaway_accum_s = 0.0
+            if self._trim_probe is not None:
+                self._trim_probe = None
+                self._trim_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": f"estop_latched:{source}",
+                }
+            self.teleop_guard.trigger_local_disarm()
+            self.osc.reset()
+            self.cart_imp.reset()
+            self.tcp_pivot.reset()
+            self.gripper_force.release()
+        log_hub_event(
+            "rt_daemon",
+            "estop_latched",
+            level="WARNING",
+            summary=f"E-Stop latched (source={source}, mode=ESTOP_LATCHED)",
+            data={"source": source, "robot_id": self.robot_id},
+        )
+        return self.get_safety_status()
+
+    def clear_estop(self) -> SafetyStatus:
+        with self._state_lock:
+            if self._estop_latched and (isinstance(self.backend, RealB601RSBackend)
+                                        or self._estop_source.startswith("right_wall")):
+                if self._bus_released or self._can_error:
+                    raise RuntimeError("请先恢复总线，核实位置后手动复位")
+                fb = self.backend.read_feedback()
+                if (not fb.can_ok or (not self.backend.enabled and
+                        not getattr(self.backend, "can_feedback_fresh", True)) or
+                        not np.isfinite(fb.gripper_deg) or not np.isfinite(fb.tau_act).all() or
+                        np.max(np.abs(fb.dq_act)) > .03 or
+                        ((self._guarded or self._estop_source.startswith("right_wall")) and
+                         self.right_wall.predict(fb.q_act, fb.dq_act, fb.q_act, np.zeros(6), .005)[2]
+                         <= self.right_wall.margin)):
+                    raise RuntimeError("请确认整机已回到安全区内、静止且七轴反馈正常后手动复位")
+            self._estop_latched = False
+            self._estop_source = ""
+            self._watchdog_tripped = False
+            self._can_fault_homing_triggered = False
+            self._m6_logged_latched = False
+            self._ft_runaway_accum_s = 0.0
+            self._ft_fast_runaway_accum_s = 0.0
+            self._ft_last_guard_reason = ""
+            self._imp_runaway_accum_s = 0.0
+            self._imp_fast_runaway_accum_s = 0.0
+            self._imp_last_guard_reason = ""
+            self.can_monitor.consecutive = 0
+            self.supervisor.clear_fault()
+            self.gmo.reset()
+            self.osc.reset()
+            self.cart_imp.reset()
+            self.tcp_pivot.reset()
+            if not self._bus_released:
+                try:
+                    self.backend.clear_faults()
+                except Exception as exc:
+                    log_hub_event("rt_daemon", "clear_faults_warn", level="WARNING", summary=str(exc), exc=exc)
+                fb = self.backend.read_feedback()
+                self._q_cmd = fb.q_act.copy()
+                self._gripper_cmd_deg = float(fb.gripper_deg)
+                self._dq_prev_send[:] = 0.0
+            self._mode = ControlMode.HOLD_GRAVITY if self.backend.enabled else ControlMode.STANDBY_ZERO
+        log_hub_event("rt_daemon", "estop_cleared", level="INFO", summary=f"E-Stop cleared -> mode={self._mode.name}")
+        return self.get_safety_status()
+
+    def release_bus(self, *, operation: str, setup: bool = False) -> SafetyStatus:
+        """A single client holds a live operation from release through final close."""
+        with self._state_lock:
+            if not operation or not owner_alive(operation) or operation == self._can_last_finished:
+                raise RuntimeError("CAN 维护请求已失效")
+            if self._can_operation == operation:
+                return self.get_safety_status()
+            if self.backend.enabled or self._bus_released or self._assembly_busy or self._lease.lease_id:
+                raise RuntimeError("总线正在诊断、标定、使能或控制中")
+            if self._estop_latched or self.supervisor.latched or self._stop_evt.is_set():
+                raise RuntimeError("安全锁定或服务停止中，禁止维护 CAN")
+            if not setup and isinstance(self.backend, RealB601RSBackend):
+                if self._can_error:
+                    raise RuntimeError("请先在电机页初始化 CAN")
+                self.backend.verify_link()
+            self._can_original_ifindex = None if setup else getattr(self.backend, "can_ifindex", None)
+            self.backend.release_bus()
+            self._bus_released = True
+            self._can_operation = operation
+            self._can_recovery = "maintenance"
+            self._mode = ControlMode.STANDBY_ZERO
+            threading.Thread(target=self._watch_maintenance, args=(operation, setup),
+                             daemon=True, name="rebot-can-owner").start()
+            return self.get_safety_status()
+
+    def _watch_maintenance(self, operation: str, setup: bool) -> None:
+        while not self._stop_evt.wait(.25):
+            with self._state_lock:
+                if self._can_operation != operation:
+                    return
+                if owner_alive(operation):
+                    continue
+                # A lost caller cannot confirm a setup or an adapter change.
+                try:
+                    self.reacquire_bus(operation=operation, failed_setup=setup, orphan=True)
+                except Exception as exc:
+                    log_hub_event("rt_daemon", "can_recovery_failed", level="WARNING",
+                                  summary=str(exc), data={"operation": operation})
+                return
+
+    def reacquire_bus(self, *, operation: str, failed_setup: bool = False,
+                      expected_ifindex: int | None = None, orphan: bool = False) -> SafetyStatus:
+        with self._state_lock:
+            if not operation or operation != self._can_operation or not self._bus_released:
+                raise RuntimeError("CAN 维护编号不匹配或操作已结束")
+            if self.backend.enabled or self._stop_evt.is_set() or self._lease.lease_id or self._assembly_busy:
+                raise RuntimeError("CAN 总线正在使用或服务正在停止")
+            try:
+                if failed_setup:
+                    self._can_error = "CAN 初始化未完成，请重试"
+                else:
+                    if orphan and (self._estop_latched or self.supervisor.latched):
+                        raise RuntimeError("安全锁定中，禁止自动恢复 CAN")
+                    if isinstance(self.backend, RealB601RSBackend) and self.robot_cfg.can_channel == "can0":
+                        if not can_link._idle():
+                            raise RuntimeError(can_link.MESSAGES["busy"])
+                        if self._can_original_ifindex is not None:
+                            expected_ifindex = self._can_original_ifindex
+                        if expected_ifindex is None or self.backend.verify_link() != expected_ifindex:
+                            raise RuntimeError("CAN 设备已更换，请重新初始化")
+                    self.backend.reacquire_bus()
+                    if expected_ifindex is not None and getattr(self.backend, "can_ifindex", None) != expected_ifindex:
+                        self.backend.release_bus()
+                        raise RuntimeError("CAN 设备已更换，请重新初始化")
+                    self._can_error = ""
+            except Exception as exc:
+                self._can_error = str(exc) or "CAN 连接失败"
+                raise
+            finally:
+                self._bus_released = False
+                self._can_last_finished = operation
+                self._can_operation = ""
+                self._can_recovery = "retry" if self._can_error else ("recovered" if orphan else "")
+        return self.get_safety_status()
+
+    def enable_motors(self) -> SafetyStatus:
+        with self._state_lock:
+            if self._assembly_busy:
+                raise RuntimeError("Hardware assembly update in progress")
+            if self._estop_latched:
+                raise RuntimeError("Cannot enable while E-Stop is latched; clear_estop first")
+            if self._bus_released or self._can_error:
+                raise RuntimeError("CAN 总线未就绪或正在维护，请先在电机页检查连接")
+            if isinstance(self.backend, RealB601RSBackend):
+                if self.backend.enabled:
+                    return self.get_safety_status()
+                self.backend.verify_link()
+            if not self.backend.bus_connected:
+                self.backend.reacquire_bus()
+            if self.supervisor.latched:
+                raise RuntimeError("M6 保护未解除")
+            if isinstance(self.backend, RealB601RSBackend):
+                self.backend.right_wall = self.right_wall
+            self._set_scope(MotionSafetyScope.NORMAL)
+            self.backend.enable()
+            fb = self.backend.read_feedback()
+            if isinstance(self.backend, RealB601RSBackend) and (not fb.can_ok or not self.backend.can_feedback_fresh):
+                self.trigger_estop("使能时七轴反馈异常或过期")
+                raise RuntimeError("使能时七轴反馈异常，已触发急停")
+            self._q_cmd = fb.q_act.copy()
+            self._dq_prev_send[:] = 0.0
+            self._gripper_cmd_deg = fb.gripper_deg
+            self._v13_held = ""
+            self._osc_q_null_ref = fb.q_act.copy()
+            self._can_fault_homing_triggered = False
+            self._ft_runaway_accum_s = 0.0
+            self._ft_fast_runaway_accum_s = 0.0
+            self._ft_last_guard_reason = ""
+            self._imp_runaway_accum_s = 0.0
+            self._imp_fast_runaway_accum_s = 0.0
+            self._imp_last_guard_reason = ""
+            self.can_monitor.consecutive = 0
+            self.dyn.reset_gravity_ramp()
+            self.gmo.reset()
+            self.osc.reset()
+            self.cart_imp.reset()
+            self.tcp_pivot.reset()
+            self.gripper_force.release()
+            self._mode = ControlMode.HOLD_GRAVITY
+        log_hub_event(
+            "rt_daemon",
+            "motors_enabled",
+            level="INFO",
+            summary=f"Motors enabled on {self.robot_id} -> HOLD_GRAVITY",
+            data={"robot_id": self.robot_id, "q_init_rad": [round(float(x), 4) for x in self._q_cmd]},
+        )
+        return self.get_safety_status()
+
+    def request_safe_home(self, disable_on_done: bool = True, max_vel_rad_s: float = 0.40) -> SafetyStatus:
+        with self._state_lock:
+            if not self.backend.enabled:
+                self._mode = ControlMode.STANDBY_ZERO
+            elif self._estop_latched:
+                raise RuntimeError("Cannot safe-home while E-Stop is latched; clear_estop first")
+            else:
+                fb = self.backend.read_feedback()
+                if isinstance(self.backend, RealB601RSBackend) and (
+                        self.robot_cfg.calibration_status.gravity_stale or not fb.can_ok or (self._guarded and not self.right_wall.accepted)):
+                    return self.trigger_estop("homing:反馈或标定未通过，禁止自动归位")
+                if self.supervisor.latched or (self._guarded and not self.right_wall.segment_safe(fb.q_act, np.zeros(6))):
+                    return self.trigger_estop("right_wall_or_m6:归位路径不可用")
+                self._home_start_q = fb.q_act.copy()
+                self._home_start_gripper_deg = float(fb.gripper_deg)
+                self._home_target_gripper_deg = fb.gripper_deg if self.tactile_guard.require_verified else 0.0
+                self._q_cmd = fb.q_act.copy()
+                self._gripper_cmd_deg = self._home_start_gripper_deg
+                max_disp = float(np.max(np.abs(self._home_start_q)))
+                vel = max(0.10, min(0.50, float(max_vel_rad_s)))
+                # Smoothstep peak vel is 1.5 * disp / T (cover both arm J1..J6 and gripper J7 -> 0.0 deg)
+                arm_dur = (1.5 * max_disp / vel) if max_disp > 0.02 else 0.0
+                grip_disp_deg = abs(self._home_start_gripper_deg - self._home_target_gripper_deg)
+                grip_dur = (1.5 * grip_disp_deg / 140.0) if grip_disp_deg > 2.0 else 0.0
+                self._home_duration_s = (
+                    max(0.6, arm_dur, grip_dur) if (max_disp > 0.02 or grip_disp_deg > 2.0) else 0.15
+                )
+                self._home_start_t = time.monotonic()
+                self._home_settle_since = 0.0
+                self._home_disable_on_done = bool(disable_on_done)
+                if self._trim_probe is not None:
+                    self._trim_probe = None
+                    self._trim_probe_last_result = {
+                        "ok": False,
+                        "active": False,
+                        "done": True,
+                        "aborted": True,
+                        "reason": "safe_home_requested",
+                    }
+                self._lease = LeaseInfo(robot_id=self.robot_id)
+                self.tcp_pivot.reset()
+                self.gripper_force.release()
+                self._mode = ControlMode.SAFE_HOMING
+        log_hub_event(
+            "rt_daemon",
+            "safe_home_requested",
+            level="INFO",
+            summary=f"Safe home requested (disable_on_done={disable_on_done}, mode={self._mode.name})",
+            data={
+                "disable_on_done": disable_on_done,
+                "max_vel_rad_s": max_vel_rad_s,
+                "start_gripper_deg": round(self._home_start_gripper_deg, 1),
+                "duration_s": round(self._home_duration_s, 2),
+            },
+        )
+        return self.get_safety_status()
+
+    @property
+    def _guarded(self):
+        return self._motion_scope != MotionSafetyScope.NORMAL
+
+    def _set_scope(self, scope):
+        self._motion_scope = scope
+        if not self._guarded:
+            self._wall_status = (None, "", None, "")
+        model = getattr(self.backend, "model", None)
+        if model is not None and hasattr(model, "geom"):
+            try:
+                model.geom("right_wall_340mm").rgba[3] = .10 if self._guarded else 0.
+            except KeyError:
+                pass  # legacy simulation assets
+
+    def _begin_scope(self, scope):
+        if self._mode == ControlMode.SAFE_HOMING or self._trim_probe is not None:
+            raise RuntimeError("运动尚未结束")
+        if self._guarded and scope == MotionSafetyScope.NORMAL:
+            fb = self.backend.read_feedback()
+            if self._lease.lease_id or np.max(np.abs(fb.dq_act)) > .03:
+                raise RuntimeError("受保护任务尚未停止")
+        if scope != MotionSafetyScope.NORMAL:
+            if isinstance(self.backend, RealB601RSBackend) and not self.right_wall.check_acceptance(self.robot_cfg):
+                raise RuntimeError("右侧 340 mm 边界尚未完成现场验收")
+            fb = self.backend.read_feedback()
+            if (not fb.can_ok or not np.isfinite(fb.dq_act).all() or
+                    self.right_wall.predict(fb.q_act, fb.dq_act, fb.q_act, np.zeros(6), .005)[2]
+                    <= self.right_wall.margin):
+                raise RuntimeError("right_wall: 起点或预计停止位置不安全")
+        self._set_scope(scope)
+
+    def acquire_lease(self, holder: str, mode: ControlMode, scope=None) -> LeaseInfo:
+        allowed_modes = {
+            ControlMode.TRAJ_TRACK,
+            ControlMode.GMO_OSC,
+            ControlMode.VISUAL_SERVO,
+            ControlMode.TELEOP_STREAM,
+            ControlMode.POLICY_STREAM,
+            ControlMode.FREE_TEACH,
+            ControlMode.CARTESIAN_IMPEDANCE,
+            ControlMode.TCP_PIVOT,
+        }
+        if mode not in allowed_modes:
+            raise ValueError(f"Mode {mode.name} cannot be acquired as a motion lease")
+        with self._state_lock:
+            if self._estop_latched or self.supervisor.latched:
+                raise RuntimeError("Cannot acquire lease while safety fault or E-Stop is latched")
+            if not self.backend.enabled:
+                raise RuntimeError("LazyArm: motors are disabled; call enable() before acquiring a motion lease")
+            if isinstance(self.backend, RealB601RSBackend) and self.robot_cfg.calibration_status.gravity_stale:
+                if (mode, holder) not in {(ControlMode.TRAJ_TRACK, "auto_gravity_sysid"),
+                                         (ControlMode.TRAJ_TRACK, "auto_gravity_sysid_probe"),
+                                         (ControlMode.TRAJ_TRACK, "gravity_comp_test"),
+                                         (ControlMode.FREE_TEACH, "gravity_comp_test")}:
+                    raise RuntimeError("当前装配重力补偿待复核，仅允许受保护的重力验证")
+            if self._lease.lease_id and self._lease.holder != holder:
+                raise RuntimeError(f"Lease currently held by '{self._lease.holder}'")
+            self._begin_scope(motion_scope(holder, scope))
+            if mode == ControlMode.TELEOP_STREAM:
+                self.teleop_guard.reset()
+            now_ns = time.monotonic_ns()
+            self._lease = LeaseInfo(
+                lease_id=uuid.uuid4().hex[:16],
+                holder=holder,
+                robot_id=self.robot_id,
+                mode=mode,
+                acquired_ns=now_ns,
+                last_heartbeat_ns=now_ns,
+            )
+            self._last_cmd_rx_mono = time.monotonic()
+            self._watchdog_tripped = False
+            self._dq_prev_send[:] = 0.0
+            self._ft_runaway_accum_s = 0.0
+            self._ft_fast_runaway_accum_s = 0.0
+            self._imp_runaway_accum_s = 0.0
+            self._imp_fast_runaway_accum_s = 0.0
+            if self._trim_probe is not None:
+                self._trim_probe = None
+                self._trim_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": f"lease_acquired:{holder}",
+                }
+            if mode == ControlMode.FREE_TEACH:
+                self._ft_last_guard_reason = ""
+            if mode == ControlMode.CARTESIAN_IMPEDANCE:
+                prev_mode = self._mode
+                fb = self.backend.read_feedback()
+                self.cart_imp.set_equilibrium(fb.q_act, reset_ramp=True, clear_grav_trim=True)
+                if prev_mode == ControlMode.HOLD_GRAVITY and float(np.max(np.abs(fb.dq_act[:6]))) < 0.05:
+                    tau_hold = np.asarray(self._last_state.tau_cmd_nm[:6], dtype=np.float64)
+                    tau_g_prev = np.asarray(self.dyn._grav_prev[:6], dtype=np.float64)
+                    if (
+                        np.all(np.isfinite(tau_hold))
+                        and np.all(np.isfinite(tau_g_prev))
+                        and float(np.max(np.abs(tau_hold))) > 0.05
+                    ):
+                        self.cart_imp.set_gravity_trim(0.60 * (tau_hold - tau_g_prev))
+                self._imp_last_guard_reason = ""
+                self._reset_imp_perf_peaks()
+            if mode == ControlMode.TCP_PIVOT:
+                fb = self.backend.read_feedback()
+                self.tcp_pivot.set_anchor(
+                    fb.q_act,
+                    fb_gripper_deg=float(fb.gripper_deg),
+                    start_motion=True,
+                    reset_trace=True,
+                    now_mono=time.monotonic(),
+                )
+                self._q_cmd = fb.q_act.copy()
+                self._ddq_des_filt[:] = 0.0
+                self._dq_prev_send[:] = 0.0
+                self._pivot_last_guard_reason = ""
+                self._reset_pivot_perf_peaks()
+            if mode == ControlMode.GMO_OSC:
+                fb = self.backend.read_feedback()
+                self._osc_q_null_ref = fb.q_act.copy()
+                self.osc.reset()
+            self._mode = mode
+            return self._lease.model_copy()
+
+    def release_lease(self, lease_id: str | None = None) -> SafetyStatus:
+        # Serialize with the final actuator write: no old step may finish after
+        # the operator's release has been acknowledged. Same order as model swaps.
+        with self._model_lock, self._state_lock:
+            if lease_id is None or self._lease.lease_id == lease_id:
+                if self._lease.holder == "digital_twin_v15":
+                    self.teleop_guard.reset()
+                    if self._last_state.motors_enabled:
+                        self._q_cmd = np.array(self._last_state.q_act_rad, dtype=float)
+                        if not self._v13_held:
+                            self._gripper_cmd_deg = self._last_state.gripper_deg
+                self._lease = LeaseInfo(robot_id=self.robot_id)
+                self._tactile_guard_active = False
+                self._dq_prev_send[:] = 0.0
+                self._ft_runaway_accum_s = 0.0
+                self._ft_fast_runaway_accum_s = 0.0
+                self._imp_runaway_accum_s = 0.0
+                self._imp_fast_runaway_accum_s = 0.0
+                self.cart_imp.reset()
+                self._reset_imp_perf_peaks()
+                self.tcp_pivot.reset()
+                self._reset_pivot_perf_peaks()
+                if self.backend.enabled and not self._estop_latched:
+                    self._mode = ControlMode.HOLD_GRAVITY
+        return self.get_safety_status()
+
+    def set_mit_gains(self, kp: list[float], kd_near: list[float], kd_far: list[float]) -> None:
+        with self._state_lock:
+            self.gain_sched.set_targets(
+                np.asarray(kp, dtype=np.float64),
+                np.asarray(kd_near, dtype=np.float64),
+                np.asarray(kd_far, dtype=np.float64),
+            )
+
+    def start_gravity_trim_probe(
+        self,
+        q_target: list[float],
+        direction: int = 1,
+        *,
+        creep_speed_rad_s: float = 0.050,
+        settle_timeout_s: float = 1.6,
+        capture_s: float = 0.35,
+        overshoot_rad: float = 0.015,
+        capture_window_rad: float = 0.010,
+        max_dev_rad: float = 0.09,
+        kp_probe: list[float] | None = None,
+        kd_probe: list[float] | None = None,
+    ) -> dict[str, Any]:
+        """Start a non-blocking 200 Hz monotonic constant-velocity PI gravity probe in HOLD_GRAVITY."""
+        qt = np.asarray(q_target, dtype=np.float64).reshape(-1)
+        if qt.size != 6 or not np.all(np.isfinite(qt)):
+            return {"ok": False, "error": "invalid_q_target"}
+        sgn = 1 if int(direction) >= 0 else -1
+        kp_arr = np.asarray(
+            kp_probe if kp_probe is not None else [50.0, 70.0, 70.0, 25.0, 25.0, 18.0],
+            dtype=np.float64,
+        ).reshape(-1)
+        kd_arr = np.asarray(
+            kd_probe if kd_probe is not None else [4.5, 6.0, 6.0, 2.2, 2.0, 1.5],
+            dtype=np.float64,
+        ).reshape(-1)
+        if kp_arr.size != 6 or kd_arr.size != 6 or not (np.all(np.isfinite(kp_arr)) and np.all(np.isfinite(kd_arr))):
+            return {"ok": False, "error": "invalid_probe_gains"}
+        kp_safe = np.concatenate(
+            [
+                np.clip(kp_arr[:3], 15.0, 90.0),
+                np.clip(kp_arr[3:6], 8.0, 40.0),
+            ]
+        )
+        kd_safe = np.concatenate(
+            [
+                np.clip(kd_arr[:3], HARD_RS06_KD_RANGE[0], HARD_RS06_KD_RANGE[1]),
+                np.clip(kd_arr[3:6], HARD_RS00_KD_RANGE[0], HARD_RS00_KD_RANGE[1]),
+            ]
+        )
+
+        with self._state_lock:
+            if self._estop_latched or self.supervisor.latched:
+                return {"ok": False, "error": "safety_fault_latched"}
+            if self._bus_released or not self.backend.enabled:
+                return {"ok": False, "error": "motors_not_enabled"}
+            if self._mode != ControlMode.HOLD_GRAVITY or self._lease.lease_id:
+                return {"ok": False, "error": f"invalid_mode_{self._mode.name}"}
+            fb = self.backend.read_feedback()
+            init_disp = float(np.max(np.abs(fb.q_act - qt)))
+            if init_disp > 0.18:
+                return {"ok": False, "error": f"target_too_far_{init_disp:.3f}rad"}
+            q_min = np.asarray(self.shield.q_min, dtype=np.float64)
+            q_max = np.asarray(self.shield.q_max, dtype=np.float64)
+            overshoot = float(np.clip(overshoot_rad, 0.005, 0.04))
+            cap_win = float(np.clip(capture_window_rad, 0.004, 0.025))
+            q_start = fb.q_act.copy()
+            q_end = qt.copy()
+            q_end[1:5] = np.clip(qt[1:5] + sgn * overshoot, q_min[1:5] + 0.05, q_max[1:5] - 0.05)
+            if not self.right_wall.segment_safe(q_start, q_end):
+                return {"ok": False, "error": "right_wall:trim_probe"}
+            self._begin_scope(MotionSafetyScope.CALIBRATION)
+            total_span = max(
+                float(np.max(np.abs(q_end[1:5] - q_start[1:5]))),
+                float(np.max(np.abs(q_end - q_start))),
+                1e-4,
+            )
+            now_m = time.monotonic()
+            self._q_cmd = fb.q_act.copy()
+            self._dq_prev_send[:] = 0.0
+            self._trim_probe = {
+                "q_start": q_start,
+                "q_des": q_start.copy(),
+                "q_end": q_end,
+                "q_target": qt.copy(),
+                "total_span": total_span,
+                "u": 0.0,
+                "direction": sgn,
+                "creep_speed": float(np.clip(creep_speed_rad_s, 0.02, 0.14)),
+                "pre_trim_s": 0.25,
+                "settle_timeout_s": float(np.clip(settle_timeout_s, 0.20, 2.50)),
+                "capture_s": float(np.clip(capture_s, 0.08, 1.00)),
+                "capture_window_rad": cap_win,
+                "max_dev_rad": float(np.clip(max_dev_rad, 0.04, 0.14)),
+                "kp_probe": kp_safe,
+                "kd_probe": kd_safe,
+                "ki": np.array([0.0, 200.0, 200.0, 90.0, 80.0, 0.0], dtype=np.float64),
+                "tau_int": np.zeros(6, dtype=np.float64),
+                "tau_int_cap": np.array([0.0, 2.5, 2.5, 1.0, 0.8, 0.0], dtype=np.float64),
+                "phase": "pre_trim",
+                "start_mono": now_m,
+                "phase_start_mono": now_m,
+                "last_poll_mono": now_m,
+                "buf_q": [],
+                "buf_tau_ff": [],
+                "buf_tau_kp": [],
+                "buf_tau_act": [],
+            }
+            self._trim_probe_last_result = {
+                "ok": True,
+                "active": True,
+                "done": False,
+                "aborted": False,
+                "reason": "running",
+                "phase": "creep",
+                "direction": sgn,
+                "q_target_rad": [round(float(v), 5) for v in qt],
+            }
+            return dict(self._trim_probe_last_result)
+
+    def get_gravity_trim_probe(self) -> dict[str, Any]:
+        """Poll current status or completed median telemetry of the active 200 Hz gravity trim probe."""
+        with self._state_lock:
+            probe = self._trim_probe
+            if probe is not None:
+                probe["last_poll_mono"] = time.monotonic()
+                return {
+                    "ok": True,
+                    "active": True,
+                    "done": False,
+                    "aborted": False,
+                    "reason": "running",
+                    "phase": str(probe["phase"]),
+                    "direction": int(probe["direction"]),
+                    "q_target_rad": [round(float(v), 5) for v in probe["q_target"]],
+                    "samples": len(probe["buf_q"]),
+                }
+            return dict(self._trim_probe_last_result)
+
+    def stop_gravity_trim_probe(self, reason: str = "stopped_by_caller") -> dict[str, Any]:
+        """Abort any active gravity trim probe and smoothly restore nominal HOLD_GRAVITY stiffness."""
+        with self._state_lock:
+            probe = self._trim_probe
+            if probe is not None:
+                fb = self.backend.read_feedback()
+                self._q_cmd = fb.q_act.copy()
+                self._dq_prev_send[:] = 0.0
+                self.gain_sched.sync_current(probe["kp_probe"], probe["kd_probe"])
+                self._trim_probe = None
+                self._trim_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": str(reason),
+                    "direction": int(probe["direction"]),
+                    "q_target_rad": [round(float(v), 5) for v in probe["q_target"]],
+                }
+            return dict(self._trim_probe_last_result)
+
+    def set_cbf_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        safety_margin_m: float | None = None,
+        alpha_gain: float | None = None,
+    ) -> dict[str, Any]:
+        with self._state_lock:
+            if enabled is not None:
+                self.cbf.enabled = bool(enabled)
+            if safety_margin_m is not None:
+                self.cbf.safety_margin_m = max(0.005, min(0.25, float(safety_margin_m)))
+            if alpha_gain is not None:
+                self.cbf.alpha_gain = max(0.2, min(10.0, float(alpha_gain)))
+            return {
+                "ok": True,
+                "enabled": self.cbf.enabled,
+                "safety_margin_m": self.cbf.safety_margin_m,
+                "alpha_gain": self.cbf.alpha_gain,
+            }
+
+    def set_tactile_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        force_tier: str | None = None,
+    ) -> dict[str, Any]:
+        with self._state_lock:
+            if enabled is not None:
+                if self.tactile_guard.require_verified and enabled:
+                    frame = self.shm_tactile.read() if self.shm_tactile else None
+                    if not v13.ready(frame):
+                        raise RuntimeError("V13 触觉未归零或未通过双指核验")
+                self._tactile_guard_active = bool(enabled) and not self.tactile_guard.require_verified
+            if force_tier:
+                self.tactile_guard.set_tier(str(force_tier))
+            return {
+                "ok": True,
+                "enabled": bool(enabled) if self.tactile_guard.require_verified else self._tactile_guard_active,
+                "force_tier": self.tactile_guard.active_tier,
+            }
+
+    def set_cartesian_impedance_config(
+        self,
+        config: dict[str, Any] | None = None,
+        *,
+        recenter: bool = False,
+    ) -> dict[str, Any]:
+        with self._state_lock:
+            fb = self.backend.read_feedback() if not self._bus_released else None
+            cur_q = fb.q_act.copy() if fb is not None else np.asarray(self._last_state.q_act_rad, dtype=np.float64)
+            self.cart_imp.configure(config or {}, current_q=cur_q, recenter=bool(recenter))
+        return self.get_cartesian_impedance_status()
+
+    def recenter_cartesian_impedance(self) -> dict[str, Any]:
+        with self._state_lock:
+            if self._bus_released:
+                raise RuntimeError("Cannot recenter impedance while CAN bus is released")
+            fb = self.backend.read_feedback()
+            self.cart_imp.set_equilibrium(fb.q_act, reset_ramp=False)
+        return self.get_cartesian_impedance_status()
+
+    def _reset_imp_perf_peaks(self) -> None:
+        self._imp_perf_pos_err_max_mm = 0.0
+        self._imp_perf_rot_err_max_deg = 0.0
+        self._imp_perf_f_max_n = 0.0
+        self._imp_perf_m_max_nm = 0.0
+        self._imp_perf_dq_max_rad_s = 0.0
+        self._imp_perf_tau_max_nm = 0.0
+        self._imp_perf_sat_ticks = 0
+
+    def get_cartesian_impedance_status(self) -> dict[str, Any]:
+        with self._state_lock:
+            cfg = self.cart_imp.config
+            tel = self.cart_imp.last_telemetry
+            active = bool(self._mode == ControlMode.CARTESIAN_IMPEDANCE)
+            guard_reason = str(self._imp_last_guard_reason or "")
+            if not active and not self.cart_imp._eq_initialized:
+                q_now = np.asarray(self._last_state.q_act_rad, dtype=np.float64)
+                pos_now = tuple(round(float(v), 4) for v in self._last_state.tcp_pos_m)
+                quat_now = tuple(round(float(v), 4) for v in self._last_state.tcp_quat_wxyz)
+                eq_pos = pos_now
+                eq_quat = quat_now
+            else:
+                pos_now = tuple(round(float(v), 4) for v in tel.cur_pos_m)
+                eq_pos = tuple(round(float(v), 4) for v in tel.eq_pos_m)
+                eq_quat = tuple(round(float(v), 4) for v in tel.eq_quat_wxyz)
+            return {
+                "ok": True,
+                "active": active,
+                "active_mode": int(self._mode),
+                "motors_enabled": bool(self.backend.enabled),
+                "estop_latched": bool(self._estop_latched or self.supervisor.latched),
+                "config": cfg.model_dump(mode="json"),
+                "telemetry": {
+                    "eq_pos_m": list(eq_pos),
+                    "eq_quat_wxyz": list(eq_quat),
+                    "cur_pos_m": list(pos_now),
+                    "pos_err_mm": [round(float(v) * 1000.0, 2) for v in tel.pos_err_m],
+                    "rot_err_deg": [round(math.degrees(float(v)), 2) for v in tel.rot_err_rad],
+                    "pos_err_norm_mm": round(float(tel.pos_err_norm_m) * 1000.0, 2),
+                    "rot_err_norm_deg": round(math.degrees(float(tel.rot_err_norm_rad)), 2),
+                    "f_cart_n": [round(float(v), 2) for v in tel.f_cart_n],
+                    "m_cart_nm": [round(float(v), 3) for v in tel.m_cart_nm],
+                    "f_cart_norm_n": round(float(np.linalg.norm(tel.f_cart_n)), 2),
+                    "m_cart_norm_nm": round(float(np.linalg.norm(tel.m_cart_nm)), 3),
+                    "d_pos_eff": [round(float(v), 2) for v in tel.d_pos_eff],
+                    "d_rot_eff": [round(float(v), 3) for v in tel.d_rot_eff],
+                    "k_pos_eff": [round(float(v), 1) for v in tel.k_pos_eff],
+                    "k_rot_eff": [round(float(v), 2) for v in tel.k_rot_eff],
+                    "kd_motor": [round(float(v), 3) for v in tel.kd_motor],
+                    "tau_imp_nm": [round(float(v), 3) for v in tel.tau_imp_nm],
+                    "tau_soft_limits_nm": [
+                        round(float(v), 2)
+                        for v in (tel.tau_soft_limits_nm or self.cart_imp.tau_limits.tolist())
+                    ],
+                    "dq_act_rad_s": [round(float(v), 3) for v in tel.dq_act_rad_s],
+                    "f_int_n": [round(float(v), 2) for v in tel.f_int_n],
+                    "m_int_nm": [round(float(v), 3) for v in tel.m_int_nm],
+                    "f_int_norm_n": round(float(np.linalg.norm(tel.f_int_n)), 2),
+                    "m_int_norm_nm": round(float(np.linalg.norm(tel.m_int_nm)), 3),
+                    "tau_int_joint_nm": [round(float(v), 3) for v in tel.tau_int_joint_nm],
+                    "tau_grav_trim_nm": [round(float(v), 3) for v in tel.tau_grav_trim_nm],
+                    "q_err_max_deg": round(float(tel.q_err_max_deg), 2),
+                    "ramp_alpha": round(float(tel.ramp_alpha), 3),
+                    "saturated": bool(tel.saturated),
+                },
+                "guard_reason": guard_reason,
+                "presets": [
+                    {
+                        "id": k,
+                        "label": str(v.get("label", k)),
+                        "description": str(v.get("description", "")),
+                        "submode": str(v.get("submode", "impedance")),
+                    }
+                    for k, v in CARTESIAN_IMPEDANCE_PRESETS.items()
+                ],
+            }
+
+    def _reset_pivot_perf_peaks(self) -> None:
+        self._pivot_perf_act_err_max_mm = 0.0
+        self._pivot_perf_cmd_err_max_mm = 0.0
+        self._pivot_perf_act_err_samples.clear()
+        self._pivot_perf_vel_scale_min = 1.0
+        self._pivot_perf_dq_max_rad_s = 0.0
+        self._pivot_perf_tau_max_nm = 0.0
+        self._pivot_perf_sat_ticks = 0
+
+    def set_tcp_pivot_config(
+        self,
+        config: dict[str, Any] | None = None,
+        *,
+        recenter: bool = False,
+    ) -> dict[str, Any]:
+        with self._state_lock:
+            fb = self.backend.read_feedback() if not self._bus_released else None
+            cur_q = fb.q_act.copy() if fb is not None else np.asarray(self._last_state.q_act_rad, dtype=np.float64)
+            self.tcp_pivot.configure(config or {}, current_q=cur_q, recenter=bool(recenter))
+        return self.get_tcp_pivot_status()
+
+    def recenter_tcp_pivot(self) -> dict[str, Any]:
+        with self._state_lock:
+            if self._bus_released:
+                raise RuntimeError("Cannot recenter TCP_PIVOT while CAN bus is released")
+            fb = self.backend.read_feedback()
+            was_running = self.tcp_pivot._state == "RUNNING" or self._mode == ControlMode.TCP_PIVOT
+            self.tcp_pivot.set_anchor(
+                fb.q_act,
+                fb_gripper_deg=float(fb.gripper_deg),
+                start_motion=was_running,
+                reset_trace=False,
+                now_mono=time.monotonic(),
+            )
+        return self.get_tcp_pivot_status()
+
+    def toggle_tcp_pivot_pause(self, running: bool | None = None) -> dict[str, Any]:
+        with self._state_lock:
+            self.tcp_pivot.toggle_pause(running=running)
+        return self.get_tcp_pivot_status()
+
+    def stop_tcp_pivot(self, *, return_to_anchor: bool = True) -> dict[str, Any]:
+        need_immediate_release = False
+        with self._state_lock:
+            if self._mode != ControlMode.TCP_PIVOT:
+                self.tcp_pivot.reset()
+                return self.get_tcp_pivot_status()
+            max_rpy = max((abs(float(v)) for v in self.tcp_pivot._rpy_deg), default=0.0)
+            if not return_to_anchor or max_rpy < 0.5:
+                need_immediate_release = True
+            else:
+                self.tcp_pivot.request_stop(return_to_anchor=True)
+        if need_immediate_release:
+            self.release_lease()
+        return self.get_tcp_pivot_status()
+
+    def get_tcp_pivot_status(self) -> dict[str, Any]:
+        with self._state_lock:
+            cfg = self.tcp_pivot.config
+            tel = self.tcp_pivot.last_telemetry
+            active = bool(self._mode == ControlMode.TCP_PIVOT)
+            guard_reason = str(self._pivot_last_guard_reason or "")
+            if not active and not self.tcp_pivot._initialized:
+                pos_now = [round(float(v), 5) for v in self._last_state.tcp_pos_m]
+                anchor_pos = list(pos_now)
+                cmd_pos = list(pos_now)
+            else:
+                pos_now = list(tel.actual_pos_m)
+                anchor_pos = list(tel.anchor_pos_m)
+                cmd_pos = list(tel.cmd_pos_m)
+            return {
+                "ok": True,
+                "active": active,
+                "active_mode": int(self._mode),
+                "motors_enabled": bool(self.backend.enabled),
+                "estop_latched": bool(self._estop_latched or self.supervisor.latched),
+                "config": cfg.model_dump(mode="json"),
+                "telemetry": {
+                    "state": tel.state if active else "IDLE",
+                    "stage_label": tel.stage_label,
+                    "phase_rad": float(tel.phase_rad),
+                    "vel_scale": float(tel.vel_scale),
+                    "phase_rate_rad_s": float(tel.phase_rate_rad_s),
+                    "ramp_alpha": float(tel.ramp_alpha),
+                    "preclose_waiting": bool(tel.preclose_waiting),
+                    "anchor_pos_m": anchor_pos,
+                    "cmd_pos_m": cmd_pos,
+                    "actual_pos_m": pos_now,
+                    "actual_pos_err_mm": [round(float(v) * 1000.0, 2) for v in tel.actual_pos_err_m],
+                    "actual_pos_err_norm_mm": round(float(tel.actual_pos_err_norm_m) * 1000.0, 2),
+                    "cmd_pos_err_norm_mm": round(float(tel.cmd_pos_err_norm_m) * 1000.0, 2),
+                    "rot_err_deg": float(tel.rot_err_deg),
+                    "rpy_deg": list(tel.rpy_deg),
+                    "track_err_deg": list(tel.track_err_deg),
+                    "track_err_max_deg": float(tel.track_err_max_deg),
+                    "dq_cmd_rad_s": list(tel.dq_cmd_rad_s),
+                    "dq_act_rad_s": list(tel.dq_act_rad_s),
+                    "tau_act_nm": list(tel.tau_act_nm),
+                    "kp_eff": list(tel.kp_eff),
+                    "kd_eff": list(tel.kd_eff),
+                    "pos_fb_offset_mm": list(tel.pos_fb_offset_mm),
+                    "min_sv": float(tel.min_sv),
+                    "saturated": bool(tel.saturated),
+                    "gripper_deg": float(tel.gripper_deg),
+                    "trace_file": str(tel.trace_file or ""),
+                    "actual_err_max_mm": float(tel.actual_err_max_mm),
+                    "actual_err_p95_mm": float(tel.actual_err_p95_mm),
+                    "cmd_err_max_mm": float(tel.cmd_err_max_mm),
+                    "sample_count": int(tel.sample_count),
+                },
+                "guard_reason": guard_reason,
+                "presets": [
+                    {
+                        "id": k,
+                        "label": str(v.get("label", k)),
+                        "description": str(v.get("description", "")),
+                        "pattern": str(v.get("pattern", "multi_pose_medley")),
+                    }
+                    for k, v in TCP_PIVOT_PRESETS.items()
+                ],
+                "offset_presets": [
+                    {
+                        "id": k,
+                        "label": str(v.get("label", k)),
+                        "description": str(v.get("description", "")),
+                        "tcp_offset_xyz_m": list(v.get("tcp_offset_xyz_m", (0.0, 0.0, 0.0))),
+                    }
+                    for k, v in TCP_PIVOT_OFFSET_PRESETS.items()
+                ],
+                "patterns": [
+                    {"id": p, "label": TCP_PIVOT_STAGE_LABELS.get(p, p)}
+                    for p in TCP_PIVOT_PATTERNS
+                ],
+            }
+
+    def set_gripper_range(self, closed_deg: float, open_deg: float) -> dict[str, Any]:
+        c_deg = float(closed_deg)
+        o_deg = float(open_deg)
+        if not (0.0 <= c_deg < o_deg <= 320.0):
+            raise ValueError(f"Invalid gripper range: closed_deg={c_deg}, open_deg={o_deg} (must satisfy 0 <= closed < open <= 320)")
+        with self._state_lock:
+            if isinstance(self.backend, RealB601RSBackend) and (c_deg, o_deg) != (self.ee_adapter.closed_deg, self.ee_adapter.open_deg):
+                if self.backend.enabled:
+                    raise RuntimeError("夹爪行程变更必须先失能，再重新验收")
+                self.right_wall.accepted = False
+                self.right_wall.asset_pair_ok = False
+                self._wall_status = (None, "", None, "行程变更，请重新加载装配并验收")
+            self.robot_cfg.end_effector.closed_deg = c_deg
+            self.robot_cfg.end_effector.open_deg = o_deg
+            self.ee_adapter.closed_deg = c_deg
+            self.ee_adapter.open_deg = o_deg
+            self.tactile_guard.closed_deg = c_deg
+            self.tactile_guard.open_deg = o_deg
+            self.gripper_force.set_range(c_deg, o_deg)
+            self.tcp_pivot.set_gripper_range(c_deg, o_deg)
+            if hasattr(self.backend, "closed_deg"):
+                self.backend.closed_deg = c_deg
+            if hasattr(self.backend, "open_deg"):
+                self.backend.open_deg = o_deg
+        log_hub_event(
+            "rt_daemon",
+            "gripper_range_updated",
+            level="INFO",
+            summary=f"L0 gripper range updated: [{c_deg:.1f}°, {o_deg:.1f}°]",
+            data={"closed_deg": round(c_deg, 2), "open_deg": round(o_deg, 2)},
+        )
+        return {"ok": True, "closed_deg": round(c_deg, 2), "open_deg": round(o_deg, 2)}
+
+    def gripper_force_close(
+        self,
+        *,
+        force_tier: str = "L4_standard",
+        timeout_s: float = 4.5,
+        close_torque_nm: float | None = None,
+        hold_torque_nm: float | None = None,
+        post_contact_close_rad: float | None = None,
+    ) -> dict[str, Any]:
+        with self._state_lock:
+            if self._estop_latched or self.supervisor.latched:
+                return {"ok": False, "error": "safety_fault_latched"}
+            if self._bus_released or not self.backend.enabled:
+                return {"ok": False, "error": "motors_not_enabled"}
+            fb = self.backend.read_feedback()
+            if self.tactile_guard.require_verified:
+                return {"ok": False, "error": "v13_requires_tactile"}
+            status = self.gripper_force.start_close(
+                math.radians(float(fb.gripper_deg)),
+                now_mono=time.monotonic(),
+                force_tier=force_tier,
+                timeout_s=timeout_s,
+                close_torque_nm=close_torque_nm,
+                hold_torque_nm=hold_torque_nm,
+                post_contact_close_rad=post_contact_close_rad,
+            )
+            return status
+
+    def gripper_force_status(self) -> dict[str, Any]:
+        with self._state_lock:
+            fb = self.backend.read_feedback() if not self._bus_released else None
+            pos_rad = math.radians(float(fb.gripper_deg)) if fb is not None else math.radians(float(self._last_state.gripper_deg))
+            torq_nm = float(fb.gripper_torque_nm) if fb is not None else float(self._last_state.gripper_torque_nm)
+            return self.gripper_force.status_dict(pos_rad, torq_nm)
+
+    def gripper_force_release(self) -> dict[str, Any]:
+        with self._state_lock:
+            self.gripper_force.release()
+            return {"ok": True, "state": self.gripper_force.state}
+
+    def get_motor_telemetry_snapshot(self) -> dict[str, Any]:
+        """Read-only per-joint telemetry snapshot served by L0 so MotorStudio never opens a competing CAN0 handle."""
+        with self._state_lock:
+            st = self._last_state
+            if isinstance(self.backend, RealB601RSBackend):
+                if not self.backend.can_feedback_fresh or self._bus_released or self._can_error:
+                    return {"ok": False, "error": "等待完整的七轴反馈"}
+                if not self.backend.enabled:
+                    # Passive polling only measures position, not effort or temperature.
+                    fb = self.backend.read_feedback()
+                    return {"ok": fb.can_ok, "robot_id": self.robot_id, "motors_enabled": False,
+                            "bus_connected": True, "q_act_rad": fb.q_act.tolist(), "gripper_deg": fb.gripper_deg}
+                if not st.motors_enabled:
+                    return {"ok": False, "error": "等待使能后的首个有效状态"}
+            return {
+                "ok": True,
+                "robot_id": self.robot_id,
+                "motors_enabled": bool(self.backend.enabled),
+                "bus_connected": bool(self.backend.bus_connected and not self._bus_released),
+                "active_mode": int(self._mode),
+                "q_act_rad": list(st.q_act_rad),
+                "dq_act_rad_s": list(st.dq_act_rad_s),
+                "tau_act_nm": list(st.tau_act_nm),
+                "tau_cmd_nm": list(st.tau_cmd_nm),
+                "tau_ff_nm": list(st.tau_ff_nm),
+                "t_mos_c": list(st.t_mos_c),
+                "gripper_deg": float(st.gripper_deg),
+                "gripper_torque_nm": float(st.gripper_torque_nm),
+                "can_consecutive_failures": int(self.can_monitor.consecutive),
+                "m6_fault_latched": bool(self.supervisor.latched),
+                "m6_reason": self.supervisor.reason,
+                "estop_latched": bool(self._estop_latched),
+            }
+
+    def assembly_update(self, action: str, profile: HardwareProfile | None = None) -> dict[str, Any]:
+        """Hold the enable interlock through model publication, sensor restart and rollback."""
+        with self._state_lock:
+            if action == "finish":
+                self._assembly_busy = False
+                return {"ok": True}
+            if self.backend.enabled or self._lease.lease_id or self._bus_released:
+                raise RuntimeError("Disable motors and release control before replacing hardware")
+            if action == "begin":
+                if self._assembly_busy or self._estop_latched or self.supervisor.latched:
+                    raise RuntimeError("Hardware busy or safety fault latched")
+                self._assembly_busy = True
+                return {"ok": True}
+            if action != "install" or not self._assembly_busy or profile is None:
+                raise RuntimeError("Invalid hardware update")
+        cfg = profile.primary_robot()
+        def bus_identity(r):
+            return (r.robot_id, r.control_hz, r.can_channel, r.host_id, [(m.motor_id, m.model) for m in r.motors])
+        if bus_identity(cfg) != bus_identity(self.robot_cfg):
+            raise ValueError("CAN topology or control rate changed, restart required")
+        backend = self.backend
+        if isinstance(backend, MuJoCoArmBackend):
+            backend = MuJoCoArmBackend(cfg.assets.mjcf, q_init=self.backend.read_feedback().q_act.tolist(),
+                                       closed_deg=cfg.end_effector.closed_deg, open_deg=cfg.end_effector.open_deg)
+        # Construct all dependent controllers off the RT thread, without creating IPC or opening CAN.
+        fresh = ReBotRTDaemon(profile, backend_instance=backend, enable_keyboard_evdev=False)
+        with self._model_lock, self._state_lock:
+            if (not self._assembly_busy or self.backend.enabled or self._lease.lease_id or self._estop_latched
+                    or self.supervisor.latched or self._bus_released):
+                raise RuntimeError("RT state changed during model preparation")
+            for attr in ("profile", "robot_cfg", "backend", "ee_adapter", "dyn", "can_monitor",
+                         "gain_sched", "supervisor", "shield", "teleop_guard", "gmo", "osc",
+                         "cart_imp", "tcp_pivot", "cbf", "tactile_guard", "gripper_force", "right_wall", "_wall_status", "_v13_held"):
+                setattr(self, attr, getattr(fresh, attr))
+            if isinstance(backend, RealB601RSBackend):
+                backend.cfg = cfg
+            self._gripper_cmd_deg = cfg.end_effector.open_deg
+        return {"ok": True, "assembly_hash": cfg.assets.compiled_hash}
+
+    def reload_dynamics(
+        self,
+        urdf_path: str | Path,
+        *,
+        extra_payload_mass_kg: float | None = None,
+        extra_payload_com_link6_m: tuple[float, float, float] | list[float] | None = None,
+    ) -> dict[str, Any]:
+        """Hot-reload L0 Pinocchio gravity/dynamics model and refresh shield/teleop motor-space limits."""
+        urdf_p = resolve_asset_path(str(urdf_path))
+        if isinstance(self.backend, RealB601RSBackend):
+            if (self.backend.enabled or urdf_p != resolve_asset_path(self.robot_cfg.assets.urdf)
+                    or extra_payload_mass_kg is not None or extra_payload_com_link6_m is not None):
+                raise RuntimeError("真机模型或负载变更须通过装配更新与重新验收")
+        mass = (
+            float(extra_payload_mass_kg)
+            if extra_payload_mass_kg is not None
+            else float(self.robot_cfg.mit_v15.gravity_payload_mass_kg)
+        )
+        com = (
+            tuple(float(v) for v in extra_payload_com_link6_m[:3])
+            if extra_payload_com_link6_m is not None
+            else tuple(self.robot_cfg.mit_v15.gravity_payload_com_link6_m)
+        )
+        new_dyn = PinocchioDynamicsModel(
+            urdf_p,
+            tcp_frame=self.robot_cfg.assets.tcp_frame,
+            joint_offset_rad=self.robot_cfg.joint_offset_rad,
+            extra_payload_mass_kg=mass,
+            extra_payload_com_link6_m=com,
+            asset_hash=str(self.robot_cfg.assets.compiled_hash or ""),
+        )
+        with self._state_lock:
+            self.dyn = new_dyn
+            self.osc.dyn = new_dyn
+            self.cart_imp.dyn = new_dyn
+            self.cart_imp.reset()
+            self.tcp_pivot.dyn = new_dyn
+            self.tcp_pivot.reset()
+            self.shield.update_joint_limits(new_dyn.q_min, new_dyn.q_max)
+            self.teleop_guard.update_joint_limits(self.shield.q_min, self.shield.q_max)
+            self.robot_cfg.assets.urdf = str(urdf_p)
+            self.robot_cfg.mit_v15.gravity_payload_mass_kg = mass
+            self.robot_cfg.mit_v15.gravity_payload_com_link6_m = com
+            self.dyn.sync_runtime_dynamics_config(self.robot_cfg.mit_v15)
+        return {
+            "ok": True,
+            "urdf_path": str(urdf_p),
+            "snapshot_path": str(urdf_p),
+            "payload_mass_kg": mass,
+            "effective_extra_payload_mass_kg": new_dyn.effective_extra_payload_mass_kg,
+        }
+
+    def set_gravity_scale(
+        self,
+        gravity_ff_scale: list[float],
+        *,
+        gravity_ff_bias_nm: list[float] | None = None,
+        gravity_payload_delta_inertial: list[float] | None = None,
+        gravity_static_delta: list[float] | None = None,
+        gravity_static_delta_hash: str | None = None,
+        gravity_model_mode: str | None = None,
+        gravity_static_base_cols: list[int] | None = None,
+        gravity_static_base_params: list[float] | None = None,
+        gravity_static_base_offset_nm: list[float] | None = None,
+        gravity_static_base_hash: str | None = None,
+        gravity_stale: bool | None = None,
+    ) -> dict[str, Any]:
+        """Hot-reload per-joint gravity feedforward scaling, bounded bias, payload delta, and static_base_v2 into live 200 Hz RT control."""
+        if not isinstance(gravity_ff_scale, (list, tuple)) or len(gravity_ff_scale) < 6:
+            raise ValueError("gravity_ff_scale must contain 6 finite numbers")
+        vals = [float(x) for x in gravity_ff_scale[:6]]
+        if not all(math.isfinite(x) for x in vals):
+            raise ValueError("gravity_ff_scale entries must be finite")
+        clamped = [
+            0.0,
+            round(max(0.0, min(1.45, vals[1])), 4),
+            round(max(0.0, min(1.45, vals[2])), 4),
+            round(max(0.0, min(1.45, vals[3])), 4),
+            round(max(0.0, min(1.20, vals[4])), 4),
+            round(max(0.0, min(1.20, vals[5])), 4),
+        ]
+        clamped_bias: list[float] | None = None
+        if gravity_ff_bias_nm is not None:
+            if not isinstance(gravity_ff_bias_nm, (list, tuple)) or len(gravity_ff_bias_nm) < 6:
+                raise ValueError("gravity_ff_bias_nm must contain 6 finite numbers")
+            bvals = [float(x) for x in gravity_ff_bias_nm[:6]]
+            if not all(math.isfinite(x) for x in bvals):
+                raise ValueError("gravity_ff_bias_nm entries must be finite")
+            clamped_bias = [
+                0.0 if i == 0 else round(max(-float(HARD_MAX_GRAVITY_BIAS_NM[i]), min(float(HARD_MAX_GRAVITY_BIAS_NM[i]), bvals[i])), 4)
+                for i in range(6)
+            ]
+        clamped_pdelta: list[float] | None = None
+        if gravity_payload_delta_inertial is not None:
+            if not isinstance(gravity_payload_delta_inertial, (list, tuple)) or len(gravity_payload_delta_inertial) < 4:
+                raise ValueError("gravity_payload_delta_inertial must contain 4 finite numbers")
+            pvals = [float(x) for x in gravity_payload_delta_inertial[:4]]
+            if not all(math.isfinite(x) for x in pvals):
+                raise ValueError("gravity_payload_delta_inertial entries must be finite")
+            clamped_pdelta = [
+                round(max(-float(HARD_MAX_PAYLOAD_DELTA_INERTIAL[i]), min(float(HARD_MAX_PAYLOAD_DELTA_INERTIAL[i]), pvals[i])), 5)
+                for i in range(4)
+            ]
+        clamped_sdelta: list[float] | None = None
+        if gravity_static_delta is not None:
+            if not isinstance(gravity_static_delta, (list, tuple)):
+                raise ValueError("gravity_static_delta must be a list of finite numbers")
+            svals = [float(x) for x in gravity_static_delta]
+            if svals and len(svals) != int(self.dyn.n_static_params):
+                raise ValueError(
+                    f"gravity_static_delta length {len(svals)} != model static params {self.dyn.n_static_params}"
+                )
+            if not all(math.isfinite(x) and abs(x) <= HARD_MAX_STATIC_DELTA_PARAM for x in svals):
+                raise ValueError("gravity_static_delta entries must be finite and bounded")
+            clamped_sdelta = [round(x, 6) for x in svals]
+
+        sb_cols: list[int] | None = None
+        sb_params: list[float] | None = None
+        sb_off: list[float] | None = None
+        if gravity_static_base_cols is not None or gravity_static_base_params is not None:
+            raw_c = list(gravity_static_base_cols or [])
+            raw_p = list(gravity_static_base_params or [])
+            if len(raw_c) != len(raw_p) or len(raw_c) > 24:
+                raise ValueError("gravity_static_base cols/params length mismatch")
+            sb_cols = [int(c) for c in raw_c]
+            sb_params = [round(float(p), 6) for p in raw_p]
+            if any(not (0 <= c < 24) for c in sb_cols) or any(
+                not math.isfinite(p) or abs(p) > HARD_MAX_STATIC_BASE_PARAM for p in sb_params
+            ):
+                raise ValueError("gravity_static_base entries out of bounds")
+        if gravity_static_base_offset_nm is not None:
+            ovals = [float(x) for x in gravity_static_base_offset_nm[:6]]
+            if len(ovals) < 6 or not all(math.isfinite(x) for x in ovals):
+                raise ValueError("gravity_static_base_offset_nm must contain 6 finite numbers")
+            sb_off = [
+                0.0 if i == 0 else round(max(-float(HARD_MAX_GRAVITY_BIAS_NM[i]), min(float(HARD_MAX_GRAVITY_BIAS_NM[i]), ovals[i])), 4)
+                for i in range(6)
+            ]
+
+        with self._state_lock:
+            if clamped_sdelta is not None:
+                self.robot_cfg.mit_v15.gravity_static_delta = list(clamped_sdelta)
+                self.robot_cfg.mit_v15.gravity_static_delta_hash = (
+                    str(gravity_static_delta_hash or "") if clamped_sdelta else ""
+                )
+            if sb_cols is not None and sb_params is not None:
+                self.robot_cfg.mit_v15.gravity_static_base_cols = list(sb_cols)
+                self.robot_cfg.mit_v15.gravity_static_base_params = list(sb_params)
+                self.robot_cfg.mit_v15.gravity_static_base_hash = (
+                    str(gravity_static_base_hash or "") if sb_cols else ""
+                )
+            if sb_off is not None:
+                self.robot_cfg.mit_v15.gravity_static_base_offset_nm = list(sb_off)
+            if gravity_model_mode in ("legacy", "static_base_v2"):
+                self.robot_cfg.mit_v15.gravity_model_mode = gravity_model_mode  # type: ignore[assignment]
+            self.dyn.sync_runtime_dynamics_config(self.robot_cfg.mit_v15)
+            sdelta_active = self.dyn.resolve_static_delta(
+                self.robot_cfg.mit_v15.gravity_static_delta, self.robot_cfg.mit_v15.gravity_static_delta_hash
+            ) is not None
+            sbase_active = (
+                self.robot_cfg.mit_v15.gravity_model_mode == "static_base_v2"
+                and self.dyn.resolve_static_base(
+                    self.robot_cfg.mit_v15.gravity_static_base_cols,
+                    self.robot_cfg.mit_v15.gravity_static_base_params,
+                    self.robot_cfg.mit_v15.gravity_static_base_offset_nm,
+                    self.robot_cfg.mit_v15.gravity_static_base_hash,
+                ) is not None
+            )
+            self.robot_cfg.mit_v15.gravity_ff_scale = list(clamped)
+            if clamped_bias is not None:
+                self.robot_cfg.mit_v15.gravity_ff_bias_nm = list(clamped_bias)
+            if clamped_pdelta is not None:
+                self.robot_cfg.mit_v15.gravity_payload_delta_inertial = list(clamped_pdelta)
+            cur_bias = [round(float(x), 4) for x in self.robot_cfg.mit_v15.gravity_ff_bias_nm[:6]]
+            cur_pdelta = [round(float(x), 5) for x in self.robot_cfg.mit_v15.gravity_payload_delta_inertial[:4]]
+            if gravity_stale is not None:
+                self.robot_cfg.calibration_status.gravity_stale = bool(gravity_stale)
+            cur_stale = bool(self.robot_cfg.calibration_status.gravity_stale)
+        log_hub_event(
+            "rt_daemon",
+            "gravity_scale_updated",
+            level="INFO",
+            summary=(
+                f"L0 gravity_ff_scale hot-reloaded: {clamped}, bias={cur_bias}, payload_delta={cur_pdelta}, "
+                f"mode={self.robot_cfg.mit_v15.gravity_model_mode}, static_base={'active' if sbase_active else 'off'}, "
+                f"static_base_delta={'active' if sdelta_active else 'off'} (gravity_stale={cur_stale})"
+            ),
+            data={
+                "gravity_ff_scale": clamped,
+                "gravity_ff_bias_nm": cur_bias,
+                "gravity_payload_delta_inertial": cur_pdelta,
+                "gravity_model_mode": str(self.robot_cfg.mit_v15.gravity_model_mode),
+                "gravity_static_base_active": sbase_active,
+                "gravity_static_delta_active": sdelta_active,
+                "gravity_stale": cur_stale,
+            },
+        )
+        return {
+            "ok": True,
+            "gravity_ff_scale": clamped,
+            "gravity_ff_bias_nm": cur_bias,
+            "gravity_payload_delta_inertial": cur_pdelta,
+            "gravity_model_mode": str(self.robot_cfg.mit_v15.gravity_model_mode),
+            "gravity_static_base_active": sbase_active,
+            "gravity_static_delta_active": sdelta_active,
+            "gravity_stale": cur_stale,
+        }
+
+    def set_dynamics_model(self, **kwargs: Any) -> dict[str, Any]:
+        """Atomically validate and hot-reload two-stage static_base_v2, SDP inertias, friction, and runtime FF switches."""
+        with self._state_lock:
+            cand = self.robot_cfg.mit_v15.model_copy(deep=True)
+            updates: dict[str, Any] = {}
+            allowed = {
+                "gravity_model_mode",
+                "gravity_static_base_cols",
+                "gravity_static_base_params",
+                "gravity_static_base_offset_nm",
+                "gravity_static_base_hash",
+                "gravity_ff_scale",
+                "gravity_ff_bias_nm",
+                "gravity_payload_delta_inertial",
+                "gravity_static_delta",
+                "gravity_static_delta_hash",
+                "dynamics_identified_enable",
+                "dynamics_pi_phys",
+                "dynamics_pi_phys_hash",
+                "dynamics_coulomb_nm",
+                "dynamics_viscous_nms_rad",
+                "dynamics_coulomb_v0_rad_s",
+                "free_teach_fric_assist_scale",
+                "free_teach_fric_v0_rad_s",
+                "traj_dyn_ff_enable",
+                "traj_dyn_ff_scale",
+                "traj_fric_ff_scale",
+            }
+            for k, v in kwargs.items():
+                if k in allowed and v is not None:
+                    updates[k] = v
+            if updates:
+                merged = cand.model_dump()
+                merged.update(updates)
+                validated = cand.__class__.model_validate(merged)
+                if validated.dynamics_identified_enable and validated.dynamics_pi_phys:
+                    if not self.dyn._validate_pi_phys_spd(np.asarray(validated.dynamics_pi_phys, dtype=np.float64)):
+                        raise ValueError("dynamics_pi_phys fails strict 4x4 pseudo-inertia SPD check")
+                self.robot_cfg.mit_v15 = validated
+            if "gravity_stale" in kwargs and kwargs["gravity_stale"] is not None:
+                self.robot_cfg.calibration_status.gravity_stale = bool(kwargs["gravity_stale"])
+            self.dyn.sync_runtime_dynamics_config(self.robot_cfg.mit_v15)
+            cur = self.robot_cfg.mit_v15
+            sbase_active = (
+                cur.gravity_model_mode == "static_base_v2"
+                and self.dyn.resolve_static_base(
+                    cur.gravity_static_base_cols,
+                    cur.gravity_static_base_params,
+                    cur.gravity_static_base_offset_nm,
+                    cur.gravity_static_base_hash,
+                ) is not None
+            )
+            id_active = self.dyn.has_active_identified_inertias()
+            res = {
+                "ok": True,
+                "gravity_model_mode": str(cur.gravity_model_mode),
+                "gravity_static_base_active": sbase_active,
+                "dynamics_identified_enable": bool(cur.dynamics_identified_enable),
+                "id_inertias_active": id_active,
+                "dynamics_coulomb_nm": [round(float(x), 4) for x in cur.dynamics_coulomb_nm[:6]],
+                "dynamics_viscous_nms_rad": [round(float(x), 4) for x in cur.dynamics_viscous_nms_rad[:6]],
+                "free_teach_fric_assist_scale": round(float(cur.free_teach_fric_assist_scale), 4),
+                "traj_dyn_ff_enable": bool(cur.traj_dyn_ff_enable),
+                "traj_dyn_ff_scale": round(float(cur.traj_dyn_ff_scale), 4),
+                "traj_fric_ff_scale": round(float(cur.traj_fric_ff_scale), 4),
+            }
+        log_hub_event("rt_daemon", "dynamics_model_updated", level="INFO", summary=f"L0 dynamics model updated (static_base={sbase_active}, id_sdp={id_active})", data=res)
+        return res
+
+    def get_safety_status(self) -> SafetyStatus:
+        with self._state_lock:
+            evdev_count = (
+                int(getattr(self.keyboard_adapter, "active_device_count", len(getattr(self.keyboard_adapter, "active_devices", []))))
+                if self.keyboard_adapter is not None
+                else 0
+            )
+            ids = getattr(self.backend, "feedback_ids", ())
+            return SafetyStatus(
+                robot_id=self.robot_id,
+                can_feedback_count=len(ids),
+                can_missing_ids=([m.motor_id for m in self.robot_cfg.motors if m.motor_id not in ids]
+                                 if isinstance(self.backend, RealB601RSBackend) else []),
+                can_last_reply_ts=getattr(self.backend, "last_reply_time", None),
+                can_operation_id=self._can_operation,
+                can_last_operation_id=self._can_last_finished,
+                can_recovery=self._can_recovery,
+                motion_safety_scope=self._motion_scope.value,
+                right_clearance_m=self._wall_status[0], limiting_link=self._wall_status[1],
+                predicted_clearance_m=self._wall_status[2], right_guard_reason=self._wall_status[3],
+                right_wall_signature=self.right_wall.signature,
+                gravity_stale=self.robot_cfg.calibration_status.gravity_stale,
+                right_wall_verified=self.right_wall.accepted or not isinstance(self.backend, RealB601RSBackend),
+                active_mode=self._mode,
+                motors_enabled=self.backend.enabled,
+                estop_latched=self._estop_latched,
+                estop_source=self._estop_source,
+                m6_fault_latched=self.supervisor.latched,
+                m6_reason=self.supervisor.reason,
+                watchdog_tripped=self._watchdog_tripped,
+                deadman_required=self._deadman_required,
+                deadman_pressed=self._deadman_pressed,
+                evdev_active_devices=evdev_count,
+                bus_released=self._bus_released,
+                can_error=self._can_error,
+                can_ifindex=getattr(self.backend, "can_ifindex", None),
+                can_feedback_fresh=getattr(self.backend, "can_feedback_fresh", False),
+                max_mos_temp_c=float(np.max(self._last_state.t_mos_c)),
+                thermal_speed_scale=float(self._last_state.thermal_speed_scale),
+                can_consecutive_failures=self.can_monitor.consecutive,
+                can_total_failures=self.can_monitor.total_failures,
+                free_teach_guard_reason=self._ft_last_guard_reason,
+                active_lease=self._lease.model_copy(),
+            )
+
+    # ── Core 200-500 Hz Real-Time Control Loop ────────────────────────────
+    def _observe_wall(self, fb, q, dq, dt):
+        if not np.isfinite([q, dq]).all():
+            return "invalid_joint_command"
+        if not self._guarded:
+            if isinstance(self.backend, RealB601RSBackend) and self.backend.enabled and not fb.can_ok:
+                return "CAN 反馈异常或过期"
+            return ""
+        try:
+            current, link, predicted, risk = self.right_wall.predict(fb.q_act, fb.dq_act, q, dq, dt)
+        except (ValueError, FloatingPointError):
+            self._wall_status = (None, "", None, "无效关节反馈")
+            return "invalid_joint_state"
+        fault = ""
+        if isinstance(self.backend, RealB601RSBackend):
+            if not self.right_wall.accepted:
+                fault = "未完成现场方向、外形及负载制动验收"
+            elif self.backend.enabled and dt > self.right_wall.delay:
+                fault = "控制周期超过验收延迟"
+            elif self.backend.enabled and not fb.can_ok:
+                fault = "CAN 反馈异常或过期"
+            if not self.backend.enabled and not self.backend.can_feedback_fresh:
+                self._wall_status = (None, "", None, fault or "等待七轴反馈")
+                return "missing_feedback"
+        if predicted <= self.right_wall.margin:
+            fault = f"right_wall:{risk}"
+        self._wall_status = (current, link, predicted, fault or
+                             (self._estop_source if self._estop_latched else ""))
+        return fault
+
+    def _record_motion(self, fb, q, dq, tau, mode, reason):
+        self._history.append((time.monotonic_ns(), self._state_seq, mode.name, self._lease.lease_id,
+                              self._lease.holder, self._last_cmd_hb_seq, fb.q_act.copy(), q.copy(),
+                              fb.dq_act.copy(), dq.copy(), fb.tau_act.copy(), tau.copy(), self._wall_status))
+        if reason and self._record_until is None:
+            self._record_until = (self._state_seq+40, reason)
+        if self._record_until and self._state_seq >= self._record_until[0]:
+            self._flush_history()
+
+    def _flush_history(self):
+        if not self._record_until:
+            return
+        _, reason = self._record_until
+        self._record_until = None
+        samples = list(self._history)
+        signature = self.right_wall.signature
+        def write():
+            from rebot_contracts import get_assets_root
+            folder = get_assets_root() / "safety_events" / type(self.backend).__name__
+            folder.mkdir(parents=True, exist_ok=True)
+            keys = "mono_ns seq mode lease holder heartbeat actual target velocity desired_velocity torque feedforward wall".split()
+            with (folder / f"{self.robot_id}_{time.time_ns()}.json").open("w") as stream:
+                json.dump(dict(reason=reason, signature=signature,
+                               samples=[dict(zip(keys, row)) for row in samples]),
+                          stream, default=lambda a: a.tolist())
+        threading.Thread(target=write, name="workspace-recorder").start()
+
+    def _control_step(self, dt_s: float) -> None:
+        now_mono = time.monotonic()
+
+        # 1. Atomic snapshot of control state under _state_lock (eliminates startup/enable race)
+        with self._state_lock:
+            bus_released = self._bus_released or bool(self._can_error)
+            enabled = self.backend.enabled and not bus_released
+            mode = self._mode
+            estop = self._estop_latched
+            lease_id = self._lease.lease_id
+            deadman_blocked = self._deadman_required and not self._deadman_pressed
+            q_cmd_snap = self._q_cmd.copy()
+            tactile_active = self._tactile_guard_active
+            osc_q_null_ref = self._osc_q_null_ref.copy()
+
+        if bus_released:
+            self._wall_status = (None, "", None, self._can_error or "总线维护中，无有效反馈")
+            # While bus is explicitly yielded to MotorStudio/AutoTuner (motors disabled), publish cached state
+            return
+
+        fb = self.backend.read_feedback()
+        if not all(np.isfinite(x).all() for x in (fb.q_act, fb.dq_act, fb.tau_act, fb.gripper_deg)):
+            self._wall_status = (None, "", None, "无效关节反馈")
+            if enabled:
+                if not self._estop_latched:
+                    self.trigger_estop("invalid_feedback")
+                # With no usable position, do not send a position target or release the arm.
+                # Zero stiffness, damping and the last valid bounded gravity component only.
+                if self._last_state.motors_enabled:
+                    hold = np.asarray(self._last_state.q_act_rad)
+                    gravity = self.dyn.compute_p3_gravity_tau(hold, dt_s, self.robot_cfg.mit_v15)
+                    if np.isfinite(gravity).all():
+                        self.backend.send_mit(hold, np.zeros(6), np.zeros(6),
+                            np.array([12.,12.,12.,4.,4.,4.]), gravity, self._last_state.gripper_deg,
+                            gripper_mit=(0.,0.,0.,1.,0.))
+            return
+        tcp_pos, tcp_rot, J = self.dyn.fk_and_jacobian(fb.q_act)
+        reach_r = float(math.hypot(float(tcp_pos[0]), float(tcp_pos[1])))
+
+        # Disabled / STANDBY_ZERO: do NOT poison GMO or latch M6 on manual arm movement; publish passive state only
+        if not enabled or mode == ControlMode.STANDBY_ZERO:
+            self._observe_wall(fb, fb.q_act, np.zeros(6), dt_s)
+            self._state_seq += 1
+            state = JointState(
+                robot_id=self.robot_id,
+                arm_group=self.robot_cfg.arm_group,
+                q_act_rad=fb.q_act.tolist(),
+                q_cmd_rad=fb.q_act.tolist(),
+                dq_act_rad_s=fb.dq_act.tolist(),
+                tau_act_nm=fb.tau_act.tolist(),
+                tau_cmd_nm=[0.0] * 6,
+                tau_ff_nm=[0.0] * 6,
+                tau_ext_gmo_nm=[0.0] * 6,
+                t_mos_c=fb.t_mos_c.tolist(),
+                tcp_pos_m=(float(tcp_pos[0]), float(tcp_pos[1]), float(tcp_pos[2])),
+                tcp_quat_wxyz=_rot_to_quat_wxyz(tcp_rot),
+                gripper_deg=float(fb.gripper_deg),
+                gripper_torque_nm=float(fb.gripper_torque_nm),
+                active_mode=mode,
+                motors_enabled=False,
+                m6_fault_latched=self.supervisor.latched,
+                estop_latched=estop,
+                thermal_speed_scale=1.0,
+                seq=self._state_seq,
+                monotonic_ns=time.monotonic_ns(),
+            )
+            self._last_state = state
+            if self.shm_state is not None:
+                self.shm_state.write(state)
+            return
+
+        # GMO sensorless external torque update (using exact C^T dq De Luca identity)
+        M, c_t_dq, g_vec = self.dyn.dynamics_for_gmo(fb.q_act, fb.dq_act)
+        tau_ext_gmo, _ = self.gmo.update(M, c_t_dq, g_vec, fb.dq_act, fb.tau_act, dt_s)
+
+        # Evaluate P4 M6 supervisor & 4-stage thermal protection
+        # During FREE_TEACH / CARTESIAN_IMPEDANCE (human-guided), track error against q_act so hand-guiding
+        # never false-trips M6 while thermal & peak-torque limits stay 100% enforced!
+        q_sup_ref = (
+            fb.q_act
+            if mode in (ControlMode.FREE_TEACH, ControlMode.CARTESIAN_IMPEDANCE)
+            else q_cmd_snap
+        )
+        verdict = self.supervisor.evaluate(q_sup_ref, fb.q_act, fb.tau_act, fb.t_mos_c, dt_s)
+        if verdict.latched and not self._m6_logged_latched:
+            self._m6_logged_latched = True
+            log_hub_event(
+                "rt_daemon",
+                "m6_fault_latched",
+                level="WARNING",
+                summary=f"M6 safety supervisor latched ({verdict.reason})",
+                data={
+                    "reason": verdict.reason,
+                    "max_t_mos_c": float(np.max(fb.t_mos_c)) if fb.t_mos_c.size else 25.0,
+                },
+            )
+        elif not verdict.latched:
+            self._m6_logged_latched = False
+        if verdict.thermal_action == "disconnect":
+            self.backend.disable(force=True)
+            with self._state_lock:
+                self._estop_latched = True
+                self._estop_source = "thermal_disconnect_140c"
+                self._mode = ControlMode.ESTOP_LATCHED
+                estop = True
+                mode = ControlMode.ESTOP_LATCHED
+                enabled = False
+        elif verdict.thermal_action == "return_zero" and mode != ControlMode.SAFE_HOMING and not estop:
+            self.request_safe_home(disable_on_done=True)
+            with self._state_lock:
+                mode = self._mode
+
+        # Read SHM command, tactile frame, and obstacles if available
+        shm_cmd: RTCommandPacket | None = self.shm_cmd.read() if self.shm_cmd is not None else None
+        obstacles = self.shm_world.read_obstacles() if self.shm_world is not None else None
+        tactile_frame = self.shm_tactile.read() if self.shm_tactile is not None else None
+
+        with self._state_lock:
+            mode = self._mode
+            estop = self._estop_latched
+            lease_id = self._lease.lease_id
+            deadman_blocked = self._deadman_required and not self._deadman_pressed
+
+            cmd_valid = bool(
+                shm_cmd is not None
+                and lease_id
+                and shm_cmd.lease_id == lease_id
+                and shm_cmd.mode == mode
+            )
+            if cmd_valid and shm_cmd is not None:
+                if shm_cmd.heartbeat_seq != self._last_cmd_hb_seq:
+                    self._last_cmd_hb_seq = shm_cmd.heartbeat_seq
+                    self._last_cmd_rx_mono = now_mono
+                    self._lease.last_heartbeat_ns = time.monotonic_ns()
+
+            # 200 ms Upper-Client Crash Watchdog -> HOLD_GRAVITY without dropping torque!
+            motion_modes = {
+                ControlMode.TRAJ_TRACK,
+                ControlMode.GMO_OSC,
+                ControlMode.VISUAL_SERVO,
+                ControlMode.TELEOP_STREAM,
+                ControlMode.POLICY_STREAM,
+            }
+            if mode in motion_modes and not estop:
+                age = now_mono - self._last_cmd_rx_mono
+                if age > self.watchdog_timeout_s:
+                    self._watchdog_tripped = True
+                    if self._lease.holder == "digital_twin_v15":
+                        self.teleop_guard.reset()
+                        self._q_cmd = fb.q_act.copy()
+                        if not self._v13_held:
+                            self._gripper_cmd_deg = float(fb.gripper_deg)
+                    self._lease = LeaseInfo(robot_id=self.robot_id)
+                    self._mode = ControlMode.HOLD_GRAVITY
+                    mode = ControlMode.HOLD_GRAVITY
+                    cmd_valid = False
+                    self._dq_prev_send[:] = 0.0
+
+        grip_before = self._gripper_cmd_deg
+        # Compute actuator targets according to active mode
+        kp, kd = self.gain_sched.step(reach_r, dt_s)
+        q_send = self._q_cmd.copy()
+        dq_send = np.zeros(6, dtype=np.float64)
+        if mode not in (ControlMode.TRAJ_TRACK, ControlMode.POLICY_STREAM, ControlMode.TELEOP_STREAM, ControlMode.TCP_PIVOT):
+            self._ddq_des_filt[:] = 0.0
+        shutdown_mode = mode == ControlMode.SAFE_HOMING
+        free_teach_scale: list[float] | None = None
+        free_teach_bias: list[float] | None = None
+        free_teach_pdelta: list[float] | None = None
+        free_teach_sdelta: list[float] | None = None
+        free_teach_use_base: bool | None = None
+        if mode in (ControlMode.FREE_TEACH, ControlMode.CARTESIAN_IMPEDANCE):
+            with self._state_lock:
+                cfg_scale = [float(x) for x in self.robot_cfg.mit_v15.gravity_ff_scale[:6]]
+                cfg_bias = [float(x) for x in self.robot_cfg.mit_v15.gravity_ff_bias_nm[:6]]
+                cfg_pdelta = [float(x) for x in self.robot_cfg.mit_v15.gravity_payload_delta_inertial[:4]]
+                cfg_gmode = str(getattr(self.robot_cfg.mit_v15, "gravity_model_mode", "legacy"))
+                cal_stale = bool(self.robot_cfg.calibration_status.gravity_stale)
+            # Use calibrated gravity scale/bias/payload_delta or static_base_v2 once calibrated;
+            # keep 0.95/0.95/0.92/0.85 fallback (zero bias & delta) when still on conservative uncalibrated defaults.
+            if (not cal_stale or self._lease.holder == "gravity_comp_test"
+                    or max(cfg_scale[1:4]) >= 0.85 or cfg_gmode == "static_base_v2"):
+                free_teach_scale = [0.0, cfg_scale[1], cfg_scale[2], cfg_scale[3], cfg_scale[4], cfg_scale[5]]
+                free_teach_bias = [0.0, cfg_bias[1], cfg_bias[2], cfg_bias[3], cfg_bias[4], cfg_bias[5]]
+                free_teach_pdelta = [cfg_pdelta[0], cfg_pdelta[1], cfg_pdelta[2], cfg_pdelta[3]]
+                free_teach_sdelta = None  # use calibrated cfg static delta (hash-checked)
+                free_teach_use_base = None
+            else:
+                free_teach_scale = [0.0, 0.95, 0.95, 0.92, 0.85, 0.0]
+                free_teach_bias = [0.0] * 6
+                free_teach_pdelta = [0.0] * 4
+                free_teach_sdelta = []
+                free_teach_use_base = False
+        tau_ff = self.dyn.compute_p3_gravity_tau(
+            self._q_cmd if shutdown_mode else fb.q_act,
+            dt_s,
+            self.robot_cfg.mit_v15,
+            shutdown_mode=shutdown_mode,
+            scale_override=free_teach_scale,
+            bias_override=free_teach_bias,
+            payload_delta_override=free_teach_pdelta,
+            static_delta_override=free_teach_sdelta,
+            use_static_base_override=free_teach_use_base,
+        )
+
+        gravity_only = tau_ff.copy()
+        tau_cmd_sent = np.zeros(6, dtype=np.float64)
+        tau_ff_sent = np.zeros(6, dtype=np.float64)
+        if enabled and self.backend.enabled:
+            if estop:
+                # Highest precedence: E-Stop stays strictly frozen with high damping + gravity comp
+                q_send = self._q_cmd.copy()
+                dq_send[:] = 0.0
+                kd = np.minimum(kd * 1.35, [18.0, 18.0, 18.0, 5.0, 5.0, 5.0])
+            elif mode == ControlMode.SAFE_HOMING and not verdict.latched:
+                # Guarded M6 fault / deadman so thermal return_zero, disable, and stop() can ALWAYS park all 7 axes safely
+                elapsed_home = max(0.0, now_mono - self._home_start_t)
+                u = min(1.0, elapsed_home / max(self._home_duration_s, 1e-3))
+                s = u * u * (3.0 - 2.0 * u)  # zero-endpoint-velocity smoothstep
+                q_send = (1.0 - s) * self._home_start_q
+                self._q_cmd = q_send.copy()
+                self._gripper_cmd_deg = (1.0 - s) * self._home_start_gripper_deg + s * self._home_target_gripper_deg
+                dq_send[:] = 0.0
+                near_zero = (
+                    float(np.max(np.abs(fb.q_act))) < 0.08
+                    and abs(float(fb.gripper_deg) - self._home_target_gripper_deg) < 8.0
+                )
+                if u >= 1.0 and near_zero:
+                    if self._home_settle_since <= 0.0:
+                        self._home_settle_since = now_mono
+                else:
+                    self._home_settle_since = 0.0
+                settled = self._home_settle_since > 0.0 and (now_mono - self._home_settle_since) >= 0.25
+                hard_timeout = elapsed_home >= (self._home_duration_s + 2.0)
+                if settled or hard_timeout:
+                    with self._state_lock:
+                        self._home_settle_since = 0.0
+                        self._can_fault_homing_triggered = False
+                        self._gripper_cmd_deg = self._home_target_gripper_deg
+                        if self._home_disable_on_done:
+                            self.backend.disable()
+                            self._mode = ControlMode.STANDBY_ZERO
+                            mode = ControlMode.STANDBY_ZERO
+                        else:
+                            self._mode = ControlMode.HOLD_GRAVITY
+                            mode = ControlMode.HOLD_GRAVITY
+            elif verdict.latched or deadman_blocked or mode == ControlMode.HOLD_GRAVITY:
+                # High-damping hold with gravity compensation (zero drop risk),
+                # or active low-Kp pure-tau_ff integral equilibrium probe when fault-free.
+                with self._state_lock:
+                    probe = self._trim_probe
+                if probe is not None and (verdict.latched or deadman_blocked or mode != ControlMode.HOLD_GRAVITY):
+                    abort_why = (
+                        f"m6_fault_{verdict.reason}"
+                        if verdict.latched
+                        else ("deadman_released" if deadman_blocked else f"mode_changed_{mode.name}")
+                    )
+                    self.stop_gravity_trim_probe(abort_why)
+                    probe = None
+                if probe is not None:
+                    with self._state_lock:
+                        probe = self._trim_probe
+                        if probe is not None:
+                            dev_now = float(np.max(np.abs(fb.q_act - probe["q_des"])))
+                            vel_now = float(np.max(np.abs(fb.dq_act)))
+                            abort_why = ""
+                            if (now_mono - float(probe["last_poll_mono"])) > 1.5:
+                                abort_why = "poll_watchdog_timeout"
+                            elif dev_now > float(probe["max_dev_rad"]):
+                                abort_why = f"deviation_limit_{dev_now:.3f}rad"
+                            elif vel_now > 0.80:
+                                abort_why = f"velocity_limit_{vel_now:.2f}rad_s"
+                            elif (now_mono - float(probe["start_mono"])) > 6.5:
+                                abort_why = "probe_timeout"
+
+                            if abort_why:
+                                self._q_cmd = fb.q_act.copy()
+                                self._dq_prev_send[:] = 0.0
+                                self.gain_sched.sync_current(probe["kp_probe"], probe["kd_probe"])
+                                self._trim_probe = None
+                                self._trim_probe_last_result = {
+                                    "ok": False,
+                                    "active": False,
+                                    "done": True,
+                                    "aborted": True,
+                                    "reason": abort_why,
+                                    "direction": int(probe["direction"]),
+                                    "q_target_rad": [round(float(v), 5) for v in probe["q_target"]],
+                                }
+                                q_send = self._q_cmd.copy()
+                                dq_send[:] = 0.0
+                            else:
+                                kp = probe["kp_probe"].copy()
+                                kd = probe["kd_probe"].copy()
+                                tau_ff_cap = np.minimum(
+                                    np.asarray(self.robot_cfg.mit_v15.gravity_ff_max_nm, dtype=np.float64),
+                                    np.asarray(HARD_MAX_GRAVITY_TAU_NM, dtype=np.float64),
+                                )
+                                phase = str(probe["phase"])
+                                finished_now = False
+                                if phase == "pre_trim":
+                                    q_send = probe["q_start"].copy()
+                                    dq_send[:] = 0.0
+                                    probe["q_des"] = q_send.copy()
+                                    err = q_send - fb.q_act
+                                    probe["tau_int"] = np.clip(
+                                        probe["tau_int"]
+                                        + np.where(np.abs(err) > 0.0002, probe["ki"] * err * dt_s, 0.0),
+                                        -probe["tau_int_cap"],
+                                        probe["tau_int_cap"],
+                                    )
+                                    tau_ff = np.clip(tau_ff + probe["tau_int"], -tau_ff_cap, tau_ff_cap)
+                                    tau_ff[0] = 0.0
+                                    if (now_mono - float(probe["phase_start_mono"])) >= float(probe["pre_trim_s"]):
+                                        probe["phase"] = "creep"
+                                        probe["phase_start_mono"] = now_mono
+                                        probe["u"] = 0.0
+                                else:
+                                    u_prev = float(probe["u"])
+                                    du = (float(probe["creep_speed"]) * dt_s) / float(probe["total_span"])
+                                    u_next = min(1.0, u_prev + du)
+                                    probe["u"] = u_next
+                                    q_send = (1.0 - u_next) * probe["q_start"] + u_next * probe["q_end"]
+                                    dq_send = (probe["q_end"] - probe["q_start"]) * (
+                                        (u_next - u_prev) / max(dt_s, 1e-4)
+                                    )
+                                    probe["q_des"] = q_send.copy()
+                                    err = q_send - fb.q_act
+                                    probe["tau_int"] = np.clip(
+                                        probe["tau_int"]
+                                        + np.where(np.abs(err) > 0.0002, probe["ki"] * err * dt_s, 0.0),
+                                        -probe["tau_int_cap"],
+                                        probe["tau_int_cap"],
+                                    )
+                                    tau_ff = np.clip(tau_ff + probe["tau_int"], -tau_ff_cap, tau_ff_cap)
+                                    tau_ff[0] = 0.0
+                                    if (
+                                        u_next > 0.0
+                                        and float(np.max(np.abs(fb.q_act - probe["q_target"])))
+                                        <= float(probe["capture_window_rad"])
+                                    ):
+                                        probe["buf_q"].append(fb.q_act.copy())
+                                        probe["buf_tau_ff"].append(tau_ff.copy())
+                                        probe["buf_tau_kp"].append((kp * err).copy())
+                                        probe["buf_tau_act"].append(fb.tau_act.copy())
+                                    if u_next >= 1.0:
+                                        if len(probe["buf_q"]) < 3:
+                                            self._trim_probe = None
+                                            self._trim_probe_last_result = dict(ok=False, active=False,
+                                                done=True, aborted=True, reason="missed_capture_window")
+                                            q_send = fb.q_act.copy()
+                                            dq_send[:] = 0.
+                                            tau_ff = gravity_only.copy()
+                                        else:
+                                            finished_now = True
+
+                                self._q_cmd = q_send.copy()
+                                self.gain_sched.sync_current(kp, kd)
+
+                                if finished_now:
+                                    q_med = np.median(np.asarray(probe["buf_q"], dtype=np.float64), axis=0)
+                                    ff_med = np.median(np.asarray(probe["buf_tau_ff"], dtype=np.float64), axis=0)
+                                    kp_med = np.median(np.asarray(probe["buf_tau_kp"], dtype=np.float64), axis=0)
+                                    act_med = np.median(np.asarray(probe["buf_tau_act"], dtype=np.float64), axis=0)
+                                    self._q_cmd = fb.q_act.copy()
+                                    self._dq_prev_send[:] = 0.0
+                                    self.gain_sched.sync_current(kp, kd)
+                                    self._trim_probe = None
+                                    self._trim_probe_last_result = {
+                                        "ok": True,
+                                        "active": False,
+                                        "done": True,
+                                        "aborted": False,
+                                        "reason": "ok",
+                                        "phase": "done",
+                                        "direction": int(probe["direction"]),
+                                        "q_target_rad": [round(float(v), 5) for v in probe["q_target"]],
+                                        "q_act_med_rad": [round(float(v), 5) for v in q_med],
+                                        "tau_ff_med_nm": [round(float(v), 5) for v in ff_med],
+                                        "tau_kp_err_med_nm": [round(float(v), 5) for v in kp_med],
+                                        "tau_act_med_nm": [round(float(v), 5) for v in act_med],
+                                        "samples": len(probe["buf_q"]),
+                                    }
+                else:
+                    q_send = self._q_cmd.copy()
+                    dq_send[:] = 0.0
+            elif mode == ControlMode.FREE_TEACH:
+                # Runaway protection: lock smoothly back into HOLD_GRAVITY if unattended flyaway velocity persists
+                pitch_dq = float(np.max(np.abs(fb.dq_act[1:4])))
+                all_dq = float(np.max(np.abs(fb.dq_act[:6])))
+                if pitch_dq > FREE_TEACH_PITCH_RUNAWAY_RAD_S:
+                    self._ft_runaway_accum_s += dt_s
+                else:
+                    self._ft_runaway_accum_s = max(0.0, self._ft_runaway_accum_s - 2.0 * dt_s)
+                if all_dq > FREE_TEACH_ALL_RUNAWAY_RAD_S:
+                    self._ft_fast_runaway_accum_s += dt_s
+                else:
+                    self._ft_fast_runaway_accum_s = max(0.0, self._ft_fast_runaway_accum_s - 2.0 * dt_s)
+
+                if (
+                    self._ft_runaway_accum_s >= FREE_TEACH_PITCH_RUNAWAY_WINDOW_S
+                    or self._ft_fast_runaway_accum_s >= FREE_TEACH_ALL_RUNAWAY_WINDOW_S
+                ):
+                    worst_j = int(np.argmax(np.abs(fb.dq_act[:6]))) + 1
+                    worst_deg_s = math.degrees(float(fb.dq_act[worst_j - 1]))
+                    guard_reason = f"free_teach_runaway_J{worst_j}_{worst_deg_s:+.0f}deg_s"
+                    with self._state_lock:
+                        self._lease = LeaseInfo(robot_id=self.robot_id)
+                        self._mode = ControlMode.HOLD_GRAVITY
+                        mode = ControlMode.HOLD_GRAVITY
+                        self._q_cmd = fb.q_act.copy()
+                        self._dq_prev_send[:] = 0.0
+                        self._ft_runaway_accum_s = 0.0
+                        self._ft_fast_runaway_accum_s = 0.0
+                        self._ft_last_guard_reason = guard_reason
+                    q_send = self._q_cmd.copy()
+                    dq_send[:] = 0.0
+                    kd = np.minimum(kd * 1.15, [16.0, 16.0, 16.0, 5.0, 5.0, 5.0])
+                    log_hub_event(
+                        "rt_daemon",
+                        "free_teach_runaway_guard",
+                        level="WARNING",
+                        summary=f"FREE_TEACH runaway guard locked to HOLD_GRAVITY ({guard_reason})",
+                        data={
+                            "reason": guard_reason,
+                            "worst_joint": f"J{worst_j}",
+                            "dq_deg_s": round(worst_deg_s, 1),
+                        },
+                    )
+                else:
+                    # High-ratio gravity comp + progressive viscous speed governor + outward joint/table cushions
+                    kp = np.array([0.5, 0.5, 0.5, 0.3, 0.3, 0.3], dtype=np.float64)
+                    kd = np.array([1.8, 2.2, 2.0, 0.8, 0.8, 0.6], dtype=np.float64)
+                    q_send = fb.q_act.copy()
+                    for i in range(6):
+                        abs_dq = abs(float(fb.dq_act[i]))
+                        if abs_dq > FREE_TEACH_VISCOUS_START_RAD_S:
+                            excess = abs_dq - FREE_TEACH_VISCOUS_START_RAD_S
+                            kd_extra = min(9.8, 6.0 * excess) if i < 3 else min(2.4, 1.8 * excess)
+                            kd[i] = float(kd[i]) + kd_extra
+                    # Smooth outward viscous cushion near soft limits + restoring cushion at hard limits
+                    for i in range(6):
+                        dist_lo = float(fb.q_act[i] - self.dyn.q_min[i])
+                        dist_hi = float(self.dyn.q_max[i] - fb.q_act[i])
+                        if dist_lo < 0.10 and fb.dq_act[i] < -0.05:
+                            prox = max(0.0, min(1.0, (0.10 - dist_lo) / 0.10))
+                            kd[i] = max(kd[i], (5.5 if i < 3 else 2.2) * prox + kd[i] * (1.0 - prox))
+                        elif dist_hi < 0.10 and fb.dq_act[i] > 0.05:
+                            prox = max(0.0, min(1.0, (0.10 - dist_hi) / 0.10))
+                            kd[i] = max(kd[i], (5.5 if i < 3 else 2.2) * prox + kd[i] * (1.0 - prox))
+
+                        if fb.q_act[i] < self.dyn.q_min[i] and fb.dq_act[i] < 0.0:
+                            q_send[i] = self.dyn.q_min[i]
+                            kp[i] = 16.0 if i < 3 else 8.0
+                        elif fb.q_act[i] > self.dyn.q_max[i] and fb.dq_act[i] > 0.0:
+                            q_send[i] = self.dyn.q_max[i]
+                            kp[i] = 16.0 if i < 3 else 8.0
+                    # Soft table floor upward push only when TCP is actively pushed below table_z_m + clearance
+                    z_min_ft = float(self.robot_cfg.safety_shield.table_z_m) + 0.025
+                    if float(tcp_pos[2]) < z_min_ft and float(np.max(np.abs(fb.q_act))) > 0.15:
+                        f_up = np.array([0.0, 0.0, min(14.0, 200.0 * (z_min_ft - float(tcp_pos[2])))], dtype=np.float64)
+                        tau_ff = tau_ff + J[:3, :].T @ f_up
+                    tau_ff = tau_ff + self.dyn.compute_free_teach_friction_assist(fb.dq_act, self.robot_cfg.mit_v15)
+                    self._q_cmd = fb.q_act.copy()
+                    self.gain_sched.sync_current(kp, kd)
+            elif mode == ControlMode.CARTESIAN_IMPEDANCE:
+                pitch_dq = float(np.max(np.abs(fb.dq_act[1:4])))
+                all_dq = float(np.max(np.abs(fb.dq_act[:6])))
+                if pitch_dq > IMPEDANCE_PITCH_RUNAWAY_RAD_S:
+                    self._imp_runaway_accum_s += dt_s
+                else:
+                    self._imp_runaway_accum_s = max(0.0, self._imp_runaway_accum_s - 2.0 * dt_s)
+                if all_dq > IMPEDANCE_ALL_RUNAWAY_RAD_S:
+                    self._imp_fast_runaway_accum_s += dt_s
+                else:
+                    self._imp_fast_runaway_accum_s = max(0.0, self._imp_fast_runaway_accum_s - 2.0 * dt_s)
+
+                if (
+                    self._imp_runaway_accum_s >= IMPEDANCE_PITCH_RUNAWAY_WINDOW_S
+                    or self._imp_fast_runaway_accum_s >= IMPEDANCE_ALL_RUNAWAY_WINDOW_S
+                ):
+                    worst_j = int(np.argmax(np.abs(fb.dq_act[:6]))) + 1
+                    worst_deg_s = math.degrees(float(fb.dq_act[worst_j - 1]))
+                    guard_reason = f"cartesian_impedance_runaway_J{worst_j}_{worst_deg_s:+.0f}deg_s"
+                    with self._state_lock:
+                        self._lease = LeaseInfo(robot_id=self.robot_id)
+                        self._mode = ControlMode.HOLD_GRAVITY
+                        mode = ControlMode.HOLD_GRAVITY
+                        self._q_cmd = fb.q_act.copy()
+                        self._dq_prev_send[:] = 0.0
+                        self._imp_runaway_accum_s = 0.0
+                        self._imp_fast_runaway_accum_s = 0.0
+                        self._imp_last_guard_reason = guard_reason
+                        self.cart_imp.reset()
+                    q_send = self._q_cmd.copy()
+                    dq_send[:] = 0.0
+                    kd = np.minimum(kd * 1.15, [16.0, 16.0, 16.0, 5.0, 5.0, 5.0])
+                    log_hub_event(
+                        "rt_daemon",
+                        "cartesian_impedance_runaway_guard",
+                        level="WARNING",
+                        summary=f"CARTESIAN_IMPEDANCE runaway guard locked to HOLD_GRAVITY ({guard_reason})",
+                        data={
+                            "reason": guard_reason,
+                            "worst_joint": f"J{worst_j}",
+                            "dq_deg_s": round(worst_deg_s, 1),
+                        },
+                    )
+                else:
+                    mit_cfg = self.robot_cfg.mit_v15
+                    fc_cal = np.maximum(
+                        np.asarray(getattr(mit_cfg, "dynamics_coulomb_nm", [0.0] * 6)[:6], dtype=np.float64),
+                        0.0,
+                    )
+                    fc_cal = np.where(np.isfinite(fc_cal), fc_cal, 0.0)
+                    coulomb_cal = bool(np.any(fc_cal > 1e-5))
+                    if self.cart_imp.config.submode == "impedance":
+                        fc_eff = fc_cal if coulomb_cal else IMPEDANCE_NOMINAL_COULOMB_NM
+                        raw_scale = self.cart_imp.config.fric_assist_scale
+                        fric_scale = min(
+                            max(0.0, float(0.40 if raw_scale is None else raw_scale)),
+                            HARD_MAX_FRIC_ASSIST_SCALE,
+                        )
+                        tau_fric = np.zeros(6, dtype=np.float64)
+                        if fric_scale > 1e-6:
+                            v_dead = 0.12
+                            v_span = 0.18
+                            dq_arr = np.where(np.isfinite(fb.dq_act), fb.dq_act, 0.0)
+                            for i in range(6):
+                                adq = abs(float(dq_arr[i]))
+                                if adq > v_dead:
+                                    tau_fric[i] = math.copysign(
+                                        fric_scale * float(fc_eff[i]) * math.tanh((adq - v_dead) / v_span),
+                                        float(dq_arr[i]),
+                                    )
+                            tau_fric = np.clip(tau_fric, -0.55, 0.55)
+                    elif self.cart_imp.config.fric_assist_scale is not None:
+                        fric_scale = min(
+                            max(0.0, float(self.cart_imp.config.fric_assist_scale)),
+                            HARD_MAX_FRIC_ASSIST_SCALE,
+                        )
+                        if fric_scale > 1e-6 and coulomb_cal:
+                            v0 = max(0.02, float(getattr(mit_cfg, "free_teach_fric_v0_rad_s", 0.10)))
+                            dq_arr = np.where(np.isfinite(fb.dq_act), fb.dq_act, 0.0)
+                            tau_fric = fric_scale * fc_cal * np.tanh(dq_arr / v0)
+                            tau_fric[0] = 0.0
+                            tau_fric = np.clip(tau_fric, -1.0, 1.0)
+                        else:
+                            tau_fric = np.zeros(6, dtype=np.float64)
+                    else:
+                        tau_fric = self.dyn.compute_free_teach_friction_assist(fb.dq_act, mit_cfg)
+
+                    tau_imp, kd_imp, tel_imp = self.cart_imp.compute_step(
+                        fb.q_act,
+                        fb.dq_act,
+                        tau_ff,
+                        tau_fric_assist=tau_fric,
+                        ws_min_m=self.shield.ws_min,
+                        ws_max_m=self.shield.ws_max,
+                        ws_max_radius_m=float(self.robot_cfg.safety_shield.workspace_max_radius_m),
+                        table_z_m=float(self.robot_cfg.safety_shield.table_z_m),
+                        q_min=self.dyn.q_min,
+                        q_max=self.dyn.q_max,
+                        dt_s=dt_s,
+                    )
+                    for i in range(6):
+                        abs_dq = abs(float(fb.dq_act[i]))
+                        if abs_dq > IMPEDANCE_VISCOUS_START_RAD_S:
+                            excess = abs_dq - IMPEDANCE_VISCOUS_START_RAD_S
+                            kd_extra = min(8.0, 5.0 * excess) if i < 3 else min(2.0, 1.5 * excess)
+                            kd_imp[i] = float(kd_imp[i]) + kd_extra
+                    tel_imp.kd_motor = [round(float(x), 4) for x in kd_imp]
+                    self._imp_perf_pos_err_max_mm = max(
+                        self._imp_perf_pos_err_max_mm, float(tel_imp.pos_err_norm_m) * 1000.0
+                    )
+                    self._imp_perf_rot_err_max_deg = max(
+                        self._imp_perf_rot_err_max_deg, math.degrees(float(tel_imp.rot_err_norm_rad))
+                    )
+                    self._imp_perf_f_max_n = max(self._imp_perf_f_max_n, float(np.linalg.norm(tel_imp.f_cart_n)))
+                    self._imp_perf_m_max_nm = max(self._imp_perf_m_max_nm, float(np.linalg.norm(tel_imp.m_cart_nm)))
+                    self._imp_perf_dq_max_rad_s = max(
+                        self._imp_perf_dq_max_rad_s, float(np.max(np.abs(fb.dq_act[:6])))
+                    )
+                    self._imp_perf_tau_max_nm = max(
+                        self._imp_perf_tau_max_nm, float(np.max(np.abs(tau_imp[:6])))
+                    )
+                    if tel_imp.saturated:
+                        self._imp_perf_sat_ticks += 1
+                    kp = np.zeros(6, dtype=np.float64)
+                    kd = kd_imp
+                    q_send = fb.q_act.copy()
+                    dq_send[:] = 0.0
+                    tau_ff = tau_imp
+                    self._q_cmd = fb.q_act.copy()
+                    self.gain_sched.sync_current(kp, kd)
+            elif mode == ControlMode.TCP_PIVOT:
+                if verdict.latched:
+                    with self._state_lock:
+                        self._lease = LeaseInfo(robot_id=self.robot_id)
+                        self._mode = ControlMode.HOLD_GRAVITY
+                        mode = ControlMode.HOLD_GRAVITY
+                        self._q_cmd = fb.q_act.copy()
+                        self._dq_prev_send[:] = 0.0
+                        self._pivot_last_guard_reason = f"m6_latched:{verdict.reason}"
+                        self.tcp_pivot.reset()
+                    q_send = self._q_cmd.copy()
+                    dq_send[:] = 0.0
+                else:
+                    piv_res = self.tcp_pivot.compute_step(
+                        fb.q_act,
+                        fb.dq_act,
+                        fb.tau_act,
+                        float(fb.gripper_deg),
+                        kp_base=kp,
+                        kd_base=kd,
+                        ws_min_m=self.shield.ws_min,
+                        ws_max_m=self.shield.ws_max,
+                        ws_max_radius_m=float(self.robot_cfg.safety_shield.workspace_max_radius_m),
+                        table_z_m=float(self.robot_cfg.safety_shield.table_z_m),
+                        table_clearance_m=float(self.robot_cfg.safety_shield.table_clearance_m),
+                        thermal_scale=verdict.thermal_speed_scale,
+                        dt_s=dt_s,
+                        now_mono=now_mono,
+                    )
+                    if piv_res.guard_reason:
+                        self._pivot_last_guard_reason = piv_res.guard_reason
+                    q_send = piv_res.q_send
+                    dq_send = piv_res.dq_send
+                    kp = piv_res.kp
+                    kd = piv_res.kd
+                    self._q_cmd = piv_res.q_cmd_kin.copy()
+                    self._gripper_cmd_deg = self.ee_adapter.clamp_command(piv_res.gripper_cmd_deg)
+                    self.gain_sched.sync_current(kp, kd)
+
+                    raw_ddq = (dq_send - self._dq_prev_send) / max(dt_s, 1e-3)
+                    alpha_ddq = dt_s / (0.025 + dt_s)
+                    self._ddq_des_filt = np.clip(
+                        self._ddq_des_filt + alpha_ddq * (raw_ddq - self._ddq_des_filt),
+                        -6.0,
+                        6.0,
+                    )
+                    self._dq_prev_send = dq_send.copy()
+                    piv_cfg = self.tcp_pivot.config
+                    if piv_cfg.dyn_ff_enable and float(piv_cfg.dyn_ff_scale) > 1e-6:
+                        dyn_cfg = self.robot_cfg.mit_v15.model_copy(
+                            update={
+                                "traj_dyn_ff_enable": True,
+                                "traj_dyn_ff_scale": min(1.0, float(piv_cfg.dyn_ff_scale)),
+                            }
+                        )
+                        tau_ff = tau_ff + self.dyn.compute_traj_dynamic_ff(
+                            fb.q_act, dq_send, self._ddq_des_filt, dyn_cfg
+                        )
+
+                    tel_p = piv_res.telemetry
+                    act_mm = float(tel_p.actual_pos_err_norm_m) * 1000.0
+                    cmd_mm = float(tel_p.cmd_pos_err_norm_m) * 1000.0
+                    self._pivot_perf_act_err_max_mm = max(self._pivot_perf_act_err_max_mm, act_mm)
+                    self._pivot_perf_cmd_err_max_mm = max(self._pivot_perf_cmd_err_max_mm, cmd_mm)
+                    self._pivot_perf_act_err_samples.append(act_mm)
+                    self._pivot_perf_vel_scale_min = min(self._pivot_perf_vel_scale_min, float(tel_p.vel_scale))
+                    self._pivot_perf_dq_max_rad_s = max(
+                        self._pivot_perf_dq_max_rad_s, float(np.max(np.abs(fb.dq_act[:6])))
+                    )
+                    self._pivot_perf_tau_max_nm = max(
+                        self._pivot_perf_tau_max_nm, float(np.max(np.abs(fb.tau_act[:6])))
+                    )
+                    if tel_p.saturated:
+                        self._pivot_perf_sat_ticks += 1
+
+                    if piv_res.finished_stop:
+                        with self._state_lock:
+                            self._lease = LeaseInfo(robot_id=self.robot_id)
+                            self._mode = ControlMode.HOLD_GRAVITY
+                            mode = ControlMode.HOLD_GRAVITY
+                            self._q_cmd = piv_res.q_cmd_kin.copy()
+                            self._dq_prev_send[:] = 0.0
+                            self.tcp_pivot.reset()
+                        dq_send[:] = 0.0
+                        log_hub_event(
+                            "rt_daemon",
+                            "tcp_pivot_stop_settled",
+                            level="INFO",
+                            summary=f"TCP_PIVOT returned to anchor and entered HOLD_GRAVITY (act_err_max={tel_p.actual_err_max_mm:.2f}mm, p95={tel_p.actual_err_p95_mm:.2f}mm)",
+                            data={
+                                "actual_err_max_mm": tel_p.actual_err_max_mm,
+                                "actual_err_p95_mm": tel_p.actual_err_p95_mm,
+                                "cmd_err_max_mm": tel_p.cmd_err_max_mm,
+                                "trace_file": tel_p.trace_file,
+                            },
+                        )
+            elif mode == ControlMode.GMO_OSC and cmd_valid and shm_cmd is not None:
+                ws_lo = np.array(
+                    [
+                        self.shield.ws_min[0],
+                        self.shield.ws_min[1],
+                        max(self.shield.ws_min[2], self.robot_cfg.safety_shield.table_z_m + 0.002),
+                    ],
+                    dtype=np.float64,
+                )
+                tau_osc = self.osc.compute_torque(
+                    fb.q_act,
+                    fb.dq_act,
+                    np.asarray(shm_cmd.tcp_pos_des_m, dtype=np.float64),
+                    stiffness_xyz=shm_cmd.osc_stiffness_xyz,
+                    force_ff_xyz=shm_cmd.osc_force_des_n,
+                    q_null_ref=osc_q_null_ref,
+                    ws_min_m=ws_lo,
+                    ws_max_m=self.shield.ws_max,
+                    q_min=self.shield.q_min,
+                    q_max=self.shield.q_max,
+                    dt_s=dt_s,
+                )
+                kp = np.zeros(6)
+                kd = np.array([1.2, 1.5, 1.5, 0.8, 0.8, 0.6], dtype=np.float64)
+                q_send = fb.q_act.copy()
+                self._q_cmd = fb.q_act.copy()
+                tau_ff = tau_osc
+                self._gripper_cmd_deg = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                self.gain_sched.sync_current(kp, kd)
+            elif mode == ControlMode.TELEOP_STREAM and cmd_valid and shm_cmd is not None:
+                t_res = self.teleop_guard.step(
+                    q_des_raw=np.asarray(shm_cmd.q_des_rad, dtype=np.float64),
+                    armed_req=shm_cmd.armed,
+                    q_cmd=self._q_cmd,
+                    q_act=fb.q_act,
+                    tcp_pos=tcp_pos,
+                    dt_s=dt_s,
+                    cmd_age_s=max(0.0, now_mono - self._last_cmd_rx_mono),
+                    max_speed_deg_s=math.degrees(shm_cmd.max_speed_rad_s),
+                    supervisor_latched=verdict.latched,
+                    thermal_scale=verdict.thermal_speed_scale,
+                    jacobian_6x6=J,
+                )
+                if t_res.trigger_return_home and self._lease.holder == "digital_twin_v15":
+                    self.trigger_estop("v15:" + t_res.reason)
+                elif t_res.trigger_return_home:
+                    self._ddq_des_filt[:] = 0.0
+                    self.request_safe_home(disable_on_done=False)
+                else:
+                    self._q_cmd = t_res.q_cmd_next
+                    q_send = t_res.q_cmd_next
+                    dq_send = t_res.dq_cmd_safe * 0.85
+                    if t_res.armed:
+                        raw_ddq = (dq_send - self._dq_prev_send) / max(dt_s, 1e-3)
+                        alpha_ddq = dt_s / (0.025 + dt_s)
+                        self._ddq_des_filt = np.clip(
+                            self._ddq_des_filt + alpha_ddq * (raw_ddq - self._ddq_des_filt),
+                            -6.0,
+                            6.0,
+                        )
+                        self._dq_prev_send = dq_send.copy()
+                        if self.robot_cfg.mit_v15.traj_dyn_ff_enable:
+                            tau_ff = tau_ff + self.dyn.compute_traj_dynamic_ff(
+                                fb.q_act, dq_send, self._ddq_des_filt, self.robot_cfg.mit_v15
+                            )
+                    else:
+                        self._ddq_des_filt[:] = 0.0
+                        self._dq_prev_send[:] = 0.0
+                    if t_res.armed:
+                        target_grip = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                        if self.tactile_guard.require_verified and target_grip < grip_before:
+                            if shm_cmd.tactile_guard_enabled and v13.ready(tactile_frame):
+                                self.tactile_guard.set_tier("L4_standard")
+                                dec = self.tactile_guard.step(tactile_frame, grip_before)
+                                self._gripper_cmd_deg = max(target_grip, dec.gripper_deg_cmd)
+                        else:
+                            self._gripper_cmd_deg = target_grip
+            elif mode == ControlMode.VISUAL_SERVO and cmd_valid and shm_cmd is not None:
+                # VISUAL_SERVO (v14): L2 runs its own 4-layer PBVS+SafetyShield on link6;
+                # L0 enforces unbypassable hard wall, table floor, joint limits, HARD_MAX_JOINT_SPEED,
+                # and true 200 Hz P1+FOH backward interpolation without double-shielding or 50 Hz chopping.
+                q_des = np.asarray(shm_cmd.q_des_rad, dtype=np.float64)
+                dq_nom = np.asarray(shm_cmd.dq_des_rad_s, dtype=np.float64)
+                if not np.all(np.isfinite(q_des)) or not np.all(np.isfinite(dq_nom)):
+                    q_send = self._q_cmd.copy()
+                    dq_send[:] = 0.0
+                    self._dq_prev_send[:] = 0.0
+                else:
+                    link6_p = self.dyn.link6_pos(self._q_cmd)
+                    m_hw = float(self.shield.cfg.hard_wall_margin_m)
+                    in_exempt = self.shield._in_grasp_exempt_cylinder(tcp_pos, shm_cmd.exempt_grasp_center_m)
+                    z_floor_hw = (
+                        float(self.shield.cfg.table_z_m)
+                        if in_exempt
+                        else float(self.shield.ws_min[2])
+                    )
+                    lo_hw = np.array(
+                        [
+                            min(-0.10, float(self.shield.ws_min[0])) - m_hw,
+                            float(self.shield.ws_min[1]) - m_hw,
+                            z_floor_hw - m_hw,
+                        ],
+                        dtype=np.float64,
+                    )
+                    hi_hw = self.shield.ws_max + m_hw
+                    r_link6 = float(math.hypot(float(link6_p[0]), float(link6_p[1])))
+                    hard_breach = bool(
+                        not np.all(np.isfinite(link6_p))
+                        or np.any(link6_p < lo_hw)
+                        or np.any(link6_p > hi_hw)
+                        or r_link6 > float(self.shield.cfg.workspace_max_radius_m) + m_hw
+                    )
+                    if hard_breach:
+                        self.request_safe_home(disable_on_done=False)
+                    else:
+                        q_lo_eff = np.minimum(self.shield.q_min, self._q_cmd)
+                        q_hi_eff = np.maximum(self.shield.q_max, self._q_cmd)
+                        q_des_safe = np.clip(q_des, q_lo_eff, q_hi_eff)
+
+                        t_scale = float(np.clip(verdict.thermal_speed_scale, 0.20, 1.0))
+                        req_cap = max(0.05, float(shm_cmd.max_speed_rad_s))
+                        v_cap = np.minimum(HARD_MAX_JOINT_SPEED, req_cap) * t_scale
+
+                        dq_des_safe = np.clip(dq_nom, -v_cap, v_cap)
+                        outward_lo = (self._q_cmd <= self.shield.q_min + 0.005) & (dq_des_safe < 0.0)
+                        outward_hi = (self._q_cmd >= self.shield.q_max - 0.005) & (dq_des_safe > 0.0)
+                        dq_des_safe = np.where(outward_lo | outward_hi, 0.0, dq_des_safe)
+
+                        if shm_cmd.cbf_enabled and self.cbf.enabled:
+                            tcp_pos_cmd, _, J_cmd = self.dyn.fk_and_jacobian(self._q_cmd)
+                            cbf_res = self.cbf.filter_velocity(
+                                dq_des_safe,
+                                tcp_pos_cmd,
+                                J_cmd,
+                                obstacles,
+                                exempt_center_m=shm_cmd.exempt_grasp_center_m,
+                                exempt_radius_m=float(self.robot_cfg.safety_shield.exempt_radius_m),
+                            )
+                            dq_des_safe = np.clip(cbf_res.dq_safe, -v_cap, v_cap)
+                            if cbf_res.active:
+                                q_des_safe = np.clip(self._q_cmd + dq_des_safe * dt_s, q_lo_eff, q_hi_eff)
+
+                        z_floor_soft = (
+                            float(self.robot_cfg.safety_shield.table_z_m) + 0.002
+                            if in_exempt
+                            else max(
+                                float(self.shield.ws_min[2]),
+                                float(self.robot_cfg.safety_shield.table_z_m)
+                                + float(self.robot_cfg.safety_shield.table_clearance_m),
+                            )
+                        )
+                        if float(tcp_pos[2]) <= z_floor_soft:
+                            vz = float(J[2, :] @ dq_des_safe)
+                            if vz < -1e-4:
+                                jz = J[2, :]
+                                denom = float(np.dot(jz, jz)) + 1e-6
+                                dq_des_safe = dq_des_safe - (vz / denom) * jz
+                                dq_des_safe = np.clip(dq_des_safe, -v_cap, v_cap)
+                            dz_cmd = float(J[2, :] @ (q_des_safe - self._q_cmd))
+                            if dz_cmd < -1e-4:
+                                q_des_safe = np.clip(self._q_cmd + dq_des_safe * dt_s, q_lo_eff, q_hi_eff)
+
+                        elapsed = max(0.0, now_mono - self._last_cmd_rx_mono)
+                        q_next_p1 = np.zeros(6, dtype=np.float64)
+                        dq_next_p1 = np.zeros(6, dtype=np.float64)
+                        for i in range(6):
+                            qi, dqi, _ = compute_p1_mit_step(
+                                float(q_des_safe[i]),
+                                float(self._q_cmd[i]),
+                                float(dq_des_safe[i]),
+                                float(self._dq_prev_send[i]),
+                                max_speed=float(v_cap[i]),
+                                period=dt_s,
+                                elapsed=elapsed,
+                                vel_ff_enable=self.robot_cfg.mit_v15.vel_ff_enable,
+                                vel_ff_scale=self.robot_cfg.mit_v15.vel_ff_scale[i],
+                                foh_enable=self.robot_cfg.mit_v15.foh_interp_enable,
+                                foh_upper_dt_s=self.robot_cfg.mit_v15.foh_upper_dt_s,
+                                watchdog_s=self.robot_cfg.mit_v15.vel_ff_watchdog_s,
+                                watchdog_tau_s=self.robot_cfg.mit_v15.vel_ff_watchdog_tau_s,
+                                lpf_tau_s=self.robot_cfg.mit_v15.vel_ff_lpf_tau_s,
+                                mit_vel_mode=True,
+                            )
+                            q_next_p1[i] = qi
+                            dq_next_p1[i] = dqi
+                        self._q_cmd = q_next_p1
+                        self._dq_prev_send = dq_next_p1
+                        q_send = q_next_p1
+                        dq_send = dq_next_p1
+
+                        if shm_cmd.tactile_guard_enabled or tactile_active:
+                            if shm_cmd.tactile_force_tier:
+                                try:
+                                    self.tactile_guard.set_tier(shm_cmd.tactile_force_tier)
+                                except ValueError:
+                                    pass
+                            if tactile_frame is not None:
+                                dec = self.tactile_guard.step(tactile_frame, self._gripper_cmd_deg)
+                                self._gripper_cmd_deg = self.ee_adapter.clamp_command(dec.gripper_deg_cmd)
+                        else:
+                            self._gripper_cmd_deg = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+            elif (
+                mode in (ControlMode.TRAJ_TRACK, ControlMode.POLICY_STREAM)
+                and cmd_valid
+                and shm_cmd is not None
+            ):
+                # TRAJ_TRACK / VISUAL_SERVO / POLICY_STREAM: CBF-QP + Layer 4 SafetyShield + P1 MIT step
+                tcp_pos_cmd, _, J_cmd = self.dyn.fk_and_jacobian(self._q_cmd)
+                q_des = np.asarray(shm_cmd.q_des_rad, dtype=np.float64)
+                dq_nom = np.asarray(shm_cmd.dq_des_rad_s, dtype=np.float64)
+                if float(np.linalg.norm(dq_nom)) < 1e-6:
+                    dq_nom = (q_des - self._q_cmd) / max(dt_s, 1e-3)
+                if shm_cmd.cbf_enabled and self.cbf.enabled:
+                    cbf_res = self.cbf.filter_velocity(
+                        dq_nom,
+                        tcp_pos_cmd,
+                        J_cmd,
+                        obstacles,
+                        exempt_center_m=shm_cmd.exempt_grasp_center_m,
+                        exempt_radius_m=float(self.robot_cfg.safety_shield.exempt_radius_m),
+                    )
+                    dq_nom = cbf_res.dq_safe
+
+                twist = J_cmd @ dq_nom
+                ctrl_cmd = ControlCommand(
+                    v_tcp_world=twist[:3],
+                    w_tcp_world=twist[3:],
+                    dq_des=dq_nom,
+                    tcp_pos_cmd=tcp_pos_cmd,
+                    jacobian_cmd=J_cmd,
+                    exempt_grasp_center_m=shm_cmd.exempt_grasp_center_m,
+                )
+                sh_res = self.shield.filter(
+                    ctrl_cmd,
+                    self._q_cmd,
+                    dt_s,
+                    supervisor_latched=verdict.latched,
+                    supervisor_reason=verdict.reason,
+                    thermal_speed_scale=verdict.thermal_speed_scale,
+                    max_joint_speed_cap=min(shm_cmd.max_speed_rad_s, 1.5),
+                )
+                if sh_res.trigger_return_home:
+                    self._ddq_des_filt[:] = 0.0
+                    self.request_safe_home(disable_on_done=False)
+                else:
+                    elapsed = max(0.0, now_mono - self._last_cmd_rx_mono)
+                    q_next_p1 = np.zeros(6, dtype=np.float64)
+                    dq_next_p1 = np.zeros(6, dtype=np.float64)
+                    # Note: sh_res.q_cmd_next is already a 1-tick (dt_s) shielded step, so disable
+                    # backward FOH extrapolation on it to prevent opposite-sign 50 Hz sawtooth reversal!
+                    for i in range(6):
+                        qi, dqi, _ = compute_p1_mit_step(
+                            float(sh_res.q_cmd_next[i]),
+                            float(self._q_cmd[i]),
+                            float(sh_res.dq_ff_safe[i]),
+                            float(self._dq_prev_send[i]),
+                            max_speed=min(float(shm_cmd.max_speed_rad_s), 1.5),
+                            period=dt_s,
+                            elapsed=elapsed,
+                            vel_ff_enable=self.robot_cfg.mit_v15.vel_ff_enable,
+                            vel_ff_scale=self.robot_cfg.mit_v15.vel_ff_scale[i],
+                            foh_enable=False,
+                            foh_upper_dt_s=self.robot_cfg.mit_v15.foh_upper_dt_s,
+                            watchdog_s=self.robot_cfg.mit_v15.vel_ff_watchdog_s,
+                            watchdog_tau_s=self.robot_cfg.mit_v15.vel_ff_watchdog_tau_s,
+                            lpf_tau_s=self.robot_cfg.mit_v15.vel_ff_lpf_tau_s,
+                            mit_vel_mode=True,
+                        )
+                        q_next_p1[i] = qi
+                        dq_next_p1[i] = dqi
+                    dq_prev_cmd = self._dq_prev_send.copy()
+                    raw_ddq = (dq_next_p1 - dq_prev_cmd) / max(dt_s, 1e-3)
+                    alpha_ddq = dt_s / (0.025 + dt_s)
+                    self._ddq_des_filt = np.clip(
+                        self._ddq_des_filt + alpha_ddq * (raw_ddq - self._ddq_des_filt),
+                        -6.0,
+                        6.0,
+                    )
+                    if mode == ControlMode.TRAJ_TRACK and self.robot_cfg.mit_v15.traj_dyn_ff_enable:
+                        tau_ff = tau_ff + self.dyn.compute_traj_dynamic_ff(
+                            fb.q_act, dq_next_p1, self._ddq_des_filt, self.robot_cfg.mit_v15
+                        )
+                    self._q_cmd = q_next_p1
+                    self._dq_prev_send = dq_next_p1
+                    q_send = q_next_p1
+                    dq_send = dq_next_p1
+                    if shm_cmd.tactile_guard_enabled or tactile_active:
+                        if shm_cmd.tactile_force_tier:
+                            try:
+                                self.tactile_guard.set_tier(shm_cmd.tactile_force_tier)
+                            except ValueError:
+                                pass
+                        if tactile_frame is not None:
+                            dec = self.tactile_guard.step(tactile_frame, self._gripper_cmd_deg)
+                            self._gripper_cmd_deg = self.ee_adapter.clamp_command(dec.gripper_deg_cmd)
+                    else:
+                        self._gripper_cmd_deg = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+
+            # Send MIT frame ONLY if motors are still enabled (SAFE_HOMING may have just disabled them!)
+            if self.backend.enabled:
+                gripper_mit: tuple[float, float, float, float, float] | None = None
+                with self._state_lock:
+                    if (
+                        not estop
+                        and self.gripper_force.is_active
+                        and mode not in (
+                            ControlMode.SAFE_HOMING,
+                            ControlMode.ESTOP_LATCHED,
+                            ControlMode.FREE_TEACH,
+                            ControlMode.CARTESIAN_IMPEDANCE,
+                        )
+                    ):
+                        gripper_mit = self.gripper_force.tick(
+                            math.radians(float(fb.gripper_deg)),
+                            float(getattr(fb, "gripper_vel_rad_s", 0.0)),
+                            float(fb.gripper_torque_nm),
+                            now_mono,
+                        )
+                        if gripper_mit is not None and gripper_mit[2] > 0.0:
+                            self._gripper_cmd_deg = self.ee_adapter.clamp_command(math.degrees(gripper_mit[0]))
+                # Last gate, common to all modes including streaming, torque-only and homing.
+                fault = self._observe_wall(fb, q_send, dq_send, dt_s)
+                if not (np.isfinite(tau_ff).all() and np.isfinite(kp).all() and np.isfinite(kd).all()
+                        and np.isfinite(self._gripper_cmd_deg)
+                        and (gripper_mit is None or np.isfinite(gripper_mit).all())):
+                    fault = "nonfinite_mit"
+                if self.tactile_guard.require_verified and not self._estop_latched:
+                    closing = cmd_valid and shm_cmd.tactile_guard_enabled
+                    tier = self._v13_held or self.tactile_guard.active_tier
+                    spec = v13.LEVELS[tier]
+                    opening = (cmd_valid and not closing and
+                               self._gripper_cmd_deg > grip_before + .01 and
+                               self._gripper_cmd_deg > float(fb.gripper_deg) + 1.)
+                    if opening:
+                        self._v13_held = ""
+                    elif self._v13_held:
+                        if not v13.safe_contact(tactile_frame, tier):
+                            fault = fault or "v13_contact_lost"
+                        self._gripper_cmd_deg = grip_before
+                    elif closing:
+                        if (not v13.ready(tactile_frame) or tactile_frame.slip_detected
+                                or tactile_frame.peak_cell_adc >= spec["effective"][1]
+                                or tactile_frame.total_force_adc >= spec["effective"][2]
+                                or shm_cmd.tactile_force_tier not in v13.LEVELS):
+                            fault = fault or "v13_tactile_fault"
+                        elif (min(tactile_frame.left_force_adc, tactile_frame.right_force_adc) <= 0
+                              and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) >= spec["touch"]):
+                            fault = fault or "v13_asymmetric"
+                        elif tactile_frame.total_force_adc >= .85 * spec["effective"][0]:
+                            if not v13.safe_contact(tactile_frame, tier):
+                                fault = fault or "v13_asymmetric"
+                            else:
+                                self._v13_held = tier
+                    elif self._gripper_cmd_deg < grip_before - .01:
+                        # Never allow an unguarded closing step to bypass SEN0705.
+                        self._gripper_cmd_deg = grip_before
+                    if closing or self._v13_held:
+                        m7 = self.robot_cfg.motors[6]
+                        kp7 = m7.kp * spec["kp"]
+                        max_delta = math.degrees(spec["torque"] / max(kp7, .001))
+                        self._gripper_cmd_deg = max(self._gripper_cmd_deg, fb.gripper_deg-max_delta)
+                        gripper_mit = (math.radians(self._gripper_cmd_deg), 0., kp7, m7.kd, 0.)
+                trigger = fault if not self._estop_latched else ""
+                if verdict.latched and not self._motion_fault_recorded:
+                    trigger = verdict.reason
+                self._motion_fault_recorded = verdict.latched
+                self._record_motion(fb, q_send, dq_send, tau_ff, mode, trigger)
+                if fault and not self._estop_latched:
+                    self.trigger_estop(fault)
+                if self._estop_latched or fault:
+                    # No inherited impedance/pivot torques or queued gripper close.
+                    mode = ControlMode.ESTOP_LATCHED
+                    gripper_mit = None
+                    self.gripper_force.release()
+                    if fault:
+                        self._q_cmd = fb.q_act.copy()
+                        self._gripper_cmd_deg = float(fb.gripper_deg)
+                    q_send = self._q_cmd.copy()
+                    dq_send = np.zeros(6)
+                    kp = np.array([60., 60., 60., 25., 20., 15.])
+                    kd = np.array([18.,18.,18.,5.,5.,5.])
+                    tau_ff = self.dyn.compute_p3_gravity_tau(fb.q_act, dt_s, self.robot_cfg.mit_v15)
+                elif self._guarded and self._wall_status[2] is not None and self._wall_status[2] < self.right_wall.margin + .035:
+                    # Scale position increments & velocity and damp compliant modes in the approach band.
+                    ratio = (self._wall_status[2] - self.right_wall.margin) / .035
+                    q_send = fb.q_act + ratio*(q_send-fb.q_act)
+                    self._q_cmd = q_send.copy()
+                    dq_send = ratio*dq_send
+                    kd = np.maximum(kd, (1.-ratio)*np.array([18.,18.,18.,5.,5.,5.]))
+                    tau_ff = ratio*tau_ff + (1.-ratio)*gravity_only
+                if (self._guarded and not self._estop_latched and not self._lease.lease_id
+                        and self._mode == ControlMode.HOLD_GRAVITY and self._trim_probe is None
+                        and np.max(np.abs(fb.dq_act)) <= .03 and not fault):
+                    self._set_scope(MotionSafetyScope.NORMAL)
+                kd_eff = np.minimum(
+                    np.maximum(kd, 0.0),
+                    np.array([HARD_RS06_KD_RANGE[1]] * 3 + [HARD_RS00_KD_RANGE[1]] * 3, dtype=np.float64),
+                )
+                tau_peak = np.asarray(HARD_MOTOR_PEAK_TAU_NM, dtype=np.float64)
+                tau_cmd_sent = np.clip(
+                    kp * (q_send - fb.q_act) + kd_eff * (dq_send - fb.dq_act) + tau_ff,
+                    -tau_peak,
+                    tau_peak,
+                )
+                tau_ff_sent = tau_ff.copy()
+                if gripper_mit is not None:
+                    ok = self.backend.send_mit(
+                        q_send, dq_send, kp, kd, tau_ff, self._gripper_cmd_deg, gripper_mit=gripper_mit
+                    )
+                else:
+                    ok = self.backend.send_mit(q_send, dq_send, kp, kd, tau_ff, self._gripper_cmd_deg)
+                if ok:
+                    self.can_monitor.record_success()
+                elif self._lease.holder == "digital_twin_v15":
+                    self.can_monitor.record_failure()
+                    self.trigger_estop("v15:can_write_failed")
+                else:
+                    if self.can_monitor.record_failure():
+                        if self.robot_cfg.mit_v15.can_fault_action == "return_to_zero":
+                            if not self._can_fault_homing_triggered and mode != ControlMode.SAFE_HOMING and not self._estop_latched:
+                                self._can_fault_homing_triggered = True
+                                self.request_safe_home(disable_on_done=True)
+                        else:
+                            self.backend.disable(force=True)
+                            self.trigger_estop("can_fault_emergency")
+
+        # Publish telemetry snapshot to POSIX SHM
+        self._state_seq += 1
+        state = JointState(
+            robot_id=self.robot_id,
+            arm_group=self.robot_cfg.arm_group,
+            q_act_rad=fb.q_act.tolist(),
+            q_cmd_rad=self._q_cmd.tolist(),
+            dq_act_rad_s=fb.dq_act.tolist(),
+            tau_act_nm=fb.tau_act.tolist(),
+            tau_cmd_nm=tau_cmd_sent.tolist(),
+            tau_ff_nm=tau_ff_sent.tolist(),
+            tau_ext_gmo_nm=tau_ext_gmo.tolist(),
+            t_mos_c=fb.t_mos_c.tolist(),
+            tcp_pos_m=(float(tcp_pos[0]), float(tcp_pos[1]), float(tcp_pos[2])),
+            tcp_quat_wxyz=_rot_to_quat_wxyz(tcp_rot),
+            gripper_deg=float(fb.gripper_deg),
+            gripper_torque_nm=float(fb.gripper_torque_nm),
+            active_mode=self._mode,
+            motors_enabled=self.backend.enabled,
+            m6_fault_latched=verdict.latched,
+            estop_latched=self._estop_latched,
+            thermal_speed_scale=float(verdict.thermal_speed_scale),
+            seq=self._state_seq,
+            monotonic_ns=time.monotonic_ns(),
+        )
+        self._last_state = state
+        if self.shm_state is not None:
+            self.shm_state.write(state)
+
+    def _control_loop(self) -> None:
+        period = 1.0 / float(self.robot_cfg.control_hz)
+        next_t = time.perf_counter()
+        last_t = time.monotonic()
+        while not self._stop_evt.is_set():
+            t_work0 = time.perf_counter()
+            now = time.monotonic()
+            dt = max(1e-4, min(0.05, now - last_t))
+            last_t = now
+            with self._model_lock:
+                try:
+                    self._control_step(dt)
+                except Exception as exc:
+                    # Latch before attempting any additional I/O. Never resume the old lease.
+                    if not self._estop_latched:
+                        try:
+                            self.trigger_estop("control_step_failed")
+                        except Exception:
+                            self._mode = ControlMode.ESTOP_LATCHED
+                        log_hub_event("rt_daemon", "control_step_failed", level="ERROR", summary=str(exc), exc=exc)
+            step_ms = (time.perf_counter() - t_work0) * 1000.0
+            self._perf_step_ms.append(step_ms)
+            self._perf_ticks += 1
+            if (now - self._perf_last_log_mono) >= 10.0:
+                elapsed_perf = max(1e-3, now - self._perf_last_log_mono)
+                with self._state_lock:
+                    cur_mode = self._mode
+                    motors_on = self.backend.enabled
+                if motors_on and cur_mode in (
+                    ControlMode.VISUAL_SERVO,
+                    ControlMode.TELEOP_STREAM,
+                    ControlMode.TRAJ_TRACK,
+                    ControlMode.GMO_OSC,
+                    ControlMode.POLICY_STREAM,
+                    ControlMode.CARTESIAN_IMPEDANCE,
+                    ControlMode.TCP_PIVOT,
+                ):
+                    samples = list(self._perf_step_ms)
+                    p99_ms = float(np.percentile(samples, 99)) if samples else step_ms
+                    st_snap = self._last_state
+                    err_deg = float(
+                        np.max(
+                            np.abs(
+                                np.rad2deg(
+                                    np.asarray(st_snap.q_cmd_rad, dtype=np.float64)
+                                    - np.asarray(st_snap.q_act_rad, dtype=np.float64)
+                                )
+                            )
+                        )
+                    )
+                    hz_actual = self._perf_ticks / elapsed_perf
+                    dq_send_max = float(np.max(np.abs(self._dq_prev_send)))
+                    t_mos_max_c = float(max(st_snap.t_mos_c)) if st_snap.t_mos_c else 25.0
+                    perf_summary = (
+                        f"RT {cur_mode.name}: {hz_actual:.1f} Hz, "
+                        f"step_p99={p99_ms:.2f}ms, dq_send_max={dq_send_max:.2f} rad/s, "
+                        f"track_err={err_deg:.2f} deg"
+                    )
+                    perf_data: dict[str, Any] = {
+                        "ctrl_hz_actual": round(hz_actual, 1),
+                        "step_p99_ms": round(p99_ms, 2),
+                        "mode": cur_mode.name,
+                        "dq_send_max": round(dq_send_max, 3),
+                        "track_err_max_deg": round(err_deg, 2),
+                        "t_mos_max_c": round(t_mos_max_c, 1),
+                        "can_fail_total": int(self.can_monitor.total_failures),
+                    }
+                    if cur_mode == ControlMode.CARTESIAN_IMPEDANCE:
+                        with self._state_lock:
+                            imp_cfg = self.cart_imp.config
+                            imp_tel = self.cart_imp.last_telemetry
+                            pos_err_max_mm = self._imp_perf_pos_err_max_mm
+                            rot_err_max_deg = self._imp_perf_rot_err_max_deg
+                            f_max_n = self._imp_perf_f_max_n
+                            m_max_nm = self._imp_perf_m_max_nm
+                            dq_max_act = self._imp_perf_dq_max_rad_s
+                            tau_max_nm = self._imp_perf_tau_max_nm
+                            sat_ticks = self._imp_perf_sat_ticks
+                            self._reset_imp_perf_peaks()
+                        pos_err_cur_mm = float(imp_tel.pos_err_norm_m) * 1000.0
+                        rot_err_cur_deg = math.degrees(float(imp_tel.rot_err_norm_rad))
+                        q_err_max_deg = float(imp_tel.q_err_max_deg)
+                        f_int_norm_n = float(np.linalg.norm(imp_tel.f_int_n))
+                        tau_grav_trim_nm = [round(float(v), 3) for v in imp_tel.tau_grav_trim_nm]
+                        perf_summary = (
+                            f"RT CARTESIAN_IMPEDANCE ({imp_cfg.preset}/{imp_cfg.submode}): "
+                            f"{hz_actual:.1f} Hz, step_p99={p99_ms:.2f}ms, Kp={imp_cfg.k_pos_xyz[0]:.0f}, "
+                            f"zeta={imp_cfg.damping_ratio:.2f}, cur_err={pos_err_cur_mm:.1f}mm/{rot_err_cur_deg:.1f}deg(q={q_err_max_deg:.1f}deg), "
+                            f"F_int={f_int_norm_n:.1f}N, pos_err_max={pos_err_max_mm:.1f}mm, "
+                            f"F_max={f_max_n:.1f}N, dq_max={dq_max_act:.2f}rad/s, "
+                            f"tau_max={tau_max_nm:.2f}Nm, sat={sat_ticks}"
+                        )
+                        perf_data.update(
+                            {
+                                "preset": str(imp_cfg.preset),
+                                "submode": str(imp_cfg.submode),
+                                "k_pos_xyz": [round(float(v), 1) for v in imp_cfg.k_pos_xyz],
+                                "k_rot_rpy": [round(float(v), 2) for v in imp_cfg.k_rot_rpy],
+                                "damping_ratio": round(float(imp_cfg.damping_ratio), 3),
+                                "d_pos_eff": [round(float(v), 2) for v in imp_tel.d_pos_eff],
+                                "kd_motor_max": round(float(max(imp_tel.kd_motor)) if imp_tel.kd_motor else 0.0, 3),
+                                "pos_err_max_mm": round(pos_err_max_mm, 2),
+                                "rot_err_max_deg": round(rot_err_max_deg, 2),
+                                "pos_err_cur_mm": round(pos_err_cur_mm, 2),
+                                "pos_err_xyz_mm": [round(float(v) * 1000.0, 2) for v in imp_tel.pos_err_m],
+                                "rot_err_cur_deg": round(rot_err_cur_deg, 2),
+                                "q_err_max_deg": round(q_err_max_deg, 2),
+                                "f_int_norm_n": round(f_int_norm_n, 2),
+                                "tau_grav_trim_nm": tau_grav_trim_nm,
+                                "return_assist_scale": round(float(imp_cfg.return_assist_scale), 3),
+                                "f_cart_max_n": round(f_max_n, 2),
+                                "m_cart_max_nm": round(m_max_nm, 3),
+                                "dq_act_max_rad_s": round(dq_max_act, 3),
+                                "tau_imp_max_nm": round(tau_max_nm, 3),
+                                "saturated_ticks": int(sat_ticks),
+                            }
+                        )
+                    elif cur_mode == ControlMode.TCP_PIVOT:
+                        with self._state_lock:
+                            piv_cfg = self.tcp_pivot.config
+                            piv_tel = self.tcp_pivot.last_telemetry
+                            act_max = self._pivot_perf_act_err_max_mm
+                            cmd_max = self._pivot_perf_cmd_err_max_mm
+                            act_p95 = (
+                                float(np.percentile(np.asarray(self._pivot_perf_act_err_samples, dtype=np.float64), 95))
+                                if self._pivot_perf_act_err_samples
+                                else float(piv_tel.actual_pos_err_norm_m * 1000.0)
+                            )
+                            vel_s_min = self._pivot_perf_vel_scale_min
+                            dq_max_act = self._pivot_perf_dq_max_rad_s
+                            tau_max_nm = self._pivot_perf_tau_max_nm
+                            sat_ticks = self._pivot_perf_sat_ticks
+                            self._reset_pivot_perf_peaks()
+                        perf_summary = (
+                            f"RT TCP_PIVOT ({piv_cfg.preset}/{piv_cfg.pattern}/{piv_tel.stage_label}): "
+                            f"{hz_actual:.1f} Hz, step_p99={p99_ms:.2f}ms, "
+                            f"act_err_max={act_max:.2f}mm, p95={act_p95:.2f}mm, cmd_err_max={cmd_max:.2f}mm, "
+                            f"track_err={err_deg:.2f}deg, vel_scale_min={vel_s_min:.2f}, "
+                            f"dq_max={dq_max_act:.2f}rad/s, tau_max={tau_max_nm:.2f}Nm, sat={sat_ticks}"
+                        )
+                        perf_data.update(
+                            {
+                                "preset": str(piv_cfg.preset),
+                                "pattern": str(piv_cfg.pattern),
+                                "stage": str(piv_tel.stage_label),
+                                "state": str(piv_tel.state),
+                                "act_err_max_mm": round(act_max, 2),
+                                "act_err_p95_mm": round(act_p95, 2),
+                                "cmd_err_max_mm": round(cmd_max, 2),
+                                "vel_scale_min": round(vel_s_min, 3),
+                                "dq_act_max_rad_s": round(dq_max_act, 3),
+                                "tau_act_max_nm": round(tau_max_nm, 3),
+                                "saturated_ticks": int(sat_ticks),
+                                "tcp_offset_xyz_mm": [round(float(v) * 1000.0, 2) for v in piv_cfg.tcp_offset_xyz_m],
+                                "kp_scale": round(float(piv_cfg.kp_scale), 2),
+                                "kd_scale": round(float(piv_cfg.kd_scale), 2),
+                                "pos_fb_gain": round(float(piv_cfg.pos_fb_gain), 2),
+                                "vel_ff_scale": round(float(piv_cfg.vel_ff_scale), 2),
+                                "dyn_ff_enable": bool(piv_cfg.dyn_ff_enable),
+                                "trace_file": str(piv_tel.trace_file or ""),
+                            }
+                        )
+                    log_hub_event(
+                        "rt_daemon",
+                        "rt_perf",
+                        level="INFO",
+                        summary=perf_summary,
+                        data=perf_data,
+                    )
+                self._perf_last_log_mono = now
+                self._perf_ticks = 0
+            next_t += period
+            sleep_s = next_t - time.perf_counter()
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+            else:
+                next_t = time.perf_counter()
+
+    # ── Unix Domain Socket Control Plane RPC ──────────────────────────────
+    def _handle_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        op = req.get("op", "")
+        try:
+            if op == "status":
+                return {"ok": True, "status": self.get_safety_status().model_dump(mode="json")}
+            if op == "enable":
+                st = self.enable_motors()
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "disable":
+                self.request_safe_home(disable_on_done=True)
+                return {"ok": True, "status": self.get_safety_status().model_dump(mode="json")}
+            if op == "safe_home":
+                st = self.request_safe_home(disable_on_done=bool(req.get("disable_on_done", False)))
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "estop":
+                st = self.trigger_estop(source=str(req.get("source", "rpc")))
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "clear_estop":
+                st = self.clear_estop()
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "acquire_lease":
+                lease = self.acquire_lease(str(req["holder"]), ControlMode(int(req["mode"])), req.get("scope"))
+                return {"ok": True, "lease": lease.model_dump(mode="json")}
+            if op == "release_lease":
+                st = self.release_lease(req.get("lease_id"))
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "set_deadman_required":
+                with self._state_lock:
+                    self._deadman_required = bool(req.get("required", False))
+                return {"ok": True, "status": self.get_safety_status().model_dump(mode="json")}
+            if op == "set_mit_gains":
+                self.set_mit_gains(req["kp"], req["kd_near"], req["kd_far"])
+                return {"ok": True}
+            if op == "start_gravity_trim_probe":
+                return self.start_gravity_trim_probe(
+                    req["q_target"],
+                    int(req.get("direction", 1)),
+                    creep_speed_rad_s=float(req.get("creep_speed_rad_s", 0.050)),
+                    settle_timeout_s=float(req.get("settle_timeout_s", 1.2)),
+                    capture_s=float(req.get("capture_s", 0.35)),
+                    overshoot_rad=float(req.get("overshoot_rad", 0.015)),
+                    capture_window_rad=float(req.get("capture_window_rad", 0.010)),
+                    max_dev_rad=float(req.get("max_dev_rad", 0.09)),
+                    kp_probe=req.get("kp_probe"),
+                    kd_probe=req.get("kd_probe"),
+                )
+            if op == "get_gravity_trim_probe":
+                return self.get_gravity_trim_probe()
+            if op == "stop_gravity_trim_probe":
+                return self.stop_gravity_trim_probe(str(req.get("reason", "stopped_by_caller")))
+            if op == "set_cbf_config":
+                return self.set_cbf_config(
+                    enabled=req.get("enabled"),
+                    safety_margin_m=req.get("safety_margin_m"),
+                    alpha_gain=req.get("alpha_gain"),
+                )
+            if op == "set_tactile_config":
+                return self.set_tactile_config(
+                    enabled=req.get("enabled"),
+                    force_tier=req.get("force_tier"),
+                )
+            if op == "set_cartesian_impedance_config":
+                return self.set_cartesian_impedance_config(
+                    req.get("config"),
+                    recenter=bool(req.get("recenter", False)),
+                )
+            if op == "recenter_cartesian_impedance":
+                return self.recenter_cartesian_impedance()
+            if op == "get_cartesian_impedance_status":
+                return self.get_cartesian_impedance_status()
+            if op == "set_tcp_pivot_config":
+                return self.set_tcp_pivot_config(
+                    req.get("config"),
+                    recenter=bool(req.get("recenter", False)),
+                )
+            if op == "recenter_tcp_pivot":
+                return self.recenter_tcp_pivot()
+            if op == "toggle_tcp_pivot_pause":
+                return self.toggle_tcp_pivot_pause(running=req.get("running"))
+            if op == "stop_tcp_pivot":
+                return self.stop_tcp_pivot(return_to_anchor=bool(req.get("return_to_anchor", True)))
+            if op == "get_tcp_pivot_status":
+                return self.get_tcp_pivot_status()
+            if op == "set_gripper_range":
+                return self.set_gripper_range(float(req["closed_deg"]), float(req["open_deg"]))
+            if op == "gripper_force_close":
+                return self.gripper_force_close(
+                    force_tier=str(req.get("force_tier") or "L4_standard"),
+                    timeout_s=float(req.get("timeout_s", 4.5)),
+                    close_torque_nm=req.get("close_torque_nm"),
+                    hold_torque_nm=req.get("hold_torque_nm"),
+                    post_contact_close_rad=req.get("post_contact_close_rad"),
+                )
+            if op == "gripper_force_status":
+                return self.gripper_force_status()
+            if op == "gripper_force_release":
+                return self.gripper_force_release()
+            if op == "release_bus":
+                st = self.release_bus(operation=req.get("operation", ""), setup=bool(req.get("setup")))
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "reacquire_bus":
+                st = self.reacquire_bus(operation=req.get("operation", ""), failed_setup=bool(req.get("failed_setup")), expected_ifindex=req.get("expected_ifindex"))
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "motor_telemetry":
+                return self.get_motor_telemetry_snapshot()
+            if op == "assembly_update":
+                profile = HardwareProfile.model_validate(req["profile"]) if req.get("profile") else None
+                return self.assembly_update(req["action"], profile)
+            if op == "reload_dynamics":
+                return self.reload_dynamics(
+                    req["urdf_path"],
+                    extra_payload_mass_kg=req.get("extra_payload_mass_kg"),
+                    extra_payload_com_link6_m=req.get("extra_payload_com_link6_m"),
+                )
+            if op == "set_gravity_scale":
+                return self.set_gravity_scale(
+                    req["gravity_ff_scale"],
+                    gravity_ff_bias_nm=req.get("gravity_ff_bias_nm"),
+                    gravity_payload_delta_inertial=req.get("gravity_payload_delta_inertial"),
+                    gravity_static_delta=req.get("gravity_static_delta"),
+                    gravity_static_delta_hash=req.get("gravity_static_delta_hash"),
+                    gravity_model_mode=req.get("gravity_model_mode"),
+                    gravity_static_base_cols=req.get("gravity_static_base_cols"),
+                    gravity_static_base_params=req.get("gravity_static_base_params"),
+                    gravity_static_base_offset_nm=req.get("gravity_static_base_offset_nm"),
+                    gravity_static_base_hash=req.get("gravity_static_base_hash"),
+                    gravity_stale=req.get("gravity_stale"),
+                )
+            if op == "set_dynamics_model":
+                dyn_kwargs = {k: v for k, v in req.items() if k != "op"}
+                return self.set_dynamics_model(**dyn_kwargs)
+            if op == "shutdown":
+                threading.Thread(target=self.stop, daemon=True).start()
+                return {"ok": True}
+            return {"ok": False, "error": f"Unknown op: {op}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _serve_rpc_conn(self, conn: socket.socket) -> None:
+        with conn:
+            try:
+                conn.settimeout(2.0)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+                    # Backward compatibility with single-packet JSON callers without newline
+                    raw_try = b"".join(chunks).strip()
+                    if raw_try.startswith(b"{") and raw_try.endswith(b"}"):
+                        try:
+                            json.loads(raw_try.decode("utf-8"))
+                            break
+                        except Exception:
+                            pass
+                raw = b"".join(chunks).strip()
+                if not raw:
+                    return
+                req = json.loads(raw.decode("utf-8"))
+                resp = self._handle_rpc(req)
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except Exception as exc:
+                try:
+                    conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                except Exception:
+                    pass
+
+    def _bind_rpc_socket(self) -> socket.socket:
+        if self._rpc_sock is not None:
+            return self._rpc_sock
+        if self.socket_path.exists():
+            # Probe first: if a live ReBotRTDaemon is already listening on this socket, refuse to clobber it.
+            active_listener = False
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.2)
+                    probe.connect(str(self.socket_path))
+                    active_listener = True
+            except OSError:
+                active_listener = False
+            if active_listener:
+                raise RuntimeError(
+                    f"RT daemon socket {self.socket_path} is already active (another live ReBotRTDaemon is running); refusing to overwrite."
+                )
+            try:
+                self.socket_path.unlink()
+            except FileNotFoundError:
+                pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.socket_path))
+        srv.listen(16)
+        srv.settimeout(0.2)
+        self._rpc_sock = srv
+        self._socket_bound_by_me = True
+        return srv
+
+    def _rpc_loop(self) -> None:
+        srv = self._bind_rpc_socket()
+        while not self._stop_evt.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            # Dispatch each RPC connection concurrently so slow enable() can NEVER block estop!
+            threading.Thread(target=self._serve_rpc_conn, args=(conn,), daemon=True, name="rebot-rt-rpc-req").start()
+
+    # ── Lifecycle (Drop-Proof Teardown) ───────────────────────────────────
+    def start(self) -> None:
+        try:
+            self._bind_rpc_socket()
+            try:
+                self.backend.connect()
+                self._can_error = ""
+            except Exception as exc:
+                if not isinstance(self.backend, RealB601RSBackend) or self.robot_cfg.can_channel != "can0":
+                    raise
+                # Keep RPC and the desktop alive. Only explicit bus recovery may re-open the handle.
+                self._can_error = str(exc) or "CAN 连接失败"
+                log_hub_event("rt_daemon", "can_pending", level="WARNING", summary=self._can_error)
+            self.shm_state = ShmStateChannel(self.robot_id, create=True, prefix=f"{self._shm_prefix}_state")
+            self.shm_cmd = ShmCommandChannel(self.robot_id, create=True, prefix=f"{self._shm_prefix}_cmd")
+            # Attach existing tactile SHM if sensor daemon started first, else create cleanly
+            try:
+                self.shm_tactile = ShmTactileChannel(self.robot_id, create=False, prefix=f"{self._shm_prefix}_tactile")
+            except FileNotFoundError:
+                self.shm_tactile = ShmTactileChannel(self.robot_id, create=True, prefix=f"{self._shm_prefix}_tactile")
+            self.shm_world = ShmWorldChannel(f"{self._shm_prefix}_world", create=True)
+
+            if not self.robot_cfg.lazy_enable and not isinstance(self.backend, RealB601RSBackend):
+                self.enable_motors()
+
+            self._stop_evt.clear()
+            if self.keyboard_adapter is not None:
+                self.keyboard_adapter.start(self._on_safety_event)
+            self._ctrl_thread = threading.Thread(target=self._control_loop, daemon=True, name="rebot-rt-ctrl")
+            self._rpc_thread = threading.Thread(target=self._rpc_loop, daemon=True, name="rebot-rt-rpc")
+            self._ctrl_thread.start()
+            self._rpc_thread.start()
+            log_hub_event(
+                "rt_daemon",
+                "started",
+                level="INFO",
+                summary=f"ReBotRTDaemon started (robot={self.robot_id}, backend={type(self.backend).__name__}, socket={self.socket_path})",
+                data={
+                    "robot_id": self.robot_id,
+                    "backend": type(self.backend).__name__,
+                    "control_hz": self.robot_cfg.control_hz,
+                    "lazy_enable": self.robot_cfg.lazy_enable,
+                    "evdev": self.keyboard_adapter is not None,
+                    "evdev_active_devices": (
+                        int(self.keyboard_adapter.active_device_count) if self.keyboard_adapter is not None else 0
+                    ),
+                },
+            )
+        except Exception as exc:
+            log_hub_event("rt_daemon", "start_failed", level="ERROR", summary=f"ReBotRTDaemon failed to start: {exc}", exc=exc)
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        """Drop-proof shutdown: if enabled and elevated, smoothly park (or viscous-brake if E-Stop latched) before disabling."""
+        try:
+            if self.backend.enabled and not self._stop_evt.is_set():
+                fb = self.backend.read_feedback()
+                if float(np.max(np.abs(fb.q_act))) > 0.08 or abs(float(fb.gripper_deg)) > 8.0:
+                    if not self._estop_latched:
+                        self.request_safe_home(disable_on_done=True)
+                        deadline = time.monotonic() + self._home_duration_s + 1.5
+                        while time.monotonic() < deadline and self.backend.enabled:
+                            time.sleep(0.02)
+                    # If still enabled (e.g. E-Stop latched while elevated), let backend.disable() viscous-brake gently
+                    if self.backend.enabled:
+                        self.backend.disable()
+                else:
+                    self.backend.disable()
+        finally:
+            self._stop_evt.set()
+            try:
+                self.tcp_pivot.reset()
+            except Exception:
+                pass
+            if self.keyboard_adapter is not None:
+                self.keyboard_adapter.stop()
+            if self._ctrl_thread is not None:
+                self._ctrl_thread.join(timeout=1.0)
+            if self._rpc_sock is not None:
+                try:
+                    self._rpc_sock.close()
+                except Exception:
+                    pass
+            if self._rpc_thread is not None:
+                self._rpc_thread.join(timeout=1.0)
+            self._flush_history()
+            self.backend.close()
+            if self._socket_bound_by_me and self.socket_path.exists():
+                try:
+                    self.socket_path.unlink()
+                except Exception:
+                    pass
+            self._socket_bound_by_me = False
+            for ch in (self.shm_state, self.shm_cmd, self.shm_tactile, self.shm_world):
+                if ch is not None:
+                    try:
+                        ch.close()
+                    except Exception:
+                        pass
+                    try:
+                        ch.unlink()
+                    except Exception:
+                        pass
+
+
+class RTDaemonClient:
+    """Lightweight Unix Socket RPC client for talking to ReBotRTDaemon."""
+
+    def __init__(self, socket_path: str | Path) -> None:
+        self.socket_path = str(socket_path)
+
+    def call(self, payload: dict[str, Any], timeout_s: float = 3.0) -> dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout_s)
+            s.connect(self.socket_path)
+            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+            data = b"".join(chunks).strip()
+            return json.loads(data.decode("utf-8"))
+
+
+def run_daemon_cli(
+    profile_path: str | Path,
+    backend: str = "mock",
+    socket_path: str | Path | None = None,
+    shm_prefix: str = "rebot_shm",
+    enable_evdev: bool = True,
+) -> None:
+    """Entrypoint for running rebot-rt-daemon as a standalone process with SIGINT/SIGTERM safe park."""
+    init_hub_logging(
+        component="rt_daemon",
+        backend=backend,
+        profile=str(profile_path),
+        attach_uvicorn=False,
+    )
+    prof = load_profile(profile_path)
+    daemon = ReBotRTDaemon(
+        prof,
+        backend_override=backend,
+        socket_path=socket_path,
+        shm_prefix=shm_prefix,
+        enable_keyboard_evdev=enable_evdev,
+    )
+    stop_flag = threading.Event()
+
+    def _sig_handler(*_: Any) -> None:
+        stop_flag.set()
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
+    daemon.start()
+    try:
+        while not stop_flag.is_set() and not daemon._stop_evt.is_set():
+            time.sleep(0.05)
+    finally:
+        daemon.stop()
+        log_hub_event("rt_daemon", "stopped", level="INFO", summary="ReBotRTDaemon stopped cleanly")
+        shutdown_hub_logging()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Standalone zero-AI L0 ReBotRTDaemon (.envs/rt)")
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--backend", default="mock", choices=["mock", "mujoco", "real"])
+    parser.add_argument("--socket", default=None)
+    parser.add_argument("--shm-prefix", default="rebot_shm")
+    parser.add_argument("--no-evdev", action="store_true")
+    cli_args = parser.parse_args()
+    run_daemon_cli(
+        cli_args.profile,
+        backend=cli_args.backend,
+        socket_path=cli_args.socket,
+        shm_prefix=cli_args.shm_prefix,
+        enable_evdev=not cli_args.no_evdev,
+    )

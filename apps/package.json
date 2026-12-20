@@ -1,0 +1,16 @@
+{
+  "name": "rebot-hub-apps",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "web",
+    "desktop-tauri",
+    "mobile-capacitor"
+  ],
+  "scripts": {
+    "dev": "npm --workspace @rebot/web run dev",
+    "dev:mobile": "npm --workspace @rebot/mobile run dev",
+    "typecheck": "npm --workspace @rebot/web run typecheck && npm --workspace @rebot/mobile run typecheck",
+    "build": "npm --workspace @rebot/web run build && npm --workspace @rebot/mobile run build"
+  }
+}

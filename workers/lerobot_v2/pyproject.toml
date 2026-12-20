@@ -1,0 +1,11 @@
+[project]
+name = "rebot-worker-lerobot-v2"
+version = "0.1.0"
+description = "Isolated worker environment for LeRobot v2.1 (ACT / DP3 legacy datasets)"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+  "torch>=2.3,<2.6",
+  "pyarrow>=16.0",
+  "datasets>=2.19,<3.0",
+  "lerobot>=0.1.0,<0.3.0",
+]

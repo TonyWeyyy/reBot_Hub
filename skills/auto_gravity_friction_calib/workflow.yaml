@@ -1,0 +1,22 @@
+graph_id: "skill_auto_gravity_friction_calib"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.30
+nodes:
+  - id: "move_ready"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      max_speed_rad_s: 0.30
+    next: "auto_gravity_sysid"
+  - id: "auto_gravity_sysid"
+    kind: "action"
+    plugin: "calibration.auto_gravity_friction"
+    params:
+      max_speed_rad_s: 0.28
+      num_poses: 16
+      bidirectional: true

@@ -1,0 +1,10 @@
+[project]
+name = "rebot-worker-lerobot-v3"
+version = "0.1.0"
+description = "Isolated worker environment for LeRobot v3.0 (Consolidated Parquet + ACT / Diffusion)"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+  "torch>=2.5",
+  "pyarrow>=17.0",
+  "lerobot>=0.3.0",
+]

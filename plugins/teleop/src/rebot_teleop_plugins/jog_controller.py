@@ -1,0 +1,338 @@
+"""Safe incremental jog, ready-pose, safe-home, and gripper plugins routed through L0 safety."""
+
+from __future__ import annotations
+
+from typing import Any
+import time
+
+import numpy as np
+from rebot_contracts import (
+    ControlMode,
+    ExecutionMode,
+    PluginArchetype,
+    PluginManifest,
+    PluginRuntimeSpec,
+    RiskTier,
+)
+from rebot_core import (
+    CallablePlugin,
+    PluginExecutionContext,
+    PluginRegistry,
+    PluginResult,
+    resolve_motion_speed_profile,
+)
+
+
+def _smooth_interp(q_start: np.ndarray, q_goal: np.ndarray, steps: int = 20) -> list[list[float]]:
+    out: list[list[float]] = []
+    for i in range(1, max(2, steps) + 1):
+        u = i / max(2, steps)
+        s = u * u * (3.0 - 2.0 * u)
+        q = (1.0 - s) * q_start + s * q_goal
+        out.append([round(float(v), 5) for v in q])
+    return out
+
+
+def _check_real_motors_enabled(ctx: PluginExecutionContext, action_label: str) -> PluginResult | None:
+    if ctx.execution_mode == ExecutionMode.REAL_DRY_RUN:
+        return None
+    if getattr(ctx.bridge, "backend_name", "") != "real":
+        return None
+    try:
+        sf = ctx.bridge.get_safety_status()
+    except Exception:
+        return None
+    if sf.estop_latched or sf.m6_fault_latched:
+        return PluginResult(
+            ok=False,
+            summary=f"48V 安全急停/过流锁存中（E-Stop={sf.estop_latched}, M6={sf.m6_fault_latched}），请先在左侧安全栏解除锁存后再执行「{action_label}」",
+            error="safety_latched",
+        )
+    if not sf.motors_enabled:
+        return PluginResult(
+            ok=False,
+            summary=f"48V 实机电机未使能：请先点击左侧安全栏绿色「使能」按钮（待顶部状态变为 HOLD_GRAVITY），然后再执行「{action_label}」",
+            error="motors_not_enabled",
+        )
+    return None
+
+
+def teleop_delta_jog(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Safely jog arm joints by bounded delta_q_rad via L0 TELEOP_STREAM guard."""
+    blocked = _check_real_motors_enabled(ctx, "增量微调")
+    if blocked is not None:
+        return blocked
+    st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    q_cur = np.asarray(st.q_act_rad, dtype=np.float64)
+    delta_q = np.asarray(params.get("delta_q_rad", [0.0] * 6), dtype=np.float64)
+    if delta_q.shape != (6,):
+        return PluginResult(ok=False, summary="delta_q_rad must have length 6", error="invalid_delta_q")
+    # Clamp single jog step strictly to <= 0.15 rad (~8.6 deg) for safety
+    delta_q = np.clip(delta_q, -0.15, 0.15)
+    q_goal = q_cur + delta_q
+    waypoints = _smooth_interp(q_cur, q_goal, steps=int(params.get("steps", 12)))
+    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    res = ctx.bridge.stream_joint_trajectory(
+        waypoints,
+        gripper_deg=float(params.get("gripper_deg", st.gripper_deg)),
+        holder="teleop_jog",
+        mode=ControlMode.TRAJ_TRACK,
+        max_speed_rad_s=min(float(params.get("max_speed_rad_s", 0.35)), 0.50),
+        cbf_enabled=bool(params.get("cbf_enabled", False)),
+        dt_s=0.015,
+        dry_run=dry_run,
+        cancel_event=ctx.cancel_event,
+    )
+    ok = bool(res.get("ok", False))
+    err = str(res.get("error", ""))
+    return PluginResult(
+        ok=ok,
+        summary=(
+            f"Delta jog {'previewed (shadow)' if dry_run else 'executed'} ({len(waypoints)} steps)"
+            if ok
+            else f"增量微调失败: {err or 'trajectory_rejected'}"
+        ),
+        data={"q_goal_rad": q_goal.tolist(), **res},
+        shadow_trajectory=waypoints,
+        error=err,
+    )
+
+
+def teleop_move_ready(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Move smoothly to explicit target, saved vision observation pose, or profile ready pose."""
+    blocked = _check_real_motors_enabled(ctx, "运动至就绪观察位")
+    if blocked is not None:
+        return blocked
+    st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    q_cur = np.asarray(st.q_act_rad, dtype=np.float64)
+    pose_source = "profile_home"
+    if params.get("q_target_rad") is not None:
+        raw_target = params["q_target_rad"]
+        pose_source = "explicit_target"
+    else:
+        obs_q = None
+        if bool(params.get("use_vision_obs_pose", False)) and ctx.vision_config_store is not None:
+            try:
+                cand = ctx.vision_config_store.snapshot().get("observation_pose_rad")
+                if isinstance(cand, list) and len(cand) == 6:
+                    obs_q = cand
+            except Exception:
+                obs_q = None
+        if obs_q is not None:
+            raw_target = obs_q
+            pose_source = "vision_observation_pose"
+        else:
+            raw_target = ctx.profile.primary_robot().home_joints_rad
+            pose_source = "profile_home"
+    q_ready = np.asarray(raw_target, dtype=np.float64)
+    if params.get("use_vision_obs_pose"):
+        from rebot_grasp_plugins import ChainedPinocchioIK
+        ik = ChainedPinocchioIK(ctx.profile)
+        if (q_ready.shape != (6,) or not np.isfinite(q_ready).all()
+                or np.any(q_ready < ik.dyn.q_min) or np.any(q_ready > ik.dyn.q_max)):
+            return PluginResult(ok=False, summary="观察位关节角超限", error="invalid_observation_pose")
+        if not ik.segment_clear(q_cur, q_ready):
+            return PluginResult(ok=False, summary=f"观察位路径自碰撞 {ik.last_collision}", error="self_collision")
+    waypoints = _smooth_interp(q_cur, q_ready, steps=int(params.get("steps", 20)))
+    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    speed_raw = params.get("max_speed_rad_s")
+    if speed_raw is None:
+        cfg_speed = params.get("motion_speed")
+        if cfg_speed is None and ctx.vision_config_store is not None:
+            try:
+                cfg_speed = ctx.vision_config_store.snapshot().get("motion_speed")
+            except Exception:
+                cfg_speed = None
+        speed_val = float(resolve_motion_speed_profile(cfg_speed)["move_ready_rad_s"])
+    else:
+        speed_val = float(speed_raw)
+    ee = ctx.profile.primary_robot().end_effector
+    if "gripper_deg" in params and params.get("gripper_deg") is not None:
+        grip_deg = float(params["gripper_deg"])
+    elif bool(params.get("close_gripper", False)) or str(params.get("gripper_action", "")).strip().lower() == "close":
+        grip_deg = float(ee.closed_deg)
+    else:
+        grip_deg = float(ee.open_deg)
+    res = ctx.bridge.stream_joint_trajectory(
+        waypoints,
+        gripper_deg=grip_deg,
+        holder="vision_grasp_ready" if params.get("use_vision_obs_pose") else "teleop_ready",
+        mode=ControlMode.TRAJ_TRACK,
+        max_speed_rad_s=max(0.05, min(speed_val, 0.95)),
+        cbf_enabled=bool(params.get("cbf_enabled", False)),
+        dt_s=0.015,
+        dry_run=dry_run,
+        wait_in_mock=bool(params.get("wait_in_mock", False)),
+        cancel_event=ctx.cancel_event,
+    )
+    ok = bool(res.get("ok", False))
+    err = str(res.get("error", ""))
+    settle_s = max(0.0, min(3.0, float(params.get("settle_s", 0.0) or 0.0)))
+    if ok and not dry_run and settle_s > 0.0:
+        deadline = time.monotonic() + settle_s
+        while time.monotonic() < deadline:
+            if ctx.cancel_event.is_set():
+                break
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    return PluginResult(
+        ok=ok,
+        summary=(
+            f"Move to ready pose ({pose_source}) {'previewed (shadow)' if dry_run else 'completed'}"
+            if ok
+            else f"就绪位运动失败: {err or 'trajectory_rejected'}"
+        ),
+        data={"q_ready_rad": q_ready.tolist(), "pose_source": pose_source, "settle_s": settle_s, **res},
+        shadow_trajectory=waypoints,
+        error=err,
+    )
+
+
+def teleop_safe_home(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Trigger L0 drop-proof Safe-Home zeroing trajectory."""
+    if ctx.execution_mode == ExecutionMode.REAL_DRY_RUN:
+        st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+        waypoints = _smooth_interp(np.asarray(st.q_act_rad, dtype=np.float64), np.zeros(6), steps=18)
+        return PluginResult(
+            ok=True,
+            summary="Safe-Home previewed on 3D shadow arm (REAL_DRY_RUN)",
+            data={"dry_run": True},
+            shadow_trajectory=waypoints,
+        )
+    status = ctx.bridge.safe_home(disable_on_done=bool(params.get("disable_on_done", False)))
+    return PluginResult(
+        ok=True,
+        summary=f"L0 Safe-Home initiated (mode={status.active_mode.name})",
+        data={"safety": status.model_dump(mode="json")},
+    )
+
+
+def teleop_gripper_set(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Open, close, or set parallel gripper angle (deg) safely."""
+    blocked = _check_real_motors_enabled(ctx, "夹爪开合")
+    if blocked is not None:
+        return blocked
+    ee = ctx.profile.primary_robot().end_effector
+    action = str(params.get("action", "")).strip().lower()
+    if action == "open":
+        deg = ee.open_deg
+    elif action == "close":
+        deg = ee.closed_deg + 15.0
+    else:
+        raw_deg = params.get("gripper_deg", params.get("target_deg", ee.open_deg))
+        deg = float(raw_deg)
+    deg = max(ee.closed_deg, min(ee.open_deg, deg))
+    if ctx.bridge.backend_name in ("mock", "mujoco"):
+        deadline = time.monotonic() + 6.
+        while ctx.bridge.get_safety_status().active_mode == ControlMode.SAFE_HOMING:
+            if ctx.cancel_event.is_set() or time.monotonic() >= deadline:
+                return PluginResult(ok=False, summary="归位尚未完成", error="home_busy")
+            time.sleep(.02)
+    st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    if not dry_run:
+        try:
+            ctx.bridge.gripper_force_release()
+        except Exception:
+            pass
+    res = ctx.bridge.stream_joint_trajectory(
+        [list(st.q_act_rad)] * 5,
+        gripper_deg=deg,
+        holder="teleop_gripper",
+        mode=ControlMode.TRAJ_TRACK,
+        dt_s=0.015,
+        dry_run=dry_run,
+        cancel_event=ctx.cancel_event,
+    )
+    ok = bool(res.get("ok", False))
+    err = str(res.get("error", ""))
+    if ok and action == "open" and not dry_run:
+        ctx.belief.set_held_object(None)
+    return PluginResult(
+        ok=ok,
+        summary=(
+            f"Gripper target {deg:.1f} deg {'previewed' if dry_run else 'applied'}"
+            if ok
+            else f"夹爪控制失败: {err or 'trajectory_rejected'}"
+        ),
+        data={"gripper_deg": deg, **res},
+        error=err,
+    )
+
+
+def register_plugins(registry: PluginRegistry) -> list[str]:
+    specs = [
+        (
+            PluginManifest(
+                id="teleop.delta_jog",
+                version="0.1.0",
+                domain="teleop",
+                archetype=PluginArchetype.CONTROL_MODE,
+                description="Safely jog B601-RS arm joints by bounded delta_q_rad under L0 safety limits.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["delta_q_rad", "gripper_deg", "max_speed_rad_s", "steps", "cbf_enabled"],
+                outputs=["q_goal_rad"],
+                risk_tier=RiskTier.L2_REAL_MOTION,
+                requires_lease=True,
+            ),
+            teleop_delta_jog,
+        ),
+        (
+            PluginManifest(
+                id="teleop.move_ready",
+                version="0.1.0",
+                domain="teleop",
+                archetype=PluginArchetype.SYNC_TOOL,
+                description="Smoothly move B601-RS to calibrated ready observation pose.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=[
+                    "q_target_rad",
+                    "use_vision_obs_pose",
+                    "gripper_deg",
+                    "close_gripper",
+                    "gripper_action",
+                    "max_speed_rad_s",
+                    "steps",
+                    "cbf_enabled",
+                    "settle_s",
+                ],
+                outputs=["q_ready_rad"],
+                risk_tier=RiskTier.L2_REAL_MOTION,
+                requires_lease=True,
+            ),
+            teleop_move_ready,
+        ),
+        (
+            PluginManifest(
+                id="teleop.safe_home",
+                version="0.1.0",
+                domain="teleop",
+                archetype=PluginArchetype.SYNC_TOOL,
+                description="Execute L0 drop-proof Safe-Home zeroing trajectory.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["disable_on_done"],
+                outputs=["safety"],
+                risk_tier=RiskTier.L2_REAL_MOTION,
+            ),
+            teleop_safe_home,
+        ),
+        (
+            PluginManifest(
+                id="teleop.gripper_set",
+                version="0.1.0",
+                domain="teleop",
+                archetype=PluginArchetype.SYNC_TOOL,
+                description="Set parallel gripper open/close or target angle (deg).",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["action", "gripper_deg"],
+                outputs=["gripper_deg"],
+                risk_tier=RiskTier.L2_REAL_MOTION,
+                requires_lease=True,
+            ),
+            teleop_gripper_set,
+        ),
+    ]
+    ids: list[str] = []
+    for manifest, fn in specs:
+        registry.register(CallablePlugin(manifest, fn))
+        ids.append(manifest.id)
+    return ids

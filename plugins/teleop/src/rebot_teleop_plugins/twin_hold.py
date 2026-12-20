@@ -1,0 +1,253 @@
+"""V15 local operator session. All state is accessed under the twin service lock."""
+from __future__ import annotations
+
+import math
+import secrets
+import time
+
+import numpy as np
+
+from rebot_contracts import ControlMode, RTCommandPacket, v13
+
+
+class TwinHold:
+    # Leave two 50 Hz ticks for scheduling/transport within the operator watchdog.
+    TIMEOUT = .16
+
+    def __init__(self, service):
+        self.s = service
+        self.token = ""
+        self.seq = -1
+        self.last_input = self.deadline = 0.
+        self.live = self.editing = False
+        self.path = []
+        self.checked = False
+        self.checker = None
+        self.anchor = None
+        self.sent = None
+        self.grip = None
+        self.last_tick = 0.
+        self.speed = 0.
+
+    @property
+    def real(self):
+        return self.s.bridge.backend_name == "real"
+
+    def feedback(self, st, *, execute=False):
+        if st is None or not 0 <= time.monotonic_ns() - st.monotonic_ns <= 100_000_000:
+            raise ValueError("缺少新鲜关节反馈")
+        q = np.asarray(st.q_act_rad, dtype=float)
+        if q.shape != (6,) or not np.isfinite(q).all() or not math.isfinite(st.gripper_deg):
+            raise ValueError("关节反馈无效")
+        if st.estop_latched or st.m6_fault_latched:
+            raise ValueError("安全故障已锁存")
+        if self.real:
+            sf = self.s.bridge.get_safety_status()
+            if sf.estop_latched or sf.m6_fault_latched or sf.bus_released or sf.can_error or not sf.can_feedback_fresh:
+                raise ValueError("请检查 CAN、七轴反馈和安全状态")
+            if execute and sf.gravity_stale:
+                raise ValueError("当前装配重力参数待验证")
+            if execute and self.s._lease_id and (sf.watchdog_tripped or
+                    sf.active_lease.lease_id != self.s._lease_id or sf.active_mode != ControlMode.TELEOP_STREAM):
+                raise ValueError("实时控制权已失效，请重新同步")
+            if execute and not (st.motors_enabled and sf.motors_enabled):
+                raise ValueError("请先手动使能")
+        return q
+
+    def halt(self, reason, *, forget=False):
+        s = self.s
+        s._armed = False
+        self.deadline = 0.
+        s._arm_reason = reason
+        s._pivot_auto_running = False
+        s._pivot_state = "IDLE"
+        s._release_lease()
+        self.checked = False
+        self.anchor = None
+        self.path = []
+        if forget:
+            self.token = ""
+            self.seq = -1
+
+    def _load_checker(self):
+        if self.checker is None:
+            from rebot_grasp_plugins.ik_solver import ChainedPinocchioIK
+            self.checker = ChainedPinocchioIK(self.s.profile)
+
+    def check_path(self, start, target, *, preview=False):
+        # Use the same attachment-aware MuJoCo contact check as grasp planning,
+        # without its task-specific lateral plane.
+        s = self.s
+        self._load_checker()
+        cfg = s.profile.primary_robot().safety_shield
+        if s._dyn is None or not np.isfinite([start, target]).all():
+            raise ValueError("运动学模型或目标无效")
+        if np.any(target < s._q_min) or np.any(target > s._q_max):
+            raise ValueError("关节目标超限")
+        if s._mode == "IK_3D" and not 0 <= s._ik_residual_mm <= 10:
+            raise ValueError("IK 位置残差超过 10 mm")
+        if s._mode == "TCP_PIVOT" and not (0 <= s._pivot_pos_err_mm <= 10 and 0 <= s._pivot_rot_err_deg <= 5):
+            raise ValueError("定点姿态超差")
+        if not self.checker.self_collision_free(start, target):
+            raise ValueError("自碰撞 " + self.checker.last_collision)
+        n = max(1, math.ceil(np.max(np.abs(target-start)) / .02))
+        points = []
+        for pose in np.linspace(start, target, n+1):
+            xyz = s._fk(pose)[0]
+            if (not np.isfinite(xyz).all() or np.any(xyz < cfg.workspace_min_m)
+                    or np.any(xyz > cfg.workspace_max_m)
+                    or np.linalg.norm(xyz[:2]) > min(.42, cfg.workspace_max_radius_m)
+                    or xyz[2] < max(.05, cfg.table_z_m + cfg.table_clearance_m)):
+                raise ValueError("路径超出遥控工作空间")
+            if preview:
+                points.append(xyz.tolist())
+        if preview:
+            self.path = points
+            self.anchor = start.copy()
+            self.checked = True
+            s._last_error = ""
+
+    def request(self, action, token, seq, sent_ms, live, payload):
+        s = self.s
+        now = time.monotonic()
+        if not s._active:
+            raise ValueError("请先打开数字孪生")
+        if self.token and not s._armed and now - self.last_input > 60:
+            self.halt("SESSION_EXPIRED", forget=True)
+        if action == "sync" and not self.token:
+            self.seq = -1
+        elif not self.token or not secrets.compare_digest(self.token, token):
+            raise ValueError("请同步真机，控制权仅限一个窗口")
+        if seq <= self.seq:
+            raise ValueError("已忽略重复或乱序命令")
+        self.seq = seq
+        if action in ("release", "leave"):
+            self.halt("HOLD", forget=action == "leave")
+            return {}
+        age = time.time() - sent_ms / 1000.
+        if not -.025 <= age <= .15:
+            raise ValueError("命令过期，请重新操作")
+        if s._armed and now >= self.deadline:
+            self.halt("WATCHDOG_TIMEOUT", forget=True)
+            raise ValueError("按住操作已超时，请重新同步")
+        self.last_input = now
+        if action == "pulse":
+            if not s._armed:
+                raise ValueError("当前未执行")
+            self.deadline = now + self.TIMEOUT - max(age, 0.)
+            return {}
+        st = s.bridge.read_joint_state()
+        q = self.feedback(st, execute=action == "start")
+        if action == "sync":
+            self.halt("SYNCED")
+            self._load_checker()
+            st = s.bridge.read_joint_state()
+            q = self.feedback(st)
+            self.token = secrets.token_hex(24)
+            if s._mode == "MONITOR":
+                s._mode = "JOINT"
+            s._q_des_rad = q.copy()
+            s._gripper_des_deg = float(st.gripper_deg)
+            pos, rot, _ = s._fk(q)
+            s._ik_target_xyz = pos.tolist()
+            s._R_ik_ref = rot.copy()
+            s._ik_residual_mm = s._pivot_pos_err_mm = s._pivot_rot_err_deg = 0.
+            s._capture_pivot_anchor(q)
+            s._last_error = ""
+            self.anchor = q
+            s._cmd_seq += 1
+            return {"session": self.token}
+        if action == "start":
+            if s._lease_id:
+                raise ValueError("控制权尚未释放")
+            if s._armed or s._mode == "MONITOR":
+                raise ValueError("当前模式无法开始")
+            if self.anchor is None or np.max(np.abs(q-self.anchor)) > math.radians(8):
+                raise ValueError("起点已变化，请重新同步或预演")
+            if live and (np.max(np.abs(q-s._q_des_rad)) > .01 or abs(st.gripper_deg-s._gripper_des_deg) > .5):
+                raise ValueError("实时跟随请先重新同步")
+            if not live and not self.checked:
+                raise ValueError("请先预演")
+            self.check_path(q, s._q_des_rad, preview=True)
+            self.live = live
+            self.sent = q.copy()
+            self.speed = 0.
+            self.grip = float(st.gripper_deg)
+            self.deadline = now + self.TIMEOUT - max(age, 0.)
+            self.last_tick = now
+            if time.monotonic() >= self.deadline:
+                raise ValueError("预检超时，请重新确认")
+            s._armed = True
+            s._arm_reason = "LIVE" if live else "EXECUTING"
+            return {}
+        if s._armed and (not self.live or action == "home"):
+            raise ValueError("执行期间请先松开")
+        self.checked = False
+        self.path = []
+        if action == "home":
+            payload = {"mode": "JOINT", "q_des_rad": s._home_q.tolist(), "gripper_deg": st.gripper_deg}
+        if payload.get("udp_bridge") or payload.get("pivot_auto_running") or payload.get("pivot_action"):
+            raise ValueError("真机仅允许人工持续控制")
+        for field, size in (("q_des_rad",6), ("ik_target_xyz",3), ("pivot_rpy_deg",3)):
+            if field in payload and (len(payload[field]) != size or not np.isfinite(payload[field]).all()):
+                raise ValueError("目标维度或数值无效")
+        if not all(math.isfinite(v) for v in payload.values() if isinstance(v, float)):
+            raise ValueError("输入必须为有限数值")
+        if "pivot_rpy_deg" in payload and np.any(np.abs(payload["pivot_rpy_deg"]) > [120., 50., 50.]):
+            raise ValueError("旋转目标超出范围")
+        if "ik_target_xyz" in payload:
+            x, y, z = payload["ik_target_xyz"]
+            if math.hypot(x,y) > .42 or not .05 <= z <= .62:
+                raise ValueError("IK 目标超出遥控范围")
+        self.editing = True
+        try:
+            s.update_command(**payload)
+        finally:
+            self.editing = False
+        self.check_path(q, s._q_des_rad, preview=True)
+        return {}
+
+    def tick(self, st):
+        s = self.s
+        if not s._armed:
+            return
+        if time.monotonic() >= self.deadline:
+            raise ValueError("WATCHDOG_TIMEOUT")
+        q = self.feedback(st, execute=True)
+        if np.max(np.abs(self.sent - q)) > math.radians(8):
+            raise ValueError("虚实跟随偏差超过 8°")
+        now = time.monotonic()
+        dt = min(.02, max(0., now-self.last_tick))
+        self.last_tick = now
+        delta = s._q_des_rad-self.sent
+        # Ramp the joint-space reference below the independent RT acceleration
+        # limit. A full-speed step otherwise outruns the RT limiter by >8 degrees.
+        distance = float(np.max(np.abs(delta)))
+        accel = 2.0
+        self.speed = min(self.speed + accel * dt, math.radians(s._max_speed_deg_s),
+                         math.sqrt(2 * accel * distance))
+        step = min(1., self.speed * dt / max(1e-9, distance))
+        target = self.sent + step*delta
+        self.check_path(q, target)
+        self.grip += float(np.clip(s._gripper_des_deg-self.grip, -60*dt, 60*dt))
+        closing = (s.profile.assembly.end_effector == "tactile_gripper_v13"
+                   and self.grip < st.gripper_deg-.01)
+        if closing and self.real:
+            frame = s.bridge.read_tactile()
+            if not v13.installed(s.profile) or not v13.ready(frame) or frame.slip_detected:
+                raise ValueError("触觉无效，禁止收紧")
+        initial = not s._lease_id
+        if initial:
+            lease = s.bridge.acquire_motion_lease("digital_twin_v15", ControlMode.TELEOP_STREAM,
+                                                  auto_enable_in_sim=not self.real)
+            s._lease_id = lease.lease_id
+        if time.monotonic() >= self.deadline:
+            raise ValueError("WATCHDOG_TIMEOUT")
+        s.bridge.send_rt_command(RTCommandPacket(
+            robot_id=s.bridge.robot_id, lease_id=s._lease_id, mode=ControlMode.TELEOP_STREAM,
+            q_des_rad=(q if initial else target).tolist(), gripper_deg=st.gripper_deg if initial else self.grip,
+            max_speed_rad_s=math.radians(s._max_speed_deg_s), armed=not initial, deadman_pressed=True,
+            tactile_guard_enabled=closing and not initial, tactile_force_tier="L4_standard"))
+        self.sent = q.copy() if initial else target
+        if initial:
+            self.speed = 0.

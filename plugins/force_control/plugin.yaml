@@ -1,0 +1,9 @@
+bundle_id: "force_control"
+version: "0.1.0"
+entrypoint: "rebot_force_plugins:register_plugins"
+plugins:
+  - force.compliant_place
+  - force.collision_reflex_move
+  - force.constant_force_wipe
+  - force.cbf_filter_toggle
+  - force.cartesian_impedance

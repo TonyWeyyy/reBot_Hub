@@ -1,0 +1,52 @@
+graph_id: "skill_collision_safe_inspection_sweep"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: true
+  tactile_guard: true
+  max_speed_rad_s: 0.35
+nodes:
+  - id: "ready_start"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params: {}
+    next: "cbf_enable"
+  - id: "cbf_enable"
+    kind: "action"
+    plugin: "force.cbf_filter_toggle"
+    params:
+      enabled: true
+      margin_m: 0.045
+    next: "sweep_left"
+  - id: "sweep_left"
+    kind: "action"
+    plugin: "force.collision_reflex_move"
+    params:
+      goal_pos_m: [0.25, 0.14, 0.26]
+      collision_torque_nm: 3.0
+      steps: 18
+    next: "detect_left"
+  - id: "detect_left"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+    next: "sweep_right"
+  - id: "sweep_right"
+    kind: "action"
+    plugin: "force.collision_reflex_move"
+    params:
+      goal_pos_m: [0.25, -0.14, 0.26]
+      collision_torque_nm: 3.0
+      steps: 18
+    next: "track_update"
+  - id: "track_update"
+    kind: "action"
+    plugin: "perception.track_6d_eskf"
+    params: {}
+    next: "ready_end"
+  - id: "ready_end"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params: {}

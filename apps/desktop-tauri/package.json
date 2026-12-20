@@ -1,0 +1,9 @@
+{
+  "name": "@rebot/desktop-tauri",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "npm --workspace @rebot/web run build && tauri build"
+  }
+}

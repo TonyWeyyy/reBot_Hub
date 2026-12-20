@@ -1,0 +1,25 @@
+graph_id: "skill_gripper_cycle_check"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: true
+nodes:
+  - id: "open_1"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"
+    next: "close_test"
+  - id: "close_test"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "close"
+    next: "open_2"
+  - id: "open_2"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"

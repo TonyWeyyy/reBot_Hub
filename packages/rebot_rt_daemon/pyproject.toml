@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-rt-daemon"
+version = "0.1.0"
+description = "Zero-AI hard real-time L0 safety and control daemon for B601-RS"
+requires-python = ">=3.10"
+dependencies = [
+    "rebot-contracts",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.11",
+    "mujoco>=3.2",
+    "pin>=3.0",
+    "evdev>=1.7",
+    "osqp>=0.6.7",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

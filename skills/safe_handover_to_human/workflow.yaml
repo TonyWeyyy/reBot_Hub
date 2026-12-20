@@ -1,0 +1,52 @@
+graph_id: "skill_safe_handover_to_human"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: true
+  tactile_guard: true
+  max_speed_rad_s: 0.32
+nodes:
+  - id: "detect"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+      query: "cup"
+    next: "plan"
+  - id: "plan"
+    kind: "action"
+    plugin: "grasp.plan_candidates"
+    params:
+      target: "cup"
+    next: "pick"
+  - id: "pick"
+    kind: "pipeline_stage"
+    plugin: "grasp.execute_pick"
+    streaming_nodes:
+      - plugin: "force.cbf_filter_toggle"
+        enabled: true
+      - plugin: "tactile_guard"
+        enabled: true
+    params:
+      target: "cup"
+      max_speed_rad_s: 0.32
+    next: "present_human"
+  - id: "present_human"
+    kind: "action"
+    plugin: "force.collision_reflex_move"
+    params:
+      goal_pos_m: [0.32, 0.0, 0.28]
+      collision_torque_nm: 2.6
+      steps: 24
+    next: "release"
+  - id: "release"
+    kind: "action"
+    plugin: "teleop.gripper_set"
+    params:
+      action: "open"
+    next: "retreat"
+  - id: "retreat"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params: {}

@@ -1,0 +1,9 @@
+[project]
+name = "rebot-worker-vllm"
+version = "0.1.0"
+description = "Isolated worker environment for local vLLM Qwen3-VL-32B AWQ inference"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+  "vllm>=0.7.0",
+  "openai>=1.60.0",
+]

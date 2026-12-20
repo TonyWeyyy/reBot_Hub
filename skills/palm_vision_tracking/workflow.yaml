@@ -1,0 +1,24 @@
+graph_id: "skill_palm_vision_tracking"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_STEP"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.55
+nodes:
+  - id: "check_camera"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+    next: "start_palm_v14"
+  - id: "start_palm_v14"
+    kind: "action"
+    plugin: "visual_servo.palm_follow_v14"
+    params:
+      action: "start"
+      cam_id: "wrist_rgbd"
+      distance_m: 0.35
+      enable_gripper: true
+      move_to_home: true

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-perception-plugins"
+version = "0.1.0"
+description = "RGB-D metric 3D object detection, 6D ESKF tracking, and CBF obstacle field plugins"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "opencv-python-headless>=4.9",
+    "rebot-contracts>=0.1.0",
+    "rebot-core>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

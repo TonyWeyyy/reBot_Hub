@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="obsidianTile" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#1b263b"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#080d18"/>
+    </linearGradient>
+    <radialGradient id="topSheen" cx="0.5" cy="0.10" r="0.68">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#3b82f6" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rimHighlight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.30"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Pure SVG 1.1 soft layered ambient shadow (100% librsvg / GNOME / WebKit compatible) -->
+  <rect x="28" y="34" width="456" height="456" rx="112" fill="#020617" opacity="0.16"/>
+  <rect x="30" y="30" width="452" height="452" rx="110" fill="#020617" opacity="0.14"/>
+
+  <!-- Architectural Obsidian-Ink Squircle Tile (Matches In-App TopBar Brand Mark) -->
+  <rect x="28" y="24" width="456" height="456" rx="112" fill="url(#obsidianTile)"/>
+  <rect x="28" y="24" width="456" height="456" rx="112" fill="url(#topSheen)"/>
+  <rect x="29.5" y="25.5" width="453" height="453" rx="110.5" fill="none" stroke="url(#rimHighlight)" stroke-width="3"/>
+
+  <!-- Exact Crisp White Minimalist Sparkles Emblem (Lucide 24x24 geometry scaled 11x) -->
+  <g transform="translate(124, 120) scale(11)" fill="none" stroke="#ffffff" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/>
+    <path d="M20 2v4"/>
+    <path d="M22 4h-4"/>
+    <circle cx="4" cy="20" r="2"/>
+  </g>
+</svg>

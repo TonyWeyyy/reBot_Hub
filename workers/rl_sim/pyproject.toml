@@ -1,0 +1,11 @@
+[project]
+name = "rebot-worker-rl-sim"
+version = "0.1.0"
+description = "Isolated worker environment for MuJoCo/MJX/RSL-RL Sim2Real & HIL-SERL training"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+  "torch>=2.5",
+  "mujoco>=3.2.0",
+  "gymnasium>=1.0",
+  "numpy>=1.26",
+]

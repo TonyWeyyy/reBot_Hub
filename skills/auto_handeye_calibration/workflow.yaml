@@ -1,0 +1,25 @@
+graph_id: "skill_auto_handeye_calibration"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.35
+nodes:
+  - id: "move_ready"
+    kind: "action"
+    plugin: "teleop.move_ready"
+    params:
+      max_speed_rad_s: 0.35
+    next: "auto_handeye"
+  - id: "auto_handeye"
+    kind: "action"
+    plugin: "calibration.auto_handeye"
+    params:
+      mode: "eye_in_hand"
+      cam_id: "wrist_rgbd"
+      marker_size_m: 0.05
+      aruco_dict: "DICT_4X4_50"
+      num_poses: 8
+      max_speed_rad_s: 0.35

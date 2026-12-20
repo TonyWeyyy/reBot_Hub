@@ -1,0 +1,27 @@
+{
+  "id": "/mobile/",
+  "name": "ReBot Mobile — B601-RS 臂旁伴侣",
+  "short_name": "ReBot",
+  "description": "Seeed Studio B601-RS 手机桌面端伴侣：实时画面、语音安全直通、右滑审批与臂旁标定",
+  "start_url": "/mobile/",
+  "scope": "/mobile/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
+  "background_color": "#f4f7fb",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+graph_id: "skill_cartesian_impedance"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.40
+nodes:
+  - id: "cartesian_impedance"
+    kind: "action"
+    plugin: "force.cartesian_impedance"
+    params:
+      action: "start"
+      move_to_home: true
+      preset: "bouncy_qq"

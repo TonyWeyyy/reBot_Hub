@@ -1,0 +1,1416 @@
+"""HubRuntimeBridge & ControlLeaseManager connecting L2/L3 cleanly to L0 RT and L1 Sensor daemons."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from rebot_contracts import (
+    CameraFrameMeta,
+    ControlMode,
+    HardwareProfile,
+    JointState,
+    LeaseInfo,
+    ObstacleField,
+    RTCommandPacket,
+    SafetyStatus,
+    ShmCameraRingBuffer,
+    ShmCommandChannel,
+    ShmStateChannel,
+    ShmTactileChannel,
+    ShmWorldChannel,
+    TactileFrame,
+    get_active_log_session_dir,
+    get_hub_root,
+    log_hub_event,
+)
+from rebot_contracts.can_maintenance import owner_socket
+from rebot_rt_daemon.daemon import RTDaemonClient, ReBotRTDaemon
+from rebot_sensor_daemon import ReBotSensorDaemon
+
+from .belief_store import BeliefStore
+
+
+class ControlLeaseManager:
+    """Arbitrates exclusive motion ownership across Web, Desktop, Mobile, Agent, and Teleop."""
+
+    def __init__(self, robot_id: str = "b601_rs_primary", timeout_s: float = 3.0) -> None:
+        self.robot_id = robot_id
+        self.timeout_s = float(timeout_s)
+        self._lock = threading.RLock()
+        self._lease = LeaseInfo(robot_id=robot_id)
+
+    def current(self) -> LeaseInfo:
+        with self._lock:
+            self._expire_if_stale()
+            return self._lease.model_copy()
+
+    def _expire_if_stale(self) -> None:
+        if self._lease.lease_id:
+            age_s = (time.monotonic_ns() - self._lease.last_heartbeat_ns) * 1e-9
+            if age_s > self.timeout_s:
+                self._lease = LeaseInfo(robot_id=self.robot_id)
+
+    def acquire(
+        self,
+        holder: str,
+        mode: ControlMode,
+        *,
+        lease_id: str | None = None,
+        force: bool = False,
+    ) -> LeaseInfo:
+        with self._lock:
+            self._expire_if_stale()
+            if self._lease.lease_id and self._lease.holder != holder and not force:
+                raise RuntimeError(f"Control lease already held by '{self._lease.holder}'")
+            now_ns = time.monotonic_ns()
+            self._lease = LeaseInfo(
+                lease_id=lease_id or uuid.uuid4().hex[:16],
+                holder=holder,
+                robot_id=self.robot_id,
+                mode=mode,
+                acquired_ns=now_ns,
+                last_heartbeat_ns=now_ns,
+            )
+            return self._lease.model_copy()
+
+    def heartbeat(self, lease_id: str) -> LeaseInfo:
+        with self._lock:
+            if not self._lease.lease_id or self._lease.lease_id != lease_id:
+                raise RuntimeError("Invalid or expired control lease")
+            self._lease.last_heartbeat_ns = time.monotonic_ns()
+            return self._lease.model_copy()
+
+    def release(self, lease_id: str | None = None) -> LeaseInfo:
+        with self._lock:
+            if lease_id is None or self._lease.lease_id == lease_id:
+                self._lease = LeaseInfo(robot_id=self.robot_id)
+            return self._lease.model_copy()
+
+    def revoke_all(self) -> None:
+        with self._lock:
+            self._lease = LeaseInfo(robot_id=self.robot_id)
+
+
+class HubRuntimeBridge:
+    """Unified L2 bridge owning or attaching to L0 ReBotRTDaemon + L1 ReBotSensorDaemon."""
+
+    def __init__(
+        self,
+        profile: HardwareProfile,
+        belief: BeliefStore,
+        *,
+        backend: str = "mock",
+        mock_sensors: bool = True,
+        embedded: bool = True,
+        enable_evdev: bool = False,
+        shm_prefix: str = "rebot_shm",
+        socket_path: str | Path | None = None,
+        profile_path: str | Path | None = None,
+        split_rt_process: bool | None = None,
+    ) -> None:
+        self.profile = profile
+        self.profile_path = Path(profile_path).resolve() if profile_path is not None else None
+        self.belief = belief
+        self.robot_id = profile.primary_robot().robot_id
+        self.backend_name = backend
+        self.mock_sensors = bool(mock_sensors)
+        self.embedded = bool(embedded)
+        self._enable_evdev = bool(enable_evdev)
+        self._shm_prefix = shm_prefix
+        if socket_path is not None:
+            self._socket_path = Path(socket_path)
+        elif self.embedded and backend != "real":
+            self._socket_path = Path(
+                f"/tmp/rebot_hub/rt_{self.robot_id}_{backend}_{os.getpid()}_{uuid.uuid4().hex[:6]}.sock"
+            )
+        else:
+            self._socket_path = Path(f"/tmp/rebot_hub/rt_{self.robot_id}.sock")
+        if self.embedded and backend != "real" and shm_prefix == "rebot_shm":
+            self._shm_prefix = f"rb_{backend[:3]}_{os.getpid()}_{uuid.uuid4().hex[:4]}"
+        rt_py = get_hub_root() / ".envs" / "rt" / "bin" / "python"
+        if split_rt_process is None:
+            self.split_rt_process = bool(backend == "real" and embedded and self.profile_path is not None and rt_py.is_file())
+        else:
+            self.split_rt_process = bool(split_rt_process and self.profile_path is not None and rt_py.is_file())
+
+        self.leases = ControlLeaseManager(robot_id=self.robot_id)
+        self.rt_daemon: ReBotRTDaemon | None = None
+        self._rt_proc: subprocess.Popen[bytes] | None = None
+        self._rt_log_fh: Any = None
+        self.sensor_daemon: ReBotSensorDaemon | None = None
+        self._rpc_client: RTDaemonClient | None = None
+
+        self._shm_state: ShmStateChannel | None = None
+        self._shm_cmd: ShmCommandChannel | None = None
+        self._shm_tactile: ShmTactileChannel | None = None
+        self._shm_world: ShmWorldChannel | None = None
+        self._cam_rings: dict[str, ShmCameraRingBuffer] = {}
+
+        self._stop_evt = threading.Event()
+        self._sync_thread: threading.Thread | None = None
+        self._hb_seq = 0
+        self._cmd_lock = threading.Lock()
+        self._maintenance = threading.local()
+        self._started = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        if self.embedded:
+            # Recheck model inputs before loading either dynamics backend.
+            prof = self.profile
+            assets = prof.primary_robot().assets
+            compiled = None
+            if self.backend_name in ("mujoco", "real") or not (Path(assets.urdf).is_file() and Path(assets.mjcf).is_file()):
+                from rebot_urdf_studio import build_and_sync_profile
+
+                res = build_and_sync_profile(prof)
+                compiled = res.profile_snapshot_path
+                prof.primary_robot().assets.urdf = str(res.assembled.urdf_path)
+                prof.primary_robot().assets.mjcf = str(res.mjcf_path)
+
+            if self.split_rt_process and self.profile_path is not None:
+                # Hard process isolation: launch zero-AI L0 RT daemon inside .envs/rt/bin/python
+                rt_py = get_hub_root() / ".envs" / "rt" / "bin" / "python"
+                cmd = [
+                    str(rt_py),
+                    "-m",
+                    "rebot_rt_daemon.daemon",
+                    "--profile",
+                    str(compiled or self.profile_path),
+                    "--backend",
+                    self.backend_name,
+                    "--socket",
+                    str(self._socket_path),
+                    "--shm-prefix",
+                    self._shm_prefix,
+                ]
+                if not self._enable_evdev:
+                    cmd.append("--no-evdev")
+                session_dir = get_active_log_session_dir()
+                rt_out: Any = None
+                if session_dir is not None:
+                    try:
+                        self._rt_log_fh = (session_dir / "rt_daemon.log").open("a", encoding="utf-8")
+                        rt_out = self._rt_log_fh
+                    except OSError:
+                        self._rt_log_fh = None
+                log_hub_event(
+                    "runtime_bridge",
+                    "spawn_rt_process",
+                    level="INFO",
+                    summary=f"Spawning isolated .envs/rt daemon ({self.backend_name})",
+                    data={"cmd": cmd},
+                )
+                self._rt_proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(get_hub_root()),
+                    stdout=rt_out,
+                    stderr=subprocess.STDOUT if rt_out is not None else None,
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if self._rt_proc.poll() is not None:
+                        raise RuntimeError(f"Isolated .envs/rt daemon exited early (rc={self._rt_proc.returncode})")
+                    if self._socket_path.exists():
+                        try:
+                            self._shm_state = ShmStateChannel(
+                                self.robot_id, create=False, prefix=f"{self._shm_prefix}_state"
+                            )
+                            self._shm_cmd = ShmCommandChannel(
+                                self.robot_id, create=False, prefix=f"{self._shm_prefix}_cmd"
+                            )
+                            self._shm_world = ShmWorldChannel(f"{self._shm_prefix}_world", create=False)
+                            self._rpc_client = RTDaemonClient(self._socket_path)
+                            break
+                        except FileNotFoundError:
+                            pass
+                    time.sleep(0.05)
+                if self._rpc_client is None:
+                    try:
+                        if self._rt_proc.poll() is None:
+                            self._rt_proc.terminate()
+                            self._rt_proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            self._rt_proc.kill()
+                        except Exception:
+                            pass
+                    self._rt_proc = None
+                    raise RuntimeError("Timed out waiting for isolated .envs/rt daemon socket & SHM")
+            else:
+                self.rt_daemon = ReBotRTDaemon(
+                    prof,
+                    backend_override=self.backend_name,
+                    socket_path=self._socket_path,
+                    shm_prefix=self._shm_prefix,
+                    enable_keyboard_evdev=self._enable_evdev,
+                )
+                self.rt_daemon.start()
+
+            try:
+                self.sensor_daemon = ReBotSensorDaemon(
+                    prof,
+                    force_mock=self.mock_sensors,
+                    shm_prefix=self._shm_prefix,
+                )
+                self.sensor_daemon.start()
+            except Exception:
+                self.stop()
+                raise
+        else:
+            self._rpc_client = RTDaemonClient(self._socket_path)
+            self._shm_state = ShmStateChannel(self.robot_id, create=False, prefix=f"{self._shm_prefix}_state")
+            self._shm_cmd = ShmCommandChannel(self.robot_id, create=False, prefix=f"{self._shm_prefix}_cmd")
+            try:
+                self._shm_tactile = ShmTactileChannel(self.robot_id, create=False, prefix=f"{self._shm_prefix}_tactile")
+            except FileNotFoundError:
+                self._shm_tactile = None
+            try:
+                self._shm_world = ShmWorldChannel(f"{self._shm_prefix}_world", create=False)
+            except FileNotFoundError:
+                self._shm_world = None
+            for cam in self.profile.cameras:
+                try:
+                    self._cam_rings[cam.cam_id] = ShmCameraRingBuffer(
+                        cam.cam_id, width=cam.width, height=cam.height, create=False, prefix=f"{self._shm_prefix}_cam"
+                    )
+                except FileNotFoundError:
+                    pass
+
+        self._stop_evt.clear()
+        self._sync_thread = threading.Thread(target=self._sync_belief_loop, daemon=True, name="rebot-belief-sync")
+        self._sync_thread.start()
+        self._started = True
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._sync_thread is not None:
+            self._sync_thread.join(timeout=1.5)
+            self._sync_thread = None
+        if self.sensor_daemon is not None:
+            self.sensor_daemon.stop()
+            self.sensor_daemon = None
+        if self.rt_daemon is not None:
+            self.rt_daemon.stop()
+            self.rt_daemon = None
+        if self._rt_proc is not None:
+            try:
+                if self._rt_proc.poll() is None:
+                    self._rt_proc.send_signal(signal.SIGTERM)
+                    # Allow up to 15.0s for full drop-proof smoothstep safe-homing before SIGKILL
+                    self._rt_proc.wait(timeout=15.0)
+            except Exception:
+                try:
+                    self._rt_proc.kill()
+                    self._rt_proc.wait(timeout=1.5)
+                except Exception:
+                    pass
+            self._rt_proc = None
+        if self._rt_log_fh is not None:
+            try:
+                self._rt_log_fh.flush()
+                self._rt_log_fh.close()
+            except Exception:
+                pass
+            self._rt_log_fh = None
+        for ch in (self._shm_state, self._shm_cmd, self._shm_tactile, self._shm_world, *self._cam_rings.values()):
+            if ch is not None:
+                ch.close()
+        self._shm_state = None
+        self._shm_cmd = None
+        self._shm_tactile = None
+        self._shm_world = None
+        self._rpc_client = None
+        self._cam_rings.clear()
+        if self.embedded:
+            try:
+                self._socket_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        self._started = False
+
+    def _sync_belief_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            if self._rt_proc is not None and self._rt_proc.poll() is not None:
+                # L0 RT subprocess died unexpectedly -> surface DISCONNECTED + E-Stop immediately
+                self.belief.update_safety(
+                    SafetyStatus(
+                        robot_id=self.robot_id,
+                        active_mode=ControlMode.DISCONNECTED,
+                        motors_enabled=False,
+                        estop_latched=True,
+                        rt_connected=False, can_error="实时服务进程已退出，请重启 Hub",
+                        estop_source=f"rt_process_exited_rc_{self._rt_proc.returncode}",
+                    )
+                )
+            else:
+                st = self.read_joint_state()
+                if st is not None:
+                    self.belief.update_joint_state(st)
+                try:
+                    self.belief.update_safety(self.get_safety_status())
+                except Exception:
+                    if self.backend_name == "real":
+                        self.belief.update_safety(
+                            SafetyStatus(
+                                robot_id=self.robot_id,
+                                active_mode=ControlMode.DISCONNECTED,
+                                motors_enabled=False,
+                                estop_latched=True,
+                                rt_connected=False, can_error="实时服务状态不可用",
+                                estop_source="rt_rpc_unreachable",
+                            )
+                        )
+            tf = self.read_tactile()
+            if tf is not None:
+                self.belief.update_tactile(tf)
+            # Zero-copy header-only camera meta sync (eliminates 200-500 MB/s RGB+Depth memcpy at 25 Hz)
+            for cam_id in self.active_camera_ids():
+                try:
+                    meta = self.read_camera_meta(cam_id)
+                except Exception:
+                    continue
+                if meta is not None:
+                    self.belief.update_camera_meta(meta)
+            self._stop_evt.wait(timeout=0.04)  # 25 Hz hot sync
+
+    # ── Telemetry & Sensor Readers ────────────────────────────────────────
+    def active_camera_ids(self) -> list[str]:
+        if self.sensor_daemon is not None:
+            return list(self.sensor_daemon.active_cameras)
+        return list(self._cam_rings.keys())
+
+    def get_camera_hardware_info(self) -> dict[str, dict[str, Any]]:
+        if self.sensor_daemon is not None and hasattr(self.sensor_daemon, "get_camera_hardware_info"):
+            try:
+                return dict(self.sensor_daemon.get_camera_hardware_info())
+            except Exception:
+                return {}
+        return {}
+
+    def read_joint_state(self) -> JointState | None:
+        if self.rt_daemon is not None and self.rt_daemon.shm_state is not None:
+            return self.rt_daemon.shm_state.read()
+        if self._shm_state is not None:
+            return self._shm_state.read()
+        return None
+
+    def read_tactile(self) -> TactileFrame | None:
+        if self.sensor_daemon is not None and self.sensor_daemon.shm_tactile is not None:
+            return self.sensor_daemon.shm_tactile.read()
+        if self.rt_daemon is not None and self.rt_daemon.shm_tactile is not None:
+            return self.rt_daemon.shm_tactile.read()
+        if self._shm_tactile is not None:
+            return self._shm_tactile.read()
+        return None
+
+    def read_camera(
+        self, cam_id: str = "wrist_rgbd", *, max_age_s: float | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None, CameraFrameMeta] | None:
+        if self.sensor_daemon is not None:
+            if cam_id in self.sensor_daemon.camera_warming or self.sensor_daemon.camera_switching(cam_id):
+                return None
+            ring = self.sensor_daemon.cam_rings.get(cam_id)
+            if ring is not None:
+                try:
+                    return ring.read_latest(max_age_s=max_age_s)
+                except (TypeError, ValueError, BufferError):
+                    return None
+        ring = self._cam_rings.get(cam_id)
+        if ring is not None:
+            try:
+                return ring.read_latest(max_age_s=max_age_s)
+            except (TypeError, ValueError, BufferError):
+                return None
+        return None
+
+    def read_camera_fused(
+        self,
+        cam_id: str = "wrist_rgbd",
+        *,
+        frames: int = 3,
+        timeout_s: float = 0.25,
+        max_age_s: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, CameraFrameMeta] | None:
+        """Capture `frames` RGB-D samples and return non-zero pixel-wise median depth (rebot_grasp parity)."""
+        if int(frames) <= 1 or self.mock_sensors:
+            return self.read_camera(cam_id, max_age_s=max_age_s)
+        first = self.read_camera(cam_id, max_age_s=max_age_s)
+        if first is None:
+            return None
+        latest_rgb, first_depth, latest_meta = first
+        if first_depth is None:
+            return first
+
+        depths: list[np.ndarray] = [np.asarray(first_depth, dtype=np.float32)]
+        last_seq = int(getattr(latest_meta, "seq", 0))
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        while len(depths) < int(frames) and time.monotonic() < deadline:
+            time.sleep(0.015)
+            nxt = self.read_camera(cam_id, max_age_s=max_age_s)
+            if nxt is None:
+                continue
+            rgb_n, depth_n, meta_n = nxt
+            seq_n = int(getattr(meta_n, "seq", 0))
+            if seq_n == last_seq:
+                continue
+            last_seq = seq_n
+            latest_rgb, latest_meta = rgb_n, meta_n
+            if depth_n is not None and depth_n.shape == depths[0].shape:
+                depths.append(np.asarray(depth_n, dtype=np.float32))
+
+        if len(depths) == 1:
+            return latest_rgb, depths[0], latest_meta
+
+        stack = np.stack(depths, axis=0)
+        valid = np.isfinite(stack) & (stack > 0.0)
+        masked = np.where(valid, stack, np.nan)
+        with np.errstate(all="ignore"):
+            fused = np.nanmedian(masked, axis=0)
+        fused = np.where(np.isfinite(fused), fused, 0.0).astype(np.float32)
+        return latest_rgb, fused, latest_meta
+
+    def read_camera_meta(self, cam_id: str = "wrist_rgbd", *, max_age_s: float | None = None) -> CameraFrameMeta | None:
+        if self.sensor_daemon is not None:
+            if cam_id in self.sensor_daemon.camera_warming or self.sensor_daemon.camera_switching(cam_id):
+                return None
+            ring = self.sensor_daemon.cam_rings.get(cam_id)
+            if ring is not None:
+                try:
+                    return ring.read_latest_meta(max_age_s=max_age_s)
+                except (TypeError, ValueError, BufferError):
+                    return None
+        ring = self._cam_rings.get(cam_id)
+        if ring is not None:
+            try:
+                return ring.read_latest_meta(max_age_s=max_age_s)
+            except (TypeError, ValueError, BufferError):
+                return None
+        return None
+
+    def rebind_cameras(self, cameras: list[Any], *, skip_manual_bind: bool = False) -> dict[str, Any]:
+        """Hot-rebind live camera drivers & SHM rings in ReBotSensorDaemon without gateway restart."""
+        if self.sensor_daemon is not None and hasattr(self.sensor_daemon, "rebind_cameras"):
+            res = self.sensor_daemon.rebind_cameras(cameras, skip_manual_bind=skip_manual_bind)
+            # Prune stale camera metas from belief store
+            active = set(self.active_camera_ids())
+            with self.belief._lock:
+                for cid in list(self.belief.camera_metas.keys()):
+                    if cid not in active:
+                        self.belief.camera_metas.pop(cid, None)
+            return res
+        return {"ok": False, "error": "sensor_daemon_not_embedded"}
+
+    def is_rt_connected(self) -> bool:
+        if self.rt_daemon is not None:
+            return bool(self._started)
+        if self._rpc_client is not None:
+            if self._rt_proc is not None and self._rt_proc.poll() is not None:
+                return False
+            return Path(self._rpc_client.socket_path).exists() and self._socket_path.exists()
+        return False
+
+    def _rpc_status(self, payload: dict[str, Any]) -> SafetyStatus:
+        assert self._rpc_client is not None
+        try:
+            resp = self._rpc_client.call(payload)
+        except TimeoutError as exc:
+            raise RuntimeError(f"实时服务响应超时（{payload['op']}），请刷新确认实际状态") from exc
+        except (OSError, ValueError) as exc:
+            if self._rt_proc is not None and self._rt_proc.poll() is not None:
+                raise RuntimeError("实时服务进程已退出，请重启 Hub") from exc
+            raise RuntimeError(f"实时服务通信断开（{self._socket_path} 不可达），请检查服务") from exc
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("error", f"RT RPC '{payload.get('op')}' failed")))
+        return SafetyStatus.model_validate(resp["status"])
+
+    def write_obstacles(self, field: ObstacleField) -> None:
+        self.belief.update_obstacles(field)
+        if self.rt_daemon is not None and self.rt_daemon.shm_world is not None:
+            self.rt_daemon.shm_world.write_obstacles(field)
+        elif self._shm_world is not None:
+            self._shm_world.write_obstacles(field)
+
+    # ── Control Plane RPC wrappers ────────────────────────────────────────
+    def get_safety_status(self) -> SafetyStatus:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_safety_status()
+        try:
+            return self.live_safety_status()
+        except (RuntimeError, ValueError) as exc:
+            if self.backend_name == "real":
+                return SafetyStatus(robot_id=self.robot_id, rt_connected=False, can_error=str(exc),
+                                    active_mode=ControlMode.DISCONNECTED, estop_latched=True,
+                                    estop_source="rt_rpc_unreachable")
+            return SafetyStatus(robot_id=self.robot_id, rt_connected=False)
+
+    def enable_motors(self) -> SafetyStatus:
+        if self.rt_daemon is not None:
+            st = self.rt_daemon.enable_motors()
+        elif self._rpc_client is not None:
+            st = self._rpc_status({"op": "enable"})
+        else:
+            raise RuntimeError("实时服务未连接")
+        self.belief.update_safety(st)
+        return st
+
+    def disable_motors(self) -> SafetyStatus:
+        self.leases.revoke_all()
+        if self.rt_daemon is not None:
+            st = self.rt_daemon.request_safe_home(disable_on_done=True)
+        elif self._rpc_client is not None:
+            st = self._rpc_status({"op": "disable"})
+        else:
+            st = self.get_safety_status()
+        self.belief.update_safety(st)
+        return st
+
+    def safe_home(self, disable_on_done: bool = False) -> SafetyStatus:
+        self.leases.revoke_all()
+        if self.rt_daemon is not None:
+            st = self.rt_daemon.request_safe_home(disable_on_done=disable_on_done)
+        elif self._rpc_client is not None:
+            st = self._rpc_status({"op": "safe_home", "disable_on_done": disable_on_done})
+        else:
+            st = self.get_safety_status()
+        self.belief.update_safety(st)
+        return st
+
+    def live_safety_status(self) -> SafetyStatus:
+        """Never substitute the default disabled status when deciding CAN ownership."""
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_safety_status()
+        if self._rpc_client is None:
+            raise RuntimeError("实时服务未连接")
+        return self._rpc_status({"op": "status"})
+
+    def _bus_request(self, op: str, **args: Any) -> SafetyStatus:
+        if self.rt_daemon is not None:
+            return getattr(self.rt_daemon, op)(**args)
+        if self._rpc_client is None:
+            raise RuntimeError("实时服务未连接")
+        return self._rpc_status({"op": op, **args})
+
+    def release_bus(self, *, setup: bool = False) -> SafetyStatus:
+        if getattr(self._maintenance, "owner", None):
+            raise RuntimeError("当前操作已持有 CAN 维护权")
+        operation = uuid.uuid4().hex
+        owner = owner_socket(operation)
+        self._maintenance.owner = (operation, owner)
+        try:
+            st = self._bus_request("release_bus", operation=operation, setup=setup)
+            if not st.bus_released or st.can_operation_id != operation or st.motors_enabled:
+                raise RuntimeError("未确认 CAN 总线释放，已取消操作")
+            self.belief.update_safety(st)
+            return st
+        except BaseException as exc:
+            # Never start a scan/write after losing the acknowledgement.
+            # If even status is unavailable, closing owner wakes the L0 reaper.
+            try:
+                if isinstance(exc.__cause__, (OSError, ValueError)):
+                    current = self.live_safety_status()
+                    if current.can_operation_id == operation:
+                        self.reacquire_bus(failed_setup=setup)
+            finally:
+                owner.close()
+                self._maintenance.owner = None
+            raise
+
+    def reacquire_bus(self, *, failed_setup: bool = False, expected_ifindex: int | None = None) -> SafetyStatus:
+        active = getattr(self._maintenance, "owner", None)
+        if not active:
+            raise RuntimeError("当前操作没有 CAN 维护权")
+        operation, owner = active
+        try:
+            try:
+                st = self._bus_request("reacquire_bus", operation=operation, failed_setup=failed_setup,
+                                       expected_ifindex=expected_ifindex)
+            except RuntimeError as exc:
+                if not isinstance(exc.__cause__, (OSError, ValueError)):
+                    raise
+                st = self.live_safety_status()
+                if st.can_last_operation_id != operation or st.bus_released:
+                    raise
+            if st.bus_released or st.can_last_operation_id != operation:
+                raise RuntimeError("实时服务未确认本次总线接管")
+            self.belief.update_safety(st)
+            if st.can_error and not failed_setup:
+                raise RuntimeError(st.can_error)
+            return st
+        finally:
+            owner.close()
+            self._maintenance.owner = None
+
+    def get_motor_telemetry_snapshot(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_motor_telemetry_snapshot()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "motor_telemetry"})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def set_mit_gains(self, kp: list[float], kd_near: list[float], kd_far: list[float]) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            self.rt_daemon.set_mit_gains(kp, kd_near, kd_far)
+            return {"ok": True}
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "set_mit_gains", "kp": kp, "kd_near": kd_near, "kd_far": kd_far})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def start_gravity_trim_probe(
+        self,
+        q_target: list[float],
+        direction: int = 1,
+        *,
+        creep_speed_rad_s: float = 0.055,
+        settle_timeout_s: float = 1.2,
+        capture_s: float = 0.35,
+        max_dev_rad: float = 0.09,
+        kp_probe: list[float] | None = None,
+        kd_probe: list[float] | None = None,
+    ) -> dict[str, Any]:
+        qt = [float(x) for x in q_target[:6]]
+        if self.rt_daemon is not None:
+            return self.rt_daemon.start_gravity_trim_probe(
+                qt,
+                int(direction),
+                creep_speed_rad_s=float(creep_speed_rad_s),
+                settle_timeout_s=float(settle_timeout_s),
+                capture_s=float(capture_s),
+                max_dev_rad=float(max_dev_rad),
+                kp_probe=kp_probe,
+                kd_probe=kd_probe,
+            )
+        if self._rpc_client is not None:
+            payload: dict[str, Any] = {
+                "op": "start_gravity_trim_probe",
+                "q_target": qt,
+                "direction": int(direction),
+                "creep_speed_rad_s": float(creep_speed_rad_s),
+                "settle_timeout_s": float(settle_timeout_s),
+                "capture_s": float(capture_s),
+                "max_dev_rad": float(max_dev_rad),
+            }
+            if kp_probe is not None:
+                payload["kp_probe"] = [float(x) for x in kp_probe[:6]]
+            if kd_probe is not None:
+                payload["kd_probe"] = [float(x) for x in kd_probe[:6]]
+            return self._rpc_client.call(payload)
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def get_gravity_trim_probe(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_gravity_trim_probe()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "get_gravity_trim_probe"})
+        return {"ok": False, "active": False, "done": False, "error": "no_rt_backend"}
+
+    def stop_gravity_trim_probe(self, reason: str = "stopped_by_caller") -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.stop_gravity_trim_probe(reason)
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "stop_gravity_trim_probe", "reason": str(reason)})
+        return {"ok": False, "active": False, "done": False, "error": "no_rt_backend"}
+
+    def set_deadman_required(self, required: bool) -> SafetyStatus:
+        if self.rt_daemon is not None:
+            with self.rt_daemon._state_lock:
+                self.rt_daemon._deadman_required = bool(required)
+            st = self.rt_daemon.get_safety_status()
+        elif self._rpc_client is not None:
+            st = self._rpc_status({"op": "set_deadman_required", "required": bool(required)})
+        else:
+            st = self.get_safety_status()
+        self.belief.update_safety(st)
+        return st
+
+    def set_cbf_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        safety_margin_m: float | None = None,
+        alpha_gain: float | None = None,
+    ) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_cbf_config(
+                enabled=enabled,
+                safety_margin_m=safety_margin_m,
+                alpha_gain=alpha_gain,
+            )
+        if self._rpc_client is not None:
+            return self._rpc_client.call(
+                {
+                    "op": "set_cbf_config",
+                    "enabled": enabled,
+                    "safety_margin_m": safety_margin_m,
+                    "alpha_gain": alpha_gain,
+                }
+            )
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def set_tactile_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        force_tier: str | None = None,
+    ) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_tactile_config(enabled=enabled, force_tier=force_tier)
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "set_tactile_config", "enabled": enabled, "force_tier": force_tier})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def set_gripper_range(self, closed_deg: float, open_deg: float) -> dict[str, Any]:
+        c_deg = float(closed_deg)
+        o_deg = float(open_deg)
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_gripper_range(c_deg, o_deg)
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "set_gripper_range", "closed_deg": c_deg, "open_deg": o_deg})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def gripper_force_close(
+        self,
+        *,
+        force_tier: str = "L4_standard",
+        timeout_s: float = 4.5,
+        close_torque_nm: float | None = None,
+        hold_torque_nm: float | None = None,
+        post_contact_close_rad: float | None = None,
+    ) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.gripper_force_close(
+                force_tier=force_tier,
+                timeout_s=timeout_s,
+                close_torque_nm=close_torque_nm,
+                hold_torque_nm=hold_torque_nm,
+                post_contact_close_rad=post_contact_close_rad,
+            )
+        if self._rpc_client is not None:
+            return self._rpc_client.call(
+                {
+                    "op": "gripper_force_close",
+                    "force_tier": str(force_tier),
+                    "timeout_s": float(timeout_s),
+                    "close_torque_nm": close_torque_nm,
+                    "hold_torque_nm": hold_torque_nm,
+                    "post_contact_close_rad": post_contact_close_rad,
+                }
+            )
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def gripper_force_status(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.gripper_force_status()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "gripper_force_status"})
+        return {"ok": False, "active": False, "is_holding": False, "error": "no_rt_backend"}
+
+    def gripper_force_release(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.gripper_force_release()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "gripper_force_release"})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def assembly_update(self, action: str, profile: HardwareProfile | None = None):
+        if self.rt_daemon is not None:
+            result = self.rt_daemon.assembly_update(action, profile)
+        elif self._rpc_client is not None:
+            result = self._rpc_client.call({"op": "assembly_update", "action": action,
+                "profile": profile.model_dump(mode="json") if profile else None}, timeout_s=15)
+        else:
+            raise RuntimeError("RT daemon unavailable")
+        if not result.get("ok") or (profile and result.get("assembly_hash") != profile.primary_robot().assets.compiled_hash):
+            raise RuntimeError(result.get("error") or "RT model hash mismatch")
+
+    def reload_dynamics(
+        self,
+        urdf_path: str | Path,
+        *,
+        extra_payload_mass_kg: float | None = None,
+        extra_payload_com_link6_m: list[float] | tuple[float, float, float] | None = None,
+    ) -> dict[str, Any]:
+        """Hot-reload L0 Pinocchio gravity/dynamics model in-process or over isolated .envs/rt RPC."""
+        if self.rt_daemon is not None:
+            return self.rt_daemon.reload_dynamics(
+                urdf_path,
+                extra_payload_mass_kg=extra_payload_mass_kg,
+                extra_payload_com_link6_m=extra_payload_com_link6_m,
+            )
+        if self._rpc_client is not None:
+            return self._rpc_client.call(
+                {
+                    "op": "reload_dynamics",
+                    "urdf_path": str(urdf_path),
+                    "extra_payload_mass_kg": extra_payload_mass_kg,
+                    "extra_payload_com_link6_m": list(extra_payload_com_link6_m) if extra_payload_com_link6_m is not None else None,
+                }
+            )
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def set_gravity_scale(
+        self,
+        gravity_ff_scale: list[float],
+        *,
+        gravity_ff_bias_nm: list[float] | None = None,
+        gravity_payload_delta_inertial: list[float] | None = None,
+        gravity_static_delta: list[float] | None = None,
+        gravity_static_delta_hash: str | None = None,
+        gravity_model_mode: str | None = None,
+        gravity_static_base_cols: list[int] | None = None,
+        gravity_static_base_params: list[float] | None = None,
+        gravity_static_base_offset_nm: list[float] | None = None,
+        gravity_static_base_hash: str | None = None,
+        gravity_stale: bool | None = None,
+    ) -> dict[str, Any]:
+        """Hot-reload calibrated gravity_ff_scale, bounded bias, payload delta, static delta, and static_base_v2 into L0 RT daemon."""
+        svals = [float(x) for x in gravity_static_delta] if gravity_static_delta is not None else None
+        vals = [float(x) for x in gravity_ff_scale[:6]]
+        bvals = [float(x) for x in gravity_ff_bias_nm[:6]] if gravity_ff_bias_nm is not None else None
+        pvals = [float(x) for x in gravity_payload_delta_inertial[:4]] if gravity_payload_delta_inertial is not None else None
+        sb_cols = [int(x) for x in gravity_static_base_cols] if gravity_static_base_cols is not None else None
+        sb_params = [float(x) for x in gravity_static_base_params] if gravity_static_base_params is not None else None
+        sb_off = [float(x) for x in gravity_static_base_offset_nm[:6]] if gravity_static_base_offset_nm is not None else None
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_gravity_scale(
+                vals,
+                gravity_ff_bias_nm=bvals,
+                gravity_payload_delta_inertial=pvals,
+                gravity_static_delta=svals,
+                gravity_static_delta_hash=gravity_static_delta_hash,
+                gravity_model_mode=gravity_model_mode,
+                gravity_static_base_cols=sb_cols,
+                gravity_static_base_params=sb_params,
+                gravity_static_base_offset_nm=sb_off,
+                gravity_static_base_hash=gravity_static_base_hash,
+                gravity_stale=gravity_stale,
+            )
+        if self._rpc_client is not None:
+            payload: dict[str, Any] = {
+                "op": "set_gravity_scale",
+                "gravity_ff_scale": vals,
+                "gravity_stale": gravity_stale,
+            }
+            if bvals is not None:
+                payload["gravity_ff_bias_nm"] = bvals
+            if pvals is not None:
+                payload["gravity_payload_delta_inertial"] = pvals
+            if svals is not None:
+                payload["gravity_static_delta"] = svals
+                payload["gravity_static_delta_hash"] = str(gravity_static_delta_hash or "")
+            if gravity_model_mode is not None:
+                payload["gravity_model_mode"] = str(gravity_model_mode)
+            if sb_cols is not None:
+                payload["gravity_static_base_cols"] = sb_cols
+            if sb_params is not None:
+                payload["gravity_static_base_params"] = sb_params
+            if sb_off is not None:
+                payload["gravity_static_base_offset_nm"] = sb_off
+            if gravity_static_base_hash is not None:
+                payload["gravity_static_base_hash"] = str(gravity_static_base_hash)
+            return self._rpc_client.call(payload)
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def set_dynamics_model(self, **kwargs: Any) -> dict[str, Any]:
+        """Hot-reload two-stage static_base_v2 + Stage-2 SDP inertias/friction and runtime FF toggles into L0 RT daemon."""
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_dynamics_model(**kwargs)
+        if self._rpc_client is not None:
+            payload = {"op": "set_dynamics_model"}
+            payload.update(kwargs)
+            return self._rpc_client.call(payload)
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def reload_handeye(self, cam_id: str | None = None) -> None:
+        if self.sensor_daemon is not None:
+            self.sensor_daemon.reload_handeye(cam_id)
+
+    def set_free_teach(self, active: bool, *, holder: str = "kinesthetic_teach") -> SafetyStatus:
+        """Enter or exit L0 zero-stiffness gravity-compensated FREE_TEACH mode."""
+        if active:
+            st_cur = self.get_safety_status()
+            if not st_cur.motors_enabled:
+                self.enable_motors()
+            lease = self.acquire_motion_lease(holder, ControlMode.FREE_TEACH, auto_enable_in_sim=True)
+            self._free_teach_lease_id = lease.lease_id
+            st = self.get_safety_status()
+        else:
+            ft_lid = getattr(self, "_free_teach_lease_id", None)
+            self._free_teach_lease_id = None
+            st = self.release_motion_lease(ft_lid)
+        self.belief.update_safety(st)
+        return st
+
+    def set_cartesian_impedance(
+        self,
+        active: bool,
+        *,
+        config: dict[str, Any] | None = None,
+        holder: str = "cartesian_impedance",
+    ) -> dict[str, Any]:
+        """Enter or exit L0 6-DoF Cartesian impedance / damped-gravity mode."""
+        if active:
+            st_cur = self.get_safety_status()
+            if not st_cur.motors_enabled:
+                self.enable_motors()
+            if config:
+                self.update_cartesian_impedance(config, recenter=False)
+            lease = self.acquire_motion_lease(holder, ControlMode.CARTESIAN_IMPEDANCE, auto_enable_in_sim=True)
+            self._cart_imp_lease_id = lease.lease_id
+            if config:
+                self.update_cartesian_impedance(config, recenter=False)
+            st = self.get_safety_status()
+        else:
+            imp_lid = getattr(self, "_cart_imp_lease_id", None)
+            self._cart_imp_lease_id = None
+            st = self.release_motion_lease(imp_lid)
+        self.belief.update_safety(st)
+        return self.get_cartesian_impedance_status()
+
+    def update_cartesian_impedance(
+        self,
+        config: dict[str, Any],
+        *,
+        recenter: bool = False,
+    ) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_cartesian_impedance_config(config, recenter=bool(recenter))
+        if self._rpc_client is not None:
+            return self._rpc_client.call(
+                {
+                    "op": "set_cartesian_impedance_config",
+                    "config": dict(config),
+                    "recenter": bool(recenter),
+                }
+            )
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def recenter_cartesian_impedance(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.recenter_cartesian_impedance()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "recenter_cartesian_impedance"})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def get_cartesian_impedance_status(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_cartesian_impedance_status()
+        if self._rpc_client is not None:
+            try:
+                return self._rpc_client.call({"op": "get_cartesian_impedance_status"})
+            except (OSError, TimeoutError, ValueError):
+                pass
+        return {"ok": False, "active": False, "error": "no_rt_backend"}
+
+    def set_tcp_pivot(
+        self,
+        active: bool,
+        *,
+        config: dict[str, Any] | None = None,
+        holder: str = "tcp_pivot",
+    ) -> dict[str, Any]:
+        """Enter or exit L0 200 Hz closed-loop fixed-TCP multi-pose mode."""
+        if active:
+            st_cur = self.get_safety_status()
+            if not st_cur.motors_enabled:
+                self.enable_motors()
+            if config:
+                self.update_tcp_pivot(config, recenter=False)
+            lease = self.acquire_motion_lease(holder, ControlMode.TCP_PIVOT, auto_enable_in_sim=True)
+            self._tcp_pivot_lease_id = lease.lease_id
+            if config:
+                self.update_tcp_pivot(config, recenter=False)
+            st = self.get_safety_status()
+        else:
+            piv_lid = getattr(self, "_tcp_pivot_lease_id", None)
+            self._tcp_pivot_lease_id = None
+            st = self.release_motion_lease(piv_lid)
+        self.belief.update_safety(st)
+        return self.get_tcp_pivot_status()
+
+    def update_tcp_pivot(
+        self,
+        config: dict[str, Any],
+        *,
+        recenter: bool = False,
+    ) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_tcp_pivot_config(config, recenter=bool(recenter))
+        if self._rpc_client is not None:
+            return self._rpc_client.call(
+                {
+                    "op": "set_tcp_pivot_config",
+                    "config": dict(config),
+                    "recenter": bool(recenter),
+                }
+            )
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def recenter_tcp_pivot(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.recenter_tcp_pivot()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "recenter_tcp_pivot"})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def toggle_tcp_pivot_pause(self, running: bool | None = None) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.toggle_tcp_pivot_pause(running=running)
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "toggle_tcp_pivot_pause", "running": running})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def stop_tcp_pivot(self, *, return_to_anchor: bool = True) -> dict[str, Any]:
+        self._tcp_pivot_lease_id = None
+        if self.rt_daemon is not None:
+            return self.rt_daemon.stop_tcp_pivot(return_to_anchor=bool(return_to_anchor))
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "stop_tcp_pivot", "return_to_anchor": bool(return_to_anchor)})
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def get_tcp_pivot_status(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_tcp_pivot_status()
+        if self._rpc_client is not None:
+            try:
+                return self._rpc_client.call({"op": "get_tcp_pivot_status"})
+            except (OSError, TimeoutError, ValueError):
+                pass
+        return {"ok": False, "active": False, "error": "no_rt_backend"}
+
+    def trigger_estop(self, source: str = "hub") -> SafetyStatus:
+        self.leases.revoke_all()
+        if self.rt_daemon is not None:
+            st = self.rt_daemon.trigger_estop(source=source)
+        elif self._rpc_client is not None:
+            st = self._rpc_status({"op": "estop", "source": source})
+        else:
+            st = self.get_safety_status()
+        self.belief.update_safety(st)
+        return st
+
+    def clear_estop(self) -> SafetyStatus:
+        if self.rt_daemon is not None:
+            st = self.rt_daemon.clear_estop()
+        elif self._rpc_client is not None:
+            st = self._rpc_status({"op": "clear_estop"})
+        else:
+            st = self.get_safety_status()
+        self.belief.update_safety(st)
+        return st
+
+    def acquire_motion_lease(
+        self,
+        holder: str,
+        mode: ControlMode,
+        *,
+        auto_enable_in_sim: bool = True,
+    ) -> LeaseInfo:
+        from rebot_contracts.workspace import motion_scope, MotionSafetyScope
+        st = self.get_safety_status()
+        # Some simulated plugins release their stream before the simulated plant settles.
+        # Never queue a deferred operator command on physical hardware.
+        if self.backend_name in ("mock", "mujoco") and motion_scope(holder) == MotionSafetyScope.NORMAL:
+            deadline = time.monotonic() + 2.
+            while (st.motion_safety_scope != "normal" and not st.active_lease.lease_id
+                   and st.active_mode == ControlMode.HOLD_GRAVITY and time.monotonic() < deadline):
+                time.sleep(.01)
+                st = self.get_safety_status()
+        if not st.motors_enabled and auto_enable_in_sim and self.backend_name in ("mock", "mujoco"):
+            self.enable_motors()
+        if self.rt_daemon is not None:
+            try:
+                lease = self.rt_daemon.acquire_lease(holder, mode, motion_scope(holder))
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "Lease currently held by " in msg:
+                    raise RuntimeError(f"{msg}（运动租约正在被占用，请先退出对应控制模式再试）") from exc
+                raise
+            self.leases.acquire(holder, mode, lease_id=lease.lease_id, force=True)
+            return lease
+        if self._rpc_client is not None:
+            resp = self._rpc_client.call({"op": "acquire_lease", "holder": holder, "mode": int(mode), "scope": motion_scope(holder).value})
+            if not resp.get("ok"):
+                err_msg = str(resp.get("error", "acquire_lease failed"))
+                if "Lease currently held by " in err_msg:
+                    err_msg = f"{err_msg}（运动租约正在被占用，请先退出对应控制模式再试）"
+                raise RuntimeError(err_msg)
+            lease = LeaseInfo.model_validate(resp["lease"])
+            self.leases.acquire(holder, mode, lease_id=lease.lease_id, force=True)
+            return lease
+        return self.leases.acquire(holder, mode)
+
+    def release_motion_lease(self, lease_id: str | None = None) -> SafetyStatus:
+        self.leases.release(lease_id)
+        if self.rt_daemon is not None:
+            return self.rt_daemon.release_lease(lease_id)
+        if self._rpc_client is not None:
+            return self._rpc_status({"op": "release_lease", "lease_id": lease_id})
+        return self.get_safety_status()
+
+    def send_rt_command(self, cmd: RTCommandPacket) -> None:
+        with self._cmd_lock:
+            if cmd.lease_id:
+                try:
+                    self.leases.heartbeat(cmd.lease_id)
+                except Exception:
+                    pass
+            self._hb_seq += 1
+            cmd.heartbeat_seq = self._hb_seq
+            cmd.monotonic_ns = time.monotonic_ns()
+            if self.rt_daemon is not None and self.rt_daemon.shm_cmd is not None:
+                self.rt_daemon.shm_cmd.write(cmd)
+            elif self._shm_cmd is not None:
+                self._shm_cmd.write(cmd)
+
+    def home_joints_rad(self) -> list[float]:
+        """Return the profile HOME joint pose (6 joints, rad) with a safe built-in fallback."""
+        robot = self.profile.primary_robot()
+        return [float(v) for v in (robot.home_joints_rad or [0.0, 0.35, 0.37, 0.0, 0.0, 0.0])[:6]]
+
+    def move_to_home_smooth(
+        self,
+        *,
+        holder: str = "move_to_home",
+        max_speed_rad_s: float = 0.30,
+        skip_tol_rad: float = 0.02,
+        arrival_tol_rad: float = 0.06,
+        dt_s: float = 0.02,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Drive the arm to the profile HOME pose along a cosine-eased joint path.
+
+        Waypoints are time-parameterised at ``dt_s`` so every step stays below the
+        speed cap (one substep per waypoint): the arm accelerates and decelerates
+        smoothly with zero velocity at both ends instead of jumping to constant speed.
+        Skips motion when already within ``skip_tol_rad`` and requires physical arrival
+        before releasing the TRAJ_TRACK lease (the daemon then falls back to HOLD_GRAVITY).
+        ``arrival_tol_rad`` is deliberately loose (~3.4 deg): callers such as Cartesian
+        impedance capture the equilibrium from the measured pose, so HOME only has to be
+        reached approximately while residual MIT tracking offsets must not block startup.
+        """
+        q_home = np.asarray(self.home_joints_rad(), dtype=np.float64)
+        base: dict[str, Any] = {"home_joints_rad": [round(float(v), 5) for v in q_home], "moved": False}
+        js = self.read_joint_state()
+        if js is None:
+            return {**base, "ok": False, "arrived": False, "error": "joint_state_unavailable"}
+        q_cur = np.asarray(js.q_act_rad[:6], dtype=np.float64)
+        max_disp = float(np.max(np.abs(q_home - q_cur)))
+        base["start_err_rad"] = round(max_disp, 4)
+        if max_disp <= skip_tol_rad:
+            return {**base, "ok": True, "arrived": True, "final_joint_err_rad": round(max_disp, 4)}
+
+        speed_cap = max(0.05, min(float(max_speed_rad_s), 0.60))
+        v_peak = 0.95 * speed_cap
+        duration_s = max(0.8, float(np.pi) * max_disp / (2.0 * v_peak))
+        n_steps = int(np.ceil(duration_s / dt_s))
+        s = 0.5 - 0.5 * np.cos(np.pi * np.arange(1, n_steps + 1) / n_steps)
+        waypoints = [[float(v) for v in (q_cur + si * (q_home - q_cur))] for si in s]
+        res = self.stream_joint_trajectory(
+            waypoints,
+            gripper_deg=float(js.gripper_deg),
+            holder=holder,
+            mode=ControlMode.TRAJ_TRACK,
+            max_speed_rad_s=speed_cap,
+            dt_s=dt_s,
+            cancel_event=cancel_event,
+            wait_for_arrival=True,
+            arrival_tol_rad=arrival_tol_rad,
+            wait_in_mock=True,
+            require_arrival=True,
+            check_gripper_arrival=False,
+        )
+        return {**base, **res, "moved": True, "duration_s": round(duration_s, 2)}
+
+    def stream_joint_trajectory(
+        self,
+        q_waypoints: list[list[float]],
+        *,
+        gripper_deg: float | list[float] = 285.2,
+        holder: str = "task_graph",
+        mode: ControlMode = ControlMode.TRAJ_TRACK,
+        max_speed_rad_s: float = 0.45,
+        cbf_enabled: bool = False,
+        tactile_guard_enabled: bool = False,
+        tactile_force_tier: str = "",
+        exempt_center_m: tuple[float, float, float] | None = None,
+        dt_s: float = 0.02,
+        dry_run: bool = False,
+        cancel_event: threading.Event | None = None,
+        wait_for_arrival: bool = True,
+        arrival_tol_rad: float = 0.05,
+        wait_in_mock: bool = False,
+        require_arrival: bool = False,
+        check_gripper_arrival: bool = True,
+        send_vel_ff: bool = False,
+    ) -> dict[str, Any]:
+        """Stream smooth joint waypoints to L0 paced by physical speed limits and wait for convergence before releasing lease."""
+        if not q_waypoints:
+            return {"ok": True, "steps": 0, "dry_run": dry_run, "arrived": True, "final_joint_err_rad": 0.0}
+
+        try:
+            from rebot_contracts.workspace import RightWall, motion_scope, MotionSafetyScope
+            protected = motion_scope(holder) != MotionSafetyScope.NORMAL
+            robot = self.profile.primary_robot()
+            key = (robot.assets.mjcf, robot.assets.compiled_hash, tuple(robot.joint_offset_rad))
+            if protected and getattr(self, "_wall_key", None) != key:
+                # The RT instance owns its acceptance state. Reading the commissioning
+                # record in a planner must never clear that state during a live cycle.
+                self._right_wall = RightWall.from_robot(robot)
+                self._wall_key = key
+            if protected and self.backend_name == "real" and not dry_run and not self._right_wall.check_acceptance(robot):
+                raise ValueError("右侧边界未完成现场验收")
+            start = self.read_joint_state()
+            if self.backend_name == "real" and not dry_run and (start is None or not start.motors_enabled
+                    or not 0 <= time.monotonic_ns() - start.monotonic_ns <= 100_000_000):
+                raise ValueError("缺少实测起点")
+            if protected:
+                self._right_wall.require_path(start.q_act_rad if start else self.belief.joint_state.q_act_rad, q_waypoints)
+        except Exception as exc:
+            return {"ok": False, "arrived": False, "steps": 0, "error": f"right_wall: {exc}"}
+        self.belief.set_shadow_trajectory(q_waypoints)
+        if dry_run:
+            return {"ok": True, "steps": len(q_waypoints), "dry_run": True, "arrived": True, "final_joint_err_rad": 0.0}
+
+        speed_cap = max(0.05, min(float(max_speed_rad_s), 1.0))
+        lease = self.acquire_motion_lease(holder, mode)
+        executed = 0
+        arrived = False
+        last_joint_err = float("inf")
+        last_grip_err = float("inf")
+        try:
+            # Expand sparse waypoints to respect real max_speed_rad_s on real/mujoco backends
+            # while keeping mock tests fast and deterministic unless wait_in_mock=True is requested
+            is_fast_mock = self.backend_name == "mock" and not wait_in_mock
+            grip_seq = isinstance(gripper_deg, list)
+            st0 = self.read_joint_state()
+            if self.backend_name == "real" and (st0 is None or not st0.motors_enabled
+                    or not 0 <= time.monotonic_ns() - st0.monotonic_ns <= 100_000_000):
+                return {"ok": False, "steps": 0, "arrived": False, "error": "missing_joint_state"}
+            q_prev = np.asarray(st0.q_act_rad, dtype=np.float64) if st0 is not None else np.asarray(q_waypoints[0][:6], dtype=np.float64)
+            try:
+                if protected:
+                    self._right_wall.require_path(q_prev, q_waypoints)
+            except ValueError as exc:
+                return {"ok": False, "steps": 0, "arrived": False, "error": str(exc)}
+            last_q = q_waypoints[-1][:6]
+            last_g = float(gripper_deg[-1] if grip_seq else gripper_deg)
+
+            for idx, q in enumerate(q_waypoints):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                q_arr = np.asarray(q[:6], dtype=np.float64)
+                g_cur = float(gripper_deg[min(idx, len(gripper_deg) - 1)] if grip_seq else gripper_deg)
+                seg_disp = float(np.max(np.abs(q_arr - q_prev)))
+                substeps = 1 if is_fast_mock else max(1, int(np.ceil(seg_disp / max(speed_cap * dt_s, 1e-4))))
+                # Never truncate interpolation: that would violate the commanded speed.
+                dq_sub = (
+                    np.clip((q_arr - q_prev) / max(substeps * dt_s, 1e-3), -speed_cap, speed_cap)
+                    if send_vel_ff
+                    else np.zeros(6, dtype=np.float64)
+                )
+                for s_i in range(1, substeps + 1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    st = self.get_safety_status()
+                    if st.estop_latched or st.m6_fault_latched:
+                        return {"ok": False, "steps": executed, "arrived": False, "error": "estop_or_m6_latched"}
+                    alpha = s_i / float(substeps)
+                    q_interp = (1.0 - alpha) * q_prev + alpha * q_arr
+                    cmd = RTCommandPacket(
+                        robot_id=self.robot_id,
+                        lease_id=lease.lease_id,
+                        mode=mode,
+                        q_des_rad=[float(v) for v in q_interp],
+                        dq_des_rad_s=[float(v) for v in dq_sub],
+                        gripper_deg=g_cur,
+                        max_speed_rad_s=speed_cap,
+                        cbf_enabled=bool(cbf_enabled),
+                        tactile_guard_enabled=bool(tactile_guard_enabled),
+                        tactile_force_tier=str(tactile_force_tier),
+                        exempt_grasp_center_m=exempt_center_m,
+                        armed=True,
+                    )
+                    self.send_rt_command(cmd)
+                    executed += 1
+                    time.sleep(dt_s)
+                q_prev = q_arr
+                last_q = [float(v) for v in q_arr]
+                last_g = g_cur
+
+            # Hold lease streaming final target until physical arm settles near goal (prevents premature lease drop!)
+            if wait_for_arrival and not is_fast_mock and (cancel_event is None or not cancel_event.is_set()):
+                settle_deadline = time.monotonic() + min(6.0, max(2.0, 2.5 / speed_cap))
+                goal_arr = np.asarray(last_q, dtype=np.float64)
+                while time.monotonic() < settle_deadline:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    st_saf = self.get_safety_status()
+                    if st_saf.estop_latched or st_saf.m6_fault_latched:
+                        return {"ok": False, "steps": executed, "arrived": False, "error": "estop_or_m6_latched"}
+                    js = self.read_joint_state()
+                    if self.backend_name == "real" and (js is None or not js.motors_enabled
+                            or not 0 <= time.monotonic_ns() - js.monotonic_ns <= 100_000_000):
+                        return {"ok": False, "steps": executed, "arrived": False, "error":"missing_joint_state"}
+                    if js is not None:
+                        last_joint_err = float(np.max(np.abs(np.asarray(js.q_act_rad, dtype=np.float64) - goal_arr)))
+                        last_grip_err = abs(float(js.gripper_deg) - last_g)
+                        if last_joint_err <= arrival_tol_rad and (not check_gripper_arrival or last_grip_err <= 4.0):
+                            arrived = True
+                            break
+                    cmd = RTCommandPacket(
+                        robot_id=self.robot_id,
+                        lease_id=lease.lease_id,
+                        mode=mode,
+                        q_des_rad=last_q,
+                        gripper_deg=last_g,
+                        max_speed_rad_s=speed_cap,
+                        cbf_enabled=bool(cbf_enabled),
+                        tactile_guard_enabled=bool(tactile_guard_enabled),
+                        tactile_force_tier=str(tactile_force_tier),
+                        exempt_grasp_center_m=exempt_center_m,
+                        armed=True,
+                    )
+                    self.send_rt_command(cmd)
+                    time.sleep(dt_s)
+
+            if cancel_event is not None and cancel_event.is_set():
+                return {"ok": False, "steps": executed, "arrived": False, "error": "cancelled"}
+            if (
+                wait_for_arrival
+                and not is_fast_mock
+                and require_arrival
+                and not arrived
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                return {
+                    "ok": False,
+                    "steps": executed,
+                    "dry_run": False,
+                    "arrived": False,
+                    "final_joint_err_rad": round(last_joint_err, 4) if np.isfinite(last_joint_err) else None,
+                    "final_gripper_err_deg": round(last_grip_err, 2) if np.isfinite(last_grip_err) else None,
+                    "error": (
+                        f"trajectory_not_arrived(joint_err={last_joint_err:.3f}rad,"
+                        f"grip_err={last_grip_err:.1f}deg)"
+                    ),
+                }
+
+            return {
+                "ok": True,
+                "steps": executed,
+                "dry_run": False,
+                "arrived": True if is_fast_mock else arrived,
+                "final_joint_err_rad": 0.0 if is_fast_mock else (round(last_joint_err, 4) if np.isfinite(last_joint_err) else 0.0),
+            }
+        finally:
+            self.release_motion_lease(lease.lease_id)

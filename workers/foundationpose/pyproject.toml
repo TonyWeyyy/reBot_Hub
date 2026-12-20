@@ -1,0 +1,10 @@
+[project]
+name = "rebot-worker-foundationpose"
+version = "0.1.0"
+description = "Isolated worker environment for FoundationPose + SAM2 6D object pose estimation"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+  "torch>=2.5",
+  "open3d>=0.18",
+  "trimesh>=4.4",
+]

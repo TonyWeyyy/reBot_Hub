@@ -1,0 +1,10 @@
+[project]
+name = "rebot-worker-groot"
+version = "0.1.0"
+description = "Isolated worker environment for NVIDIA GR00T N1.7 VLA policy serving"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+  "torch>=2.5",
+  "transformers>=4.48",
+  "diffusers>=0.32",
+]

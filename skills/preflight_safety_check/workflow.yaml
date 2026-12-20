@@ -1,0 +1,32 @@
+graph_id: "skill_preflight_safety_check"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "SIM_RUN"
+global_safety:
+  cbf_enabled: true
+  tactile_guard: true
+nodes:
+  - id: "doctor"
+    kind: "action"
+    plugin: "calibration.doctor"
+    params:
+      probe_mit: false
+    next: "cbf_on"
+  - id: "cbf_on"
+    kind: "action"
+    plugin: "force.cbf_filter_toggle"
+    params:
+      enabled: true
+      margin_m: 0.045
+    next: "cam_check"
+  - id: "cam_check"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+    next: "obs_init"
+  - id: "obs_init"
+    kind: "action"
+    plugin: "perception.update_obstacles"
+    params:
+      exclude_label: ""

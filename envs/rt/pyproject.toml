@@ -1,0 +1,17 @@
+[project]
+name = "rebot-rt-env"
+version = "0.1.0"
+description = "Zero-AI hard real-time L0 control environment for rebot-rt-daemon"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "numpy>=2.0,<2.4",
+    "scipy>=1.11",
+    "pyyaml>=6.0",
+    "pydantic>=2.6",
+    "pin>=3.0",
+    "evdev>=1.7",
+    "pyserial>=3.5",
+    "osqp>=0.6.7",
+    "mujoco>=3.2",
+    "pytest>=8.0",
+]

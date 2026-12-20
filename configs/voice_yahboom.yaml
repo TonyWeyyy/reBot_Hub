@@ -1,0 +1,102 @@
+# Yahboom AI Voice Interaction Module (YB-MAE01-V1.0 · CI1302 + STC8H)
+# Official documentation: https://www.yahboom.com/study/Voice-ASR-TTS
+# USB-UART bridge: VID=1a86 PID=7522 (CH340/CH341), 115200 8N1, recommended udev symlink: /dev/myspeech
+# Hardware switch note: slide switch MUST be on the right (STC8 normal comm mode), NOT left (1 = flash mode).
+# 5-byte binary frame format:
+#   ASR Command Output (Module -> PC):   AA 55 00 <ID> FB  (also accepts AA FF 00 <ID> FB)
+#   Status / Wake Output (Module -> PC): AA 55 <01..0A> <DATA> FB
+#   Passive TTS Broadcast (PC -> Module): AA 55 FF <ID> FB
+
+hardware:
+  model: "Yahboom YB-MAE01-V1.0 (CI1302 + STC8H)"
+  usb_vid: "1a86"
+  usb_pid: "7522"
+  preferred_symlink: "/dev/myspeech"
+  baudrate: 115200
+  i2c_address_hex: "0x2b"
+  i2c_write_register_hex: "0x03"
+  i2c_read_register_hex: "0x64"
+  wake_word_default: "你好，小亚"
+  wake_timeout_s: 20.0
+
+# Functional status frames: AA 55 <func> <data> FB
+status_frames:
+  0x01: "欢迎语"
+  0x02: "进入休眠"
+  0x03: "已唤醒(你好小亚)"
+  0x0A: "已关闭播报"
+
+# Factory V3 ASR command IDs (AA 55 00 <ID> FB) mapped to ReBot Hub actions.
+# Customize freely after flashing custom CI1302 firmware words (up to 300 entries).
+command_map:
+  # ── Tier-0 <50ms Safety Direct Bypass (Bypasses LLM -> L0 HOLD_GRAVITY) ──
+  0x01: { label: "小车停止", safety_action: "estop" }
+  0x02: { label: "停车", safety_action: "estop" }
+  0x26: { label: "报警", safety_action: "estop" }
+  0x03: { label: "小车休眠", safety_action: "pause" }
+  0x21: { label: "回到原点", safety_action: "safe_home" }
+
+  # ── Direct Manipulator & Gripper Commands (B601-RS Ready) ──
+  0x2B: { label: "夹紧", agent_text: "闭合夹爪", plugin: "teleop.gripper_set", params: { gripper_deg: 95.0 } }
+  0x2C: { label: "松开", agent_text: "张开夹爪", plugin: "teleop.gripper_set", params: { gripper_deg: 270.0 } }
+  0x27: { label: "向上", agent_text: "机械臂向上微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [0.0, -0.05, 0.05, 0.0, 0.0, 0.0] } }
+  0x28: { label: "向下", agent_text: "机械臂向下微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [0.0, 0.05, -0.05, 0.0, 0.0, 0.0] } }
+  0x29: { label: "向左", agent_text: "机械臂向左微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [0.06, 0.0, 0.0, 0.0, 0.0, 0.0] } }
+  0x2A: { label: "向右", agent_text: "机械臂向右微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [-0.06, 0.0, 0.0, 0.0, 0.0, 0.0] } }
+
+  # ── Preset Task / Skill Triggers (Repurposed from Factory Navigation / Color Slots) ──
+  0x04: { label: "小车前进", agent_text: "识别桌面有什么物体" }
+  0x05: { label: "小车后退", agent_text: "开机自检安全检查" }
+  0x06: { label: "小车左转", agent_text: "机械臂向左微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [0.06, 0.0, 0.0, 0.0, 0.0, 0.0] } }
+  0x07: { label: "小车右转", agent_text: "机械臂向右微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [-0.06, 0.0, 0.0, 0.0, 0.0, 0.0] } }
+  0x0A: { label: "关灯", agent_text: "停止录制 MCAP" }
+  0x0B: { label: "打开红灯", agent_text: "抓取红色方块放到托盘" }
+  0x0C: { label: "打开绿灯", agent_text: "抓取绿色瓶子放到托盘" }
+  0x0D: { label: "打开蓝灯", agent_text: "抓取蓝色杯子放到托盘，轻一点" }
+  0x0E: { label: "打开黄灯", agent_text: "整理桌面分类收纳" }
+  0x13: { label: "去一号位", agent_text: "抓取蓝色杯子放到托盘，轻一点" }
+  0x14: { label: "去二号位", agent_text: "执行桌面恒力擦拭" }
+  0x15: { label: "去三号位", agent_text: "帮我自动调参 kp kd" }
+
+  # ── ReBot Hub Native Custom CI1302 Firmware Words (0x30..0x46, zero conflict with factory IDs) ──
+  # Flash configs/yahboom_rebot_words_ci1302.csv once via docs/YAHBOOM_REBOT_FIRMWARE_GUIDE.md
+  # to speak 100% native ReBot Hub commands directly!
+  0x30: { label: "立刻急停", safety_action: "estop" }
+  0x31: { label: "安全归位", safety_action: "safe_home" }
+  0x32: { label: "暂停任务", safety_action: "pause" }
+  0x33: { label: "继续执行", safety_action: "resume" }
+  0x34: { label: "关闭电机", safety_action: "disable" }
+  0x35: { label: "闭合夹爪", agent_text: "闭合夹爪", plugin: "teleop.gripper_set", params: { gripper_deg: 95.0 } }
+  0x36: { label: "张开夹爪", agent_text: "张开夹爪", plugin: "teleop.gripper_set", params: { gripper_deg: 270.0 } }
+  0x37: { label: "往上一点", agent_text: "机械臂向上微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [0.0, -0.05, 0.05, 0.0, 0.0, 0.0] } }
+  0x38: { label: "往下一点", agent_text: "机械臂向下微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [0.0, 0.05, -0.05, 0.0, 0.0, 0.0] } }
+  0x39: { label: "往左一点", agent_text: "机械臂向左微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [0.06, 0.0, 0.0, 0.0, 0.0, 0.0] } }
+  0x3A: { label: "往右一点", agent_text: "机械臂向右微调", plugin: "teleop.delta_jog", params: { delta_q_rad: [-0.06, 0.0, 0.0, 0.0, 0.0, 0.0] } }
+  0x3B: { label: "观察桌面", agent_text: "识别桌面有什么物体" }
+  0x3C: { label: "抓蓝色杯子", agent_text: "抓取蓝色杯子放到托盘，轻一点" }
+  0x3D: { label: "抓红色方块", agent_text: "抓取红色方块放到托盘" }
+  0x3E: { label: "抓绿色瓶子", agent_text: "抓取绿色瓶子放到托盘" }
+  0x3F: { label: "整理桌面", agent_text: "整理桌面分类收纳" }
+  0x40: { label: "恒力擦拭", agent_text: "执行桌面恒力擦拭" }
+  0x41: { label: "开机自检", agent_text: "开机自检安全检查" }
+  0x42: { label: "自动调参", agent_text: "帮我自动调参 kp kd" }
+  0x43: { label: "自动手眼标定", agent_text: "自动手眼标定" }
+  0x44: { label: "触觉归零", agent_text: "执行触觉归零标定" }
+  0x45: { label: "开始录包", agent_text: "开始录制 MCAP" }
+  0x46: { label: "停止录包", agent_text: "停止录制 MCAP" }
+  0x47: { label: "确认执行", agent_text: "确认执行" }
+  0x48: { label: "开始拖动示教", agent_text: "开始拖动示教" }
+  0x49: { label: "停止示教", agent_text: "停止示教" }
+  0x4A: { label: "回放示教轨迹", agent_text: "回放示教轨迹" }
+
+# Passive hardware speaker broadcast IDs (PC -> Module: AA 55 FF <ID> FB)
+broadcast_map:
+  init_done: { id: 0x67, text: "初始化完成" }
+  color_red: { id: 0x5F, text: "这是红色" }
+  color_blue: { id: 0x60, text: "这是蓝色" }
+  color_green: { id: 0x61, text: "这是绿色" }
+  color_yellow: { id: 0x62, text: "这是黄色" }
+  detected_yellow: { id: 0x63, text: "识别到黄色" }
+  detected_green: { id: 0x64, text: "识别到绿色" }
+  detected_blue: { id: 0x65, text: "识别到蓝色" }
+  detected_red: { id: 0x66, text: "识别到红色" }

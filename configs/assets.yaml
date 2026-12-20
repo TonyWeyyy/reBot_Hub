@@ -1,0 +1,37 @@
+# External asset path registry (read-only symlinks + hub-owned snapshots under REBOT_ASSETS_ROOT)
+assets_root: "${REBOT_ASSETS_ROOT:-/home/tony/wey/rebot_assets}"
+
+wheels:
+  motorbridge: "${assets_root}/wheels/motorbridge-0.5.5-cp310-cp310-manylinux_2_17_x86_64.whl"
+  pyorbbecsdk2: "${assets_root}/wheels/pyorbbecsdk2-2.1.2-cp310-cp310-manylinux_2_27_x86_64.whl"
+
+udev:
+  orbbec_rules: "${assets_root}/udev/99-obsensor-libusb.rules"
+
+robot_assets:
+  urdf_rigid: "${assets_root}/robot_assets/urdf/ReBot_Arm_RS_rigid.urdf"
+  urdf_soft_gemini305: "${assets_root}/robot_assets/urdf/ReBot_Arm_RS_soft_gemini305.urdf"
+  urdf_meshes_dir: "${assets_root}/robot_assets/meshes/rebot_rs_urdf_meshes"
+  mjcf_base: "${assets_root}/robot_assets/mjcf/rs_arm_base.xml"
+  mjcf_meshes_dir: "${assets_root}/robot_assets/mjcf/meshes"
+  compiled_dir: "${assets_root}/robot_assets/compiled"
+
+models:
+  yoloe: "${assets_root}/models/vision/yoloe-26l-seg.pt"
+  mobileclip2: "${assets_root}/models/vision/mobileclip2_b.ts"
+  anygrasp_sdk: "${assets_root}/models/vision/anygrasp_sdk"
+  graspnet_baseline: "/home/tony/wey/rebot_developer/rebot_grasp/sdk/graspnet-baseline"
+  graspnet_checkpoint: "/home/tony/wey/rebot_developer/rebot_grasp/sdk/graspnet-baseline/checkpoints/checkpoint-rs.tar"
+  hand_landmarker: "${assets_root}/models/vision/hand_landmarker.task"
+  hf_hub_cache: "${assets_root}/models/vlm/hf_hub_cache"
+
+calibrations:
+  root: "${assets_root}/calibrations"
+  reference_dir: "${assets_root}/calibrations/reference"
+
+datasets:
+  canonical_dir: "${assets_root}/datasets/canonical"
+  lerobot_dir: "${assets_root}/datasets/lerobot"
+
+recordings:
+  mcap_dir: "${assets_root}/recordings"

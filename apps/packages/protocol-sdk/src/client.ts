@@ -1,0 +1,1783 @@
+import type {
+  AgentStreamEvent,
+  AgentTraceStep,
+  AgentTurnResponse,
+  CalibrationFreshness,
+  CameraHardwareScanResult,
+  CameraSlotAssignment,
+  CartesianImpedanceStatus,
+  CartesianImpedanceSubmode,
+  CompanionSnapshot,
+  CustomCadAttachment,
+  CustomCadListResult,
+  DetectedUsbCameraItem,
+  DigitalTwinTeleopV15Status,
+  TcpPivotConfig,
+  TcpPivotPattern,
+  TcpPivotStatus,
+  TwinPointCloudResponse,
+  TwinRehearsalPlan,
+  TwinTeleopMode,
+  ExecutionMode,
+  FreeTeachStatus,
+  GauntletReport,
+  GravityCompTestStatus,
+  HandEyeCalibSummary,
+  HandEyeMode,
+  HandEyeSessionState,
+  HandEyeSolveResponse,
+  HubStateSnapshot,
+  HybridTaskGraphSpec,
+  LLMModelItem,
+  LLMProviderItem,
+  LeRobotExportReport,
+  MLOpsSummary,
+  MeshImportResult,
+  MobileWatchdogStatus,
+  MotorCardInfo,
+  MotorStudioCatalog,
+  MotorStudioStatus,
+  NetworkDiscoverInfo,
+  PairingQRInfo,
+  PalmFollowV14Status,
+  PluginManifest,
+  RLSummary,
+  SkillItem,
+  TeleopDeviceItem,
+  TeleopHardwareProbe,
+  TwinPoseFrame,
+  UrdfComponentSpec,
+  UrdfMeshManifest,
+  VisionGraspSessionState,
+  VoiceProcessResult,
+  VoiceStatusSnapshot,
+  WorkerSpecItem,
+  WorldWatcherStatus,
+} from "./types";
+
+export class ReBotClient {
+  readonly baseUrl: string;
+  private authToken: string;
+
+  constructor(baseUrl = "", authToken = "") {
+    this.baseUrl = baseUrl.replace(/\/$/, "");
+    this.authToken = authToken.trim();
+  }
+
+  setToken(token: string): void {
+    this.authToken = token.trim();
+  }
+
+  private async req<T>(path: string, init?: RequestInit): Promise<T> {
+    const authHeaders: Record<string, string> = this.authToken
+      ? { "X-ReBot-Token": this.authToken, Authorization: `Bearer ${this.authToken}` }
+      : {};
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      ...init,
+      headers: { "Content-Type": "application/json", ...authHeaders, ...(init?.headers || {}) },
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`${res.status} ${res.statusText}: ${text}`);
+    }
+    return (await res.json()) as T;
+  }
+
+  getState(): Promise<HubStateSnapshot> {
+    return this.req("/api/state");
+  }
+
+  getPlugins(): Promise<{ plugins: PluginManifest[] }> {
+    return this.req("/api/plugins");
+  }
+
+  getSkills(): Promise<{ skills: SkillItem[] }> {
+    return this.req("/api/skills");
+  }
+
+  getProfiles(): Promise<{
+    active_profile_id: string;
+    profiles: Array<{
+      profile_id: string;
+      description: string;
+      assembly: Record<string, string>;
+      cameras: Array<{ cam_id: string; driver: string; role: string }>;
+      calibration_status: Record<string, boolean>;
+      active: boolean;
+    }>;
+  }> {
+    return this.req("/api/profiles");
+  }
+
+  switchProfile(profile_id: string): Promise<{ ok: boolean; profile_id: string }> {
+    return this.req("/api/profiles/switch", { method: "POST", body: JSON.stringify({ profile_id }) });
+  }
+
+  buildUrdf(): Promise<{
+    ok: boolean;
+    assembly_hash: string;
+    urdf_path: string;
+    mjcf_path: string;
+    parity: {
+      passed: boolean;
+      max_fk_pos_err_m: number;
+      max_fk_rot_err_rad: number;
+      max_gravity_err_nm: number;
+      configs_tested: number;
+    };
+    snapshot_path: string;
+    recommended_calibrations: string[];
+  }> {
+    return this.req("/api/urdf/build", { method: "POST" });
+  }
+
+  async importMesh(file: File, componentId: string, massKg: number): Promise<MeshImportResult> {
+    const fd = new FormData();
+    fd.append("file", file);
+    const authHeaders: Record<string, string> = this.authToken
+      ? { "X-ReBot-Token": this.authToken, Authorization: `Bearer ${this.authToken}` }
+      : {};
+    const res = await fetch(
+      `${this.baseUrl}/api/urdf/import_mesh?component_id=${encodeURIComponent(componentId)}&mass_kg=${massKg}`,
+      { method: "POST", body: fd, headers: authHeaders }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    return (await res.json()) as MeshImportResult;
+  }
+
+  getCustomMeshes(): Promise<CustomCadListResult> {
+    return this.req("/api/urdf/custom_meshes");
+  }
+
+  deleteCustomMesh(componentId: string, force = false): Promise<{ ok: boolean; deleted: string }> {
+    return this.req(`/api/urdf/custom_meshes/${encodeURIComponent(componentId)}?force=${force ? "true" : "false"}`, {
+      method: "DELETE",
+    });
+  }
+
+  clearAgentMemory(): Promise<{ ok: boolean }> {
+    return this.req("/api/agent/clear", { method: "POST" });
+  }
+
+  cameraStreamUrl(camId: string): string {
+    return `${this.baseUrl}/stream/camera/${encodeURIComponent(camId)}`;
+  }
+
+  cameraPreviewUrl(device: string, cacheBust?: number): string {
+    const ts = cacheBust ?? Date.now();
+    return `${this.baseUrl}/api/hardware/cameras/preview?device=${encodeURIComponent(device)}&t=${ts}`;
+  }
+
+  runDoctor(probeMit = false): Promise<{
+    ok: boolean;
+    summary: Record<string, number>;
+    items: Array<{ name: string; status: string; detail: string; hint: string }>;
+  }> {
+    return this.req(`/api/doctor?probe_mit=${probeMit ? "true" : "false"}`);
+  }
+
+  runAutotune(style: string, backend: string, stepDeg = 2.5): Promise<{
+    ok: boolean;
+    accepted: boolean;
+    style: string;
+    backend: string;
+    rollback_reason: string;
+    kp_before: number[];
+    kp_after: number[];
+    kd_near_after: number[];
+    kd_far_after: number[];
+    snapshot_path: string;
+  }> {
+    return this.req("/api/calib/autotune", {
+      method: "POST",
+      body: JSON.stringify({ style, backend, step_deg: stepDeg }),
+    });
+  }
+
+  robotCommand(op: "enable" | "disable" | "safe_home" | "estop" | "clear_estop"): Promise<Record<string, unknown>> {
+    return this.req(`/api/robot/${op}`, { method: "POST" });
+  }
+
+  robotJog(deltaQRad: number[], executionMode: ExecutionMode): Promise<Record<string, unknown>> {
+    return this.req("/api/robot/jog", {
+      method: "POST",
+      body: JSON.stringify({ delta_q_rad: deltaQRad, execution_mode: executionMode }),
+    });
+  }
+
+  chat(message: string, executionMode: ExecutionMode): Promise<AgentTurnResponse> {
+    return this.req("/api/agent/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, execution_mode: executionMode, include_image: true }),
+    });
+  }
+
+  async chatStream(
+    message: string,
+    executionMode: ExecutionMode,
+    onEvent: (event: AgentStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<AgentTurnResponse> {
+    const authHeaders: Record<string, string> = this.authToken
+      ? { "X-ReBot-Token": this.authToken, Authorization: `Bearer ${this.authToken}` }
+      : {};
+    const res = await fetch(`${this.baseUrl}/api/agent/chat/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...authHeaders },
+      body: JSON.stringify({ message, execution_mode: executionMode, include_image: true }),
+      signal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`${res.status} ${res.statusText}: ${text}`);
+    }
+    if (!res.body) {
+      return this.chat(message, executionMode);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let finalTurn: AgentTurnResponse | null = null;
+
+    const dispatchBlock = (block: string) => {
+      const clean = block.replace(/\r/g, "");
+      let evName = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of clean.split("\n")) {
+        if (rawLine.startsWith("event:")) {
+          evName = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith("data:")) {
+          dataLines.push(rawLine.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const payloadRaw = dataLines.join("\n");
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(payloadRaw) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (evName === "done") {
+        finalTurn = parsed as unknown as AgentTurnResponse;
+        onEvent({ type: "done", ...parsed });
+        return;
+      }
+      if (evName === "error") {
+        const errMsg = typeof parsed.error === "string" ? parsed.error : "Stream error";
+        onEvent({ type: "error", error: errMsg });
+        throw new Error(errMsg);
+      }
+      onEvent({ type: evName, ...parsed } as unknown as AgentStreamEvent);
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sepIdx: number;
+      while ((sepIdx = buffer.search(/\r?\n\r?\n/)) >= 0) {
+        const block = buffer.slice(0, sepIdx);
+        const match = buffer.slice(sepIdx).match(/^\r?\n\r?\n/);
+        buffer = buffer.slice(sepIdx + (match ? match[0].length : 2));
+        if (block.trim()) dispatchBlock(block);
+      }
+    }
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+    if (!finalTurn) {
+      throw new Error("SSE stream closed without done payload");
+    }
+    return finalTurn;
+  }
+
+  refreshAgentModels(): Promise<{
+    ok: boolean;
+    active_backend: string;
+    llm: HubStateSnapshot["llm"];
+    models: LLMModelItem[];
+    providers: LLMProviderItem[];
+  }> {
+    return this.req("/api/agent/models/refresh", { method: "POST" });
+  }
+
+  approveGraph(graphId: string, executionMode?: ExecutionMode): Promise<Record<string, unknown>> {
+    return this.req("/api/agent/approve", {
+      method: "POST",
+      body: JSON.stringify({ graph_id: graphId, execution_mode: executionMode }),
+    });
+  }
+
+  setAgentBackend(backend: string): Promise<{ ok: boolean; llm?: HubStateSnapshot["llm"] }> {
+    return this.req("/api/agent/backend", { method: "POST", body: JSON.stringify({ backend }) });
+  }
+
+  getAgentModels(): Promise<{
+    ok: boolean;
+    active_backend: string;
+    llm: HubStateSnapshot["llm"];
+    models: LLMModelItem[];
+    providers: LLMProviderItem[];
+  }> {
+    return this.req("/api/agent/models");
+  }
+
+  configureModelProvider(payload: {
+    provider_id: string;
+    api_key?: string;
+    base_url?: string;
+    model_id?: string;
+    clear_key?: boolean;
+  }): Promise<{
+    ok: boolean;
+    provider_id: string;
+    configured: boolean;
+    llm: HubStateSnapshot["llm"];
+    models: LLMModelItem[];
+    providers: LLMProviderItem[];
+  }> {
+    return this.req("/api/agent/models/config", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  testModelBackend(backend: string): Promise<{
+    ok: boolean;
+    backend: string;
+    label: string;
+    model_id: string;
+    latency_ms: number;
+    reply_preview: string;
+    error: string;
+  }> {
+    return this.req("/api/agent/models/test", { method: "POST", body: JSON.stringify({ backend }) });
+  }
+
+  runGraph(graph: HybridTaskGraphSpec): Promise<Record<string, unknown>> {
+    return this.req("/api/graph/run", { method: "POST", body: JSON.stringify({ graph }) });
+  }
+
+  updateGraph(graph: HybridTaskGraphSpec): Promise<Record<string, unknown>> {
+    return this.req("/api/graph/update", { method: "POST", body: JSON.stringify({ graph }) });
+  }
+
+  graphControl(op: "pause" | "resume" | "step" | "cancel"): Promise<Record<string, unknown>> {
+    return this.req(`/api/graph/${op}`, { method: "POST" });
+  }
+
+  saveSkill(payload: {
+    name: string;
+    title: string;
+    description: string;
+    triggers: string[];
+    graph: HybridTaskGraphSpec;
+  }): Promise<Record<string, unknown>> {
+    return this.req("/api/graph/save_skill", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  setPointcloudView(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.req("/api/pointcloud/view", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  listMcap(): Promise<{
+    recording: boolean;
+    active_file: string;
+    recordings: Array<{ file_id: string; path: string; size_bytes: number; modified_ts: number }>;
+  }> {
+    return this.req("/api/mcap/list");
+  }
+
+  startMcap(tag = "studio"): Promise<{ ok: boolean; file_id: string }> {
+    return this.req(`/api/mcap/record/start?tag=${encodeURIComponent(tag)}`, { method: "POST" });
+  }
+
+  stopMcap(): Promise<{ ok: boolean; file_id: string; message_count: number }> {
+    return this.req("/api/mcap/record/stop", { method: "POST" });
+  }
+
+  getMcapTimeline(fileId: string): Promise<{
+    file_id: string;
+    profile_id: string;
+    duration_s: number;
+    topics: Record<string, number>;
+    total_messages: number;
+    events: Array<Record<string, unknown>>;
+  }> {
+    return this.req(`/api/mcap/${encodeURIComponent(fileId)}/timeline`);
+  }
+
+  getMcapFrame(fileId: string, tRelS: number): Promise<{
+    t_rel_s: number;
+    joint_state: HubStateSnapshot["joint_state"] | null;
+    tactile: HubStateSnapshot["tactile"] | null;
+    camera_rgb_b64: string | null;
+    events_so_far: Array<Record<string, unknown>>;
+  }> {
+    return this.req(`/api/mcap/${encodeURIComponent(fileId)}/frame?t=${tRelS.toFixed(3)}`);
+  }
+
+  getPairingQR(ip?: string, target?: "mobile" | "apk"): Promise<PairingQRInfo> {
+    const params = new URLSearchParams();
+    if (ip) params.set("ip", ip);
+    if (target) params.set("target", target);
+    const qs = params.toString();
+    return this.req(`/api/pairing/qr${qs ? `?${qs}` : ""}`);
+  }
+
+  verifyPairing(token: string, clientId: string, deviceName = "Mobile Companion"): Promise<{
+    ok: boolean;
+    client_id: string;
+    profile_id: string;
+    mobile: MobileWatchdogStatus;
+  }> {
+    return this.req("/api/pairing/verify", {
+      method: "POST",
+      body: JSON.stringify({ token, client_id: clientId, device_name: deviceName }),
+    });
+  }
+
+  getVoiceStatus(): Promise<VoiceStatusSnapshot> {
+    return this.req("/api/voice/status");
+  }
+
+  toggleVoice(payload: { enabled?: boolean; tts_enabled?: boolean }): Promise<{ ok: boolean; voice: VoiceStatusSnapshot }> {
+    return this.req("/api/voice/toggle", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  sendVoiceUtterance(payload: {
+    text?: string;
+    audio_b64?: string;
+    sample_rate_hz?: number;
+    source?: "mobile_mic" | "desktop_web_mic" | "usb_uac_mic" | "usb_serial_module";
+    execution_mode?: ExecutionMode;
+  }): Promise<VoiceProcessResult> {
+    return this.req("/api/voice/utterance", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  yahboomBroadcast(broadcast: string | number = "init_done"): Promise<{
+    ok: boolean;
+    broadcast_id: number;
+    broadcast_hex: string;
+    text: string;
+    frame_hex: string;
+    sent_to_hardware: boolean;
+    port: string;
+  }> {
+    return this.req("/api/voice/yahboom/broadcast", { method: "POST", body: JSON.stringify({ broadcast }) });
+  }
+
+  mobileHeartbeat(payload: {
+    client_id: string;
+    device_name?: string;
+    armed: boolean;
+    screen_locked?: boolean;
+    page_hidden?: boolean;
+    rtt_ms?: number;
+    battery_pct?: number | null;
+  }): Promise<{ ok: boolean; watchdog: MobileWatchdogStatus }> {
+    return this.req("/api/mobile/heartbeat", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  mobileAnnotate(payload: {
+    outcome: "success" | "failure" | "intervention" | "note";
+    note?: string;
+    tags?: string[];
+    source?: string;
+  }): Promise<{ ok: boolean; companion: CompanionSnapshot }> {
+    return this.req("/api/mobile/companion/annotate", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  mobileCaptureCalib(
+    label = "handeye_pose",
+    camId = "wrist_rgbd",
+    mode: HandEyeMode = "eye_in_hand"
+  ): Promise<{
+    ok: boolean;
+    marker_detected?: boolean;
+    sample?: {
+      sample_idx: number;
+      cam_id: string;
+      mode: HandEyeMode;
+      marker_detected?: boolean;
+      marker_id?: number | null;
+      depth_refined?: boolean;
+    };
+    companion: CompanionSnapshot;
+  }> {
+    return this.req("/api/mobile/companion/calib_sample", {
+      method: "POST",
+      body: JSON.stringify({ label, cam_id: camId, mode }),
+    });
+  }
+
+  mobileTeleop6D(payload: {
+    client_id: string;
+    delta_xyz_m: [number, number, number];
+    delta_rpy_rad?: [number, number, number];
+    execution_mode?: ExecutionMode;
+  }): Promise<Record<string, unknown>> {
+    return this.req("/api/mobile/teleop_6d", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  getMLOpsSummary(): Promise<MLOpsSummary> {
+    return this.req("/api/mlops/summary");
+  }
+
+  synthesizeCanonicalDemo(taskName = "pick_blue_cup", numSteps = 36): Promise<{ ok: boolean; summary: MLOpsSummary }> {
+    return this.req("/api/mlops/canonical/demo", {
+      method: "POST",
+      body: JSON.stringify({ task_name: taskName, num_steps: numSteps }),
+    });
+  }
+
+  ingestMcapToCanonical(fileId: string, taskName = "teleop_demo"): Promise<{ ok: boolean; summary: MLOpsSummary }> {
+    return this.req("/api/mlops/canonical/ingest", {
+      method: "POST",
+      body: JSON.stringify({ file_id: fileId, task_name: taskName }),
+    });
+  }
+
+  exportLeRobot(payload: {
+    version: string;
+    tactile_mode: "full_matrix" | "summary_vector" | "omit";
+    demogen_factor?: number;
+    dataset_name?: string;
+  }): Promise<{ ok: boolean; report: LeRobotExportReport; summary: MLOpsSummary }> {
+    return this.req("/api/mlops/export", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  startBCTraining(payload: {
+    policy_arch: string;
+    lerobot_version: string;
+    dataset_dir?: string;
+    total_epochs?: number;
+    synchronous?: boolean;
+  }): Promise<{ ok: boolean; summary: MLOpsSummary }> {
+    return this.req("/api/mlops/train/start", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  getRLSummary(): Promise<RLSummary> {
+    return this.req("/api/rl/summary");
+  }
+
+  startRLTraining(payload: {
+    task_name?: string;
+    engine: "sim2real_ppo_sac" | "hil_serl_online" | "bc_to_rl_finetune";
+    action_mode: "residual_osc" | "delta_tcp" | "residual_over_bc" | "delta_q";
+    total_iterations?: number;
+    warmstart_bc_id?: string;
+    synchronous?: boolean;
+  }): Promise<{ ok: boolean; summary: RLSummary }> {
+    return this.req("/api/rl/train/start", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  runRLGauntlet(checkpointId: string, episodesPerTier = 8): Promise<{ ok: boolean; report: GauntletReport; summary: RLSummary }> {
+    return this.req("/api/rl/gauntlet/run", {
+      method: "POST",
+      body: JSON.stringify({ checkpoint_id: checkpointId, episodes_per_tier: episodesPerTier }),
+    });
+  }
+
+  registerRLPolicyPlugin(checkpointId: string): Promise<{ ok: boolean; plugin_id: string; summary: RLSummary }> {
+    return this.req(`/api/rl/checkpoints/${encodeURIComponent(checkpointId)}/register_plugin`, {
+      method: "POST",
+      body: JSON.stringify({ allow_uncertified: false }),
+    });
+  }
+
+  listWorkers(): Promise<{ ok: boolean; total: number; installed_count: number; manifest_ready_count: number; workers: WorkerSpecItem[] }> {
+    return this.req("/api/workers/list");
+  }
+
+  listTeleopDevices(): Promise<{ ok: boolean; devices: TeleopDeviceItem[] }> {
+    return this.req("/api/teleop/devices");
+  }
+
+  armTeleopDevice(payload: { device_id: string; arm: boolean; leader_q_rad?: number[] }): Promise<{
+    ok: boolean;
+    armed: boolean;
+    summary: string;
+    devices: TeleopDeviceItem[];
+  }> {
+    return this.req("/api/teleop/arm", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  getUrdfComponents(): Promise<{
+    ok: boolean;
+    active_profile_id: string;
+    assembly: { end_effector: string; wrist_mount: string; tactile_pads: string | null;
+      v13_finger_mass_kg: number; wrist_mass_kg: number | null;
+      wrist_xyz_m: number[] | null; wrist_rpy_rad: number[] | null; custom_attachments?: CustomCadAttachment[] };
+    calibration_status: CalibrationFreshness;
+    components: UrdfComponentSpec[];
+    camera_models: {driver: string; label: string; mount: string}[];
+    assembly_hash: string;
+  }> {
+    return this.req("/api/urdf/components");
+  }
+
+  assembleUrdf(payload: {
+    end_effector?: string;
+    wrist_mount?: string;
+    camera_model?: string;
+    wrist_mass_kg?: number | null;
+    v13_finger_mass_kg?: number;
+    wrist_xyz_m?: number[] | null;
+    wrist_rpy_rad?: number[] | null;
+    tactile_pads?: string;
+    custom_attachments?: CustomCadAttachment[];
+  }): Promise<{
+    ok: boolean;
+    changed_fields: string[];
+    profile_persisted: boolean;
+    assembly: Awaited<ReturnType<ReBotClient["getUrdfComponents"]>>["assembly"];
+    assembly_hash: string;
+    urdf_path: string;
+    mjcf_path: string;
+    parity: {
+      passed: boolean;
+      max_fk_pos_err_m: number;
+      max_fk_rot_err_rad: number;
+      max_gravity_err_nm: number;
+      configs_tested: number;
+    };
+    recommended_calibrations: string[];
+    calibration_status: CalibrationFreshness;
+  }> {
+    return this.req("/api/urdf/assemble", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  scanUsbCameras(): Promise<CameraHardwareScanResult> {
+    return this.req("/api/hardware/cameras/scan");
+  }
+
+  assignUsbCameras(payload: {
+    wrist: string;
+    front: string;
+    side: string;
+  }): Promise<{
+    ok: boolean;
+    changed_slots: string[];
+    detected: DetectedUsbCameraItem[];
+    assignments: Record<"wrist" | "front" | "side", CameraSlotAssignment>;
+    cameras: Array<Record<string, unknown>>;
+    active_camera_ids?: string[];
+    awaiting_manual_slots?: Array<"front" | "side">;
+    rebind?: { ok?: boolean; active_cameras?: string[]; opened?: string[]; errors?: Record<string, string> };
+    calibration_status: CalibrationFreshness;
+    snapshot_path: string;
+    profile_persisted: boolean;
+  }> {
+    return this.req("/api/hardware/cameras/assign", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // ── Native MotorBridge Studio Diagnostics, Calibration & Registers ─────
+  bringupCan(confirm_reconfigure = false): Promise<{ ok: boolean; message: string }> {
+    return this.req("/api/motors/can/bringup", { method: "POST", body: JSON.stringify({ confirm_reconfigure }) });
+  }
+
+  setCanAuto(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+    return this.req("/api/motors/can/auto", { method: "POST", body: JSON.stringify({ enabled }) });
+  }
+
+  getMotorStudioStatus(): Promise<MotorStudioStatus> {
+    return this.req("/api/motors/status");
+  }
+
+  getMotorStudioCatalog(): Promise<MotorStudioCatalog> {
+    return this.req("/api/motors/catalog");
+  }
+
+  scanMotorBus(payload: {
+    channel?: string;
+    transport?: string;
+    vendor?: string;
+    model?: string;
+    start_id?: number;
+    end_id?: number;
+    host_ids?: number[];
+    timeout_ms?: number;
+    use_simulated_if_down?: boolean;
+  }): Promise<{
+    ok: boolean;
+    source: string;
+    channel: string;
+    can_up: boolean;
+    detected_count: number;
+    motors: MotorCardInfo[];
+    hint: string;
+  }> {
+    return this.req("/api/motors/scan", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  addManualMotorCard(payload: {
+    vendor: string;
+    model: string;
+    motor_id: number;
+    master_id: number;
+  }): Promise<{ ok: boolean; motor: MotorCardInfo; motors: MotorCardInfo[] }> {
+    return this.req("/api/motors/manual", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  runMotorSelfCheck(channel = "can0"): Promise<{
+    ok: boolean;
+    source: string;
+    summary: Record<string, number>;
+    items: Array<{ name: string; status: string; detail: string; hint: string }>;
+  }> {
+    return this.req(`/api/motors/self_check?channel=${encodeURIComponent(channel)}`, { method: "POST" });
+  }
+
+  zeroMotors(payload: {
+    motor_ids: number[];
+    vendor?: string;
+    channel?: string;
+    master_id?: number;
+    confirm_safe_pose: boolean;
+  }): Promise<{
+    ok: boolean;
+    source: string;
+    zeroed_ids: number[];
+    results: Array<{ motor_id: number; ok: boolean; pos_after_rad: number; source: string }>;
+    motors: MotorCardInfo[];
+  }> {
+    return this.req("/api/motors/zero", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  setMotorCanId(payload: {
+    vendor?: string;
+    channel?: string;
+    old_id: number;
+    new_id: number;
+    master_id?: number;
+    new_master_id?: number;
+    confirm_high_risk: boolean;
+  }): Promise<{
+    ok: boolean;
+    verified: boolean;
+    source: string;
+    old_id: number;
+    new_id: number;
+    master_id: number;
+    motors: MotorCardInfo[];
+  }> {
+    return this.req("/api/motors/set_id", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  motorAction(payload: {
+    action: "ping" | "refresh" | "fault_report" | "clear_fault" | "store_params" | "ensure_mode" | "enable" | "disable" | "stop" | "move";
+    vendor?: string;
+    channel?: string;
+    motor_id: number;
+    master_id?: number;
+    mode?: string;
+    target_pos?: number;
+    target_vel?: number;
+    kp?: number;
+    kd?: number;
+    tau?: number;
+  }): Promise<{ ok: boolean; action: string; source: string; motor: MotorCardInfo }> {
+    return this.req("/api/motors/action", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  readMotorParam(payload: {
+    vendor?: string;
+    channel?: string;
+    motor_id: number;
+    master_id?: number;
+    param_addr: number;
+    data_type?: string;
+  }): Promise<{
+    ok: boolean;
+    source: string;
+    motor_id: number;
+    param_addr: number;
+    param_hex: string;
+    data_type: string;
+    value: number;
+  }> {
+    return this.req("/api/motors/param/read", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  writeMotorParam(payload: {
+    vendor?: string;
+    channel?: string;
+    motor_id: number;
+    master_id?: number;
+    param_addr: number;
+    data_type?: string;
+    value: number;
+    store?: boolean;
+    confirm_high_risk: boolean;
+  }): Promise<{
+    ok: boolean;
+    source: string;
+    motor_id: number;
+    param_addr: number;
+    value: number;
+    stored: boolean;
+  }> {
+    return this.req("/api/motors/param/write", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  exportMotorParamsTsv(): Promise<{ ok: boolean; filename: string; tsv: string }> {
+    return this.req("/api/motors/params/export_tsv");
+  }
+
+  importMotorParamsTsv(payload: {
+    tsv_text: string;
+    channel?: string;
+    confirm_high_risk: boolean;
+  }): Promise<{
+    ok: boolean;
+    updated_count: number;
+    skipped_count: number;
+    changes: Array<{ motor_id: number; param: string; old: unknown; new: unknown }>;
+  }> {
+    return this.req("/api/motors/params/import_tsv", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  writeDefaultMotorParams(payload: {
+    channel?: string;
+    confirm_high_risk: boolean;
+  }): Promise<{
+    ok: boolean;
+    updated_count: number;
+    skipped_count: number;
+  }> {
+    return this.req("/api/motors/params/write_defaults", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  getCalibrationStatus(): Promise<{
+    v13_levels?: Record<string, {raw: number[]; effective: number[]; touch: number; limited: boolean}> | null;
+    tactile_step?: string;
+    ok: boolean;
+    profile_id: string;
+    backend?: string;
+    mock_sensors?: boolean;
+    calibration_status: CalibrationFreshness;
+    handeye_samples: number;
+    handeye_samples_by_mode?: { eye_in_hand: number; eye_to_hand: number };
+    handeye_samples_by_cam?: Record<string, number>;
+    aruco_detected_by_cam?: Record<string, number>;
+    handeye_calibrations?: Record<string, HandEyeCalibSummary>;
+    camera_options?: Record<HandEyeMode, Array<{ cam_id: string; label: string }>>;
+  }> {
+    return this.req("/api/calib/status");
+  }
+
+  clearHandEyeSamples(
+    mode?: HandEyeMode,
+    camId?: string
+  ): Promise<{
+    ok: boolean;
+    removed: number;
+    handeye_samples: number;
+    handeye_samples_by_mode?: { eye_in_hand: number; eye_to_hand: number };
+    handeye_samples_by_cam?: Record<string, number>;
+  }> {
+    return this.req("/api/calib/handeye/clear", {
+      method: "POST",
+      body: JSON.stringify({ mode: mode ?? null, cam_id: camId ?? null }),
+    });
+  }
+
+  calibrateTactile(step = "tare"): Promise<{
+    next_step: string;
+    profile_persisted: boolean;
+    ok: boolean;
+    noise_floor_adc: number;
+    tiers: Record<string, Record<string, number>>;
+    snapshot_path: string;
+    calibration_status: CalibrationFreshness;
+  }> {
+    return this.req(`/api/calib/tactile?step=${encodeURIComponent(step)}`, { method: "POST" });
+  }
+
+  calibrateGravity(): Promise<{
+    ok: boolean;
+    gravity_scale: number[];
+    torque_bias_nm: number[];
+    coulomb_nm: number[];
+    viscous_nms_rad: number[];
+    residual_rmse_nm: number;
+    snapshot_path: string;
+    calibration_status: CalibrationFreshness;
+  }> {
+    return this.req("/api/calib/gravity", { method: "POST" });
+  }
+
+  solveHandEye(payload?: {
+    mode?: HandEyeMode;
+    cam_id?: string;
+    compensation_m?: [number, number, number];
+    auto_sample_if_insufficient?: boolean;
+    force_save?: boolean;
+    marker_size_m?: number;
+    aruco_dict?: string;
+    exclude_sample_indices?: number[];
+  }): Promise<HandEyeSolveResponse> {
+    return this.req("/api/calib/handeye/solve", {
+      method: "POST",
+      body: JSON.stringify(payload || { mode: "eye_in_hand", auto_sample_if_insufficient: true }),
+    });
+  }
+
+  getHandEyeSession(): Promise<{ ok: boolean; handeye_session: HandEyeSessionState }> {
+    return this.req("/api/calib/handeye/session");
+  }
+
+  updateHandEyeSession(payload: {
+    active?: boolean;
+    stage?: "idle" | "confirm_camera" | "confirm_mode" | "calibrate";
+    mode?: HandEyeMode;
+    cam_id?: string;
+    workflow_mode?: "manual" | "auto";
+    marker_size_m?: number;
+    aruco_dict?: string;
+  }): Promise<{ ok: boolean; handeye_session: HandEyeSessionState }> {
+    return this.req("/api/calib/handeye/session", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  enterHandEyeDrag(): Promise<{ ok: boolean; handeye_session: HandEyeSessionState }> {
+    return this.req("/api/calib/handeye/drag/enter", { method: "POST" });
+  }
+
+  exitHandEyeDrag(): Promise<{ ok: boolean; handeye_session: HandEyeSessionState }> {
+    return this.req("/api/calib/handeye/drag/exit", { method: "POST" });
+  }
+
+  deleteHandEyeSample(
+    sampleIdx: number,
+    mode?: HandEyeMode,
+    camId?: string
+  ): Promise<{ ok: boolean; removed: boolean; handeye_session: HandEyeSessionState }> {
+    return this.req("/api/calib/handeye/sample/delete", {
+      method: "POST",
+      body: JSON.stringify({ sample_idx: sampleIdx, mode: mode ?? null, cam_id: camId ?? null }),
+    });
+  }
+
+  startAutoHandEye(payload?: {
+    mode?: HandEyeMode;
+    cam_id?: string;
+    marker_size_m?: number;
+    aruco_dict?: string;
+    num_poses?: number;
+    max_speed_rad_s?: number;
+    execution_mode?: ExecutionMode;
+    force_save?: boolean;
+    clear_existing?: boolean;
+  }): Promise<{ ok: boolean; run_id?: string; graph: HybridTaskGraphSpec; handeye_session: HandEyeSessionState }> {
+    return this.req("/api/calib/handeye/auto_start", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  cancelAutoHandEye(): Promise<{ ok: boolean; handeye_session: HandEyeSessionState }> {
+    return this.req("/api/calib/handeye/auto_cancel", { method: "POST" });
+  }
+
+  getHandEyeRegistry(): Promise<{ ok: boolean; registry: Record<string, unknown> }> {
+    return this.req("/api/calib/handeye/registry");
+  }
+
+  controlWorldWatcher(payload: { enabled?: boolean; scan_now?: boolean }): Promise<{
+    ok: boolean;
+    world_watcher: WorldWatcherStatus;
+  }> {
+    return this.req("/api/perception/world_watcher", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  // ── Stage B1: Kinesthetic FREE_TEACH ───────────────────────────────────
+  getTeachStatus(): Promise<{ ok: boolean; free_teach: FreeTeachStatus }> {
+    return this.req("/api/teach/status");
+  }
+
+  startFreeTeach(taskName = "kinesthetic_demo", fps = 20): Promise<{ ok: boolean; free_teach: FreeTeachStatus }> {
+    return this.req("/api/teach/start", {
+      method: "POST",
+      body: JSON.stringify({ task_name: taskName, fps }),
+    });
+  }
+
+  markTeachWaypoint(label = "keyframe"): Promise<{ ok: boolean; waypoint_count: number; free_teach: FreeTeachStatus }> {
+    return this.req("/api/teach/waypoint", { method: "POST", body: JSON.stringify({ label }) });
+  }
+
+  stopFreeTeach(): Promise<{
+    ok: boolean;
+    episode?: { episode_id: string; frame_count: number; has_video?: boolean };
+    waypoint_count?: number;
+    video_frames?: number;
+    mlops?: MLOpsSummary;
+  }> {
+    return this.req("/api/teach/stop", { method: "POST" });
+  }
+
+  replayTeachEpisode(payload?: {
+    episode_id?: string;
+    speed_scale?: number;
+    execution_mode?: ExecutionMode;
+  }): Promise<{ ok: boolean; episode_id?: string; waypoints_replayed?: number; dry_run?: boolean }> {
+    return this.req("/api/teach/replay", {
+      method: "POST",
+      body: JSON.stringify(payload || { speed_scale: 1.0, execution_mode: "SIM_RUN" }),
+    });
+  }
+
+  // ── Stage B2 & C1: Physical Teleop Hardware & Worker Provisioner ───────
+  probeTeleopHardware(): Promise<{ ok: boolean; hardware: TeleopHardwareProbe }> {
+    return this.req("/api/teleop/hardware");
+  }
+
+  startTeleopStream(deviceId: string, serialPort = ""): Promise<{ ok: boolean; hardware: TeleopHardwareProbe }> {
+    return this.req("/api/teleop/stream/start", {
+      method: "POST",
+      body: JSON.stringify({ device_id: deviceId, serial_port: serialPort }),
+    });
+  }
+
+  stopTeleopStream(): Promise<{ ok: boolean; hardware: TeleopHardwareProbe }> {
+    return this.req("/api/teleop/stream/stop", { method: "POST" });
+  }
+
+  // ── Stage B3: palm_follow_v14 (Visual Servo) & mujoco_teleop_v15 (3D Twin) ──
+  startPalmFollowV14(payload?: {
+    cam_id?: string;
+    distance_m?: number;
+    enable_gripper?: boolean;
+    move_to_home?: boolean;
+    virtual_preview?: boolean;
+    udp_sync?: boolean;
+    start_following?: boolean;
+  }): Promise<{ ok: boolean; summary?: string; error?: string; palm_follow: PalmFollowV14Status }> {
+    return this.req("/api/palm_follow/start", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  // ── Conversational / Interactive HOME, Gripper & Hand-Eye Calibration ──
+  getHomeCalibStatus(): Promise<{
+    ok: boolean;
+    home_joints_rad: number[];
+    home_joints_deg: number[];
+    current_q_rad: number[];
+    current_q_deg: number[];
+    free_teach_active: boolean;
+    motors_enabled: boolean;
+    estop_latched: boolean;
+    profile_path: string;
+  }> {
+    return this.req("/api/calib/home");
+  }
+
+  saveHomePose(payload?: { q_rad?: number[]; use_current?: boolean }): Promise<{
+    ok: boolean;
+    home_joints_rad: number[];
+    home_joints_deg: number[];
+    profile_persisted: boolean;
+    snapshot_path?: string;
+  }> {
+    return this.req("/api/calib/home/save", {
+      method: "POST",
+      body: JSON.stringify(payload || { use_current: true }),
+    });
+  }
+
+  moveToSavedHome(speedDegS = 25.0): Promise<{
+    ok: boolean;
+    home_joints_deg: number[];
+  }> {
+    return this.req("/api/calib/home/move", {
+      method: "POST",
+      body: JSON.stringify({ speed_deg_s: speedDegS }),
+    });
+  }
+
+  getGripperCalibStatus(): Promise<{
+    ok: boolean;
+    closed_deg: number;
+    open_deg: number;
+    draft_closed_deg: number | null;
+    draft_open_deg: number | null;
+    current_gripper_deg: number;
+    total_force_adc: number;
+    free_teach_active: boolean;
+    gripper_stale: boolean;
+  }> {
+    return this.req("/api/calib/gripper");
+  }
+
+  jogGripperCalib(payload: { delta_deg?: number; target_deg?: number }): Promise<{
+    ok: boolean;
+    closed_deg: number;
+    open_deg: number;
+    draft_closed_deg: number | null;
+    draft_open_deg: number | null;
+    current_gripper_deg: number;
+    total_force_adc: number;
+    target_deg: number;
+  }> {
+    return this.req("/api/calib/gripper/jog", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  markGripperLimit(
+    which: "closed" | "open",
+    angleDeg?: number
+  ): Promise<{
+    ok: boolean;
+    closed_deg: number;
+    open_deg: number;
+    draft_closed_deg: number | null;
+    draft_open_deg: number | null;
+    current_gripper_deg: number;
+  }> {
+    return this.req("/api/calib/gripper/mark", {
+      method: "POST",
+      body: JSON.stringify({ which, angle_deg: angleDeg ?? null }),
+    });
+  }
+
+  saveGripperRange(payload?: { closed_deg?: number; open_deg?: number }): Promise<{
+    ok: boolean;
+    closed_deg: number;
+    open_deg: number;
+    current_gripper_deg?: number;
+    profile_persisted: boolean;
+    calibration_status: CalibrationFreshness;
+  }> {
+    return this.req("/api/calib/gripper/save", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  getGravityCompTestStatus(): Promise<GravityCompTestStatus> {
+    return this.req("/api/calib/gravity_comp/status");
+  }
+
+  enterGravityCompTest(): Promise<GravityCompTestStatus> {
+    return this.req("/api/calib/gravity_comp/enter", { method: "POST" });
+  }
+
+  exitGravityCompTest(): Promise<GravityCompTestStatus> {
+    return this.req("/api/calib/gravity_comp/exit", { method: "POST" });
+  }
+
+  tuneGravityScale(
+    jointIndex: number,
+    payload: { delta?: number; value?: number }
+  ): Promise<GravityCompTestStatus & { applied_to_rt?: boolean; tuned_joint?: string; tuned_value?: number }> {
+    return this.req("/api/calib/gravity_comp/tune", {
+      method: "POST",
+      body: JSON.stringify({ joint_index: jointIndex, ...payload }),
+    });
+  }
+
+  saveGravityScale(): Promise<GravityCompTestStatus & { profile_persisted?: boolean; snapshot_path?: string }> {
+    return this.req("/api/calib/gravity_comp/save", { method: "POST" });
+  }
+
+  resetGravityScale(): Promise<GravityCompTestStatus> {
+    return this.req("/api/calib/gravity_comp/reset", { method: "POST" });
+  }
+
+  updateDynamicsRuntime(payload: {
+    dynamics_identified_enable?: boolean;
+    free_teach_fric_assist_scale?: number;
+    free_teach_fric_v0_rad_s?: number;
+    traj_dyn_ff_enable?: boolean;
+    traj_dyn_ff_scale?: number;
+    traj_fric_ff_scale?: number;
+    persist?: boolean;
+  }): Promise<GravityCompTestStatus & { applied_to_rt?: boolean; profile_persisted?: boolean }> {
+    return this.req("/api/calibration/dynamics/runtime", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  importDynamicsNpz(payload: {
+    npz_path: string;
+    force_override?: boolean;
+    enable_identified_inertias?: boolean;
+    persist?: boolean;
+  }): Promise<{
+    ok: boolean;
+    accepted: boolean;
+    requires_force_override?: boolean;
+    payload_mismatch_warning?: boolean;
+    warning_message?: string;
+    max_gravity_diff_nm?: number;
+    kind?: string;
+    applied_to_rt?: boolean;
+    profile_persisted?: boolean;
+    gravity_comp_test?: GravityCompTestStatus;
+  }> {
+    return this.req("/api/calibration/dynamics/import_npz", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  exportDynamicsNpz(): Promise<{ ok: boolean; static_npz_path?: string; dynamic_npz_path?: string }> {
+    return this.req("/api/calibration/dynamics/export_npz");
+  }
+
+  captureHandEyeSample(payload?: {
+    cam_id?: string;
+    mode?: HandEyeMode;
+    label?: string;
+    marker_size_m?: number;
+    aruco_dict?: string;
+  }): Promise<{
+    ok: boolean;
+    marker_detected: boolean;
+    sample: Record<string, unknown>;
+    companion: {
+      calib_sample_count: number;
+      calib_sample_counts_by_cam?: Record<string, number>;
+      aruco_detected_counts_by_cam?: Record<string, number>;
+    };
+    handeye_session?: HandEyeSessionState;
+  }> {
+    return this.req("/api/mobile/companion/calib_sample", {
+      method: "POST",
+      body: JSON.stringify({
+        cam_id: payload?.cam_id ?? "wrist_rgbd",
+        mode: payload?.mode ?? "eye_in_hand",
+        label: payload?.label ?? "agent_wizard_pose",
+        marker_size_m: payload?.marker_size_m ?? 0.05,
+        aruco_dict: payload?.aruco_dict ?? "DICT_4X4_50",
+      }),
+    });
+  }
+
+  setPalmSpeed(level: NonNullable<PalmFollowV14Status["speed_level"]>): Promise<{ok:boolean; palm_follow:PalmFollowV14Status}> {
+    return this.req("/api/palm_follow/speed", {method:"POST", body:JSON.stringify({level})});
+  }
+
+  stopPalmFollowV14(): Promise<{ ok: boolean; palm_follow: PalmFollowV14Status }> {
+    return this.req("/api/palm_follow/stop", { method: "POST" });
+  }
+
+  togglePalmFollowV14(following: boolean): Promise<{ ok: boolean; following: boolean; palm_follow: PalmFollowV14Status }> {
+    return this.req("/api/palm_follow/toggle", {
+      method: "POST",
+      body: JSON.stringify({ following }),
+    });
+  }
+
+  private twinToken = "";
+  private twinSeq = 0;
+  private twinGeneration = 0;
+  get twinOwner() { return Boolean(this.twinToken); }
+
+  async twinOperator(action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home",
+    payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0] = {}, live = false) {
+    const token = this.twinToken;
+    const generation = this.twinGeneration;
+    const seq = ++this.twinSeq;
+    if (action === "leave") {
+      this.twinToken = "";
+      ++this.twinGeneration;
+    }
+    const result = await this.req<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>(
+      "/api/twin/teleop/operator", {
+        method: "POST", keepalive: action === "leave" || action === "release",
+        body: JSON.stringify({action, token, seq, sent_ms: Date.now(), live, payload}),
+      });
+    if (!result.ok) {
+      if (generation === this.twinGeneration && result.error?.includes("请同步真机")) this.twinToken = "";
+      throw new Error(result.error || "孪生控制请求未通过");
+    }
+    if (result.session && generation === this.twinGeneration) this.twinToken = result.session;
+    return result;
+  }
+
+  openTwinTeleopV15(payload?: {
+    mode?: TwinTeleopMode;
+    max_speed_deg_s?: number;
+    udp_bridge?: boolean;
+  }): Promise<{ ok: boolean; summary?: string; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/open", {
+      method: "POST",
+      body: JSON.stringify(payload || { mode: "JOINT", max_speed_deg_s: 25.0 }),
+    });
+  }
+
+  closeTwinTeleopV15(): Promise<{ ok: boolean; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/close", { method: "POST" });
+  }
+
+  syncTwinTeleopV15(): Promise<{ ok: boolean; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/sync", { method: "POST" });
+  }
+
+  armTwinTeleopV15(armed: boolean): Promise<{ ok: boolean; armed: boolean; summary?: string; error?: string; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/arm", {
+      method: "POST",
+      body: JSON.stringify({ armed }),
+    });
+  }
+
+  sendTwinTeleopCommand(payload: {
+    mode?: TwinTeleopMode;
+    q_des_rad?: number[];
+    gripper_deg?: number;
+    max_speed_deg_s?: number;
+    ik_target_xyz?: number[];
+    ik_lock_orientation?: boolean;
+    udp_bridge?: boolean;
+    pivot_lock_current?: boolean;
+    pivot_reset_attitude?: boolean;
+    pivot_tcp_offset_m?: number;
+    pivot_rpy_deg?: [number, number, number];
+    pivot_pattern?: TcpPivotPattern;
+    pivot_auto_running?: boolean;
+    pivot_pitch_amp_deg?: number;
+    pivot_yaw_amp_deg?: number;
+    pivot_roll_amp_deg?: number;
+    pivot_period_s?: number;
+    pivot_action?: "start" | "pause" | "resume" | "toggle_pause" | "stop";
+  }): Promise<{ ok: boolean; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/command", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  toggleTcpPivotPause(
+    running?: boolean
+  ): Promise<{ ok: boolean; pivot_state?: string; summary?: string; tcp_pivot?: TcpPivotStatus; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/pivot/toggle", {
+      method: "POST",
+      body: JSON.stringify(running === undefined ? {} : { running }),
+    });
+  }
+
+  stopTcpPivot(
+    returnToAnchor = true
+  ): Promise<{ ok: boolean; pivot_state?: string; summary?: string; tcp_pivot?: TcpPivotStatus; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/pivot/stop", {
+      method: "POST",
+      body: JSON.stringify({ return_to_anchor: returnToAnchor }),
+    });
+  }
+
+  homeTwinTeleopV15(): Promise<{ ok: boolean; twin_teleop: DigitalTwinTeleopV15Status }> {
+    return this.req("/api/twin/teleop/home", { method: "POST" });
+  }
+
+  provisionWorker(workerName: string, dryRun = true): Promise<Record<string, unknown>> {
+    return this.req(`/api/workers/${encodeURIComponent(workerName)}/provision`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run: dryRun }),
+    });
+  }
+
+  // ── Stage D: Real STL CAD Digital Twin, LAN Auth & Discovery ───────────
+  getUrdfMeshes(): Promise<UrdfMeshManifest> {
+    return this.req("/api/urdf/meshes");
+  }
+
+  getSecurityAuth(): Promise<{ ok: boolean; auth_enforced: boolean; estop_always_exempt: boolean; token_preview: string }> {
+    return this.req("/api/security/auth");
+  }
+
+  setSecurityAuth(authEnforced: boolean): Promise<{ ok: boolean; auth_enforced: boolean; estop_always_exempt: boolean }> {
+    return this.req("/api/security/auth", {
+      method: "POST",
+      body: JSON.stringify({ auth_enforced: authEnforced }),
+    });
+  }
+
+  discoverNetwork(): Promise<NetworkDiscoverInfo> {
+    return this.req("/api/network/discover");
+  }
+
+  getVisionGraspSession(): Promise<{ ok: boolean; vision_grasp_session: VisionGraspSessionState }> {
+    return this.req("/api/vision_grasp/session");
+  }
+
+  updateVisionGraspConfig(payload: {
+    conf_threshold?: number;
+    iou_threshold?: number;
+    classes?: string[];
+    add_classes?: string[];
+    remove_classes?: string[];
+    rename_class?: { old: string; new: string };
+    reset_classes?: boolean;
+    grasp_algorithm?: "obb" | "graspnet" | "anygrasp";
+    use_sidecup?: boolean;
+    action_mode?: "pick_only" | "pick_and_place";
+    motion_speed?: "slow" | "standard" | "fast" | "turbo";
+    selected_target?: string;
+    destination?: string;
+    trigger_redetect?: boolean;
+  }): Promise<{ ok: boolean; vision_grasp_session: VisionGraspSessionState }> {
+    return this.req("/api/vision_grasp/config", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  visionGraspEnterPoseDrag(): Promise<{
+    ok: boolean;
+    summary?: string;
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/pose/enter_drag", { method: "POST", body: JSON.stringify({}) });
+  }
+
+  visionGraspCancelPoseDrag(): Promise<{
+    ok: boolean;
+    summary?: string;
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/pose/cancel_drag", { method: "POST", body: JSON.stringify({}) });
+  }
+
+  visionGraspRecordPoseAndDetect(payload?: {
+    execution_mode?: ExecutionMode;
+    auto_detect?: boolean;
+    q_rad?: number[];
+  }): Promise<{
+    ok: boolean;
+    summary: string;
+    error?: string;
+    observation_pose_rad?: number[];
+    observation_pose_deg?: number[];
+    objects?: HubStateSnapshot["detected_objects"];
+    candidates?: HubStateSnapshot["grasp_candidates"];
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/pose/record_and_detect", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  visionGraspMoveObserveAndDetect(payload?: {
+    execution_mode?: ExecutionMode;
+    detect?: boolean;
+  }): Promise<{
+    ok: boolean;
+    dry_run?: boolean;
+    summary: string;
+    error?: string;
+    needs_pose_setup?: boolean;
+    objects?: HubStateSnapshot["detected_objects"];
+    candidates?: HubStateSnapshot["grasp_candidates"];
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/pose/move_and_detect", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  visionGraspClearPose(): Promise<{
+    ok: boolean;
+    summary?: string;
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/pose/clear", { method: "POST", body: JSON.stringify({}) });
+  }
+
+  visionGraspHomeAndDetect(executionMode?: ExecutionMode): Promise<{
+    ok: boolean;
+    summary: string;
+    error?: string;
+    needs_pose_setup?: boolean;
+    objects?: HubStateSnapshot["detected_objects"];
+    candidates?: HubStateSnapshot["grasp_candidates"];
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/home_and_detect", {
+      method: "POST",
+      body: JSON.stringify(executionMode ? { execution_mode: executionMode } : {}),
+    });
+  }
+
+  visionGraspExecute(payload?: {
+    target?: string;
+    destination?: string;
+    mode?: "pick_only" | "pick_and_place";
+    algorithm?: "obb" | "graspnet" | "anygrasp";
+    motion_speed?: "slow" | "standard" | "fast" | "turbo";
+    use_sidecup?: boolean;
+    home_first?: boolean;
+    move_to_observe_first?: boolean;
+    force_tier?: string;
+    grasp_id?: string;
+    skip_replan?: boolean;
+    execution_mode?: ExecutionMode;
+  }): Promise<{
+    ok: boolean;
+    dry_run?: boolean;
+    summary: string;
+    error?: string;
+    needs_pose_setup?: boolean;
+    pick?: Record<string, unknown>;
+    place?: Record<string, unknown> | null;
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/execute", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  visionGraspRehearse(payload?: {
+    target?: string;
+    destination?: string;
+    mode?: "pick_only" | "pick_and_place";
+    algorithm?: "obb" | "graspnet" | "anygrasp";
+    motion_speed?: "slow" | "standard" | "fast" | "turbo";
+    use_sidecup?: boolean;
+    grasp_id?: string;
+    redetect?: boolean;
+    replan?: boolean;
+    include_observe_move?: boolean;
+  }): Promise<{
+    ok: boolean;
+    summary: string;
+    error?: string;
+    rehearsal?: TwinRehearsalPlan;
+    selected_grasp?: HubStateSnapshot["selected_grasp"];
+    grasp_candidates?: HubStateSnapshot["grasp_candidates"];
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/rehearse", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  visionGraspSelectGrasp(payload: {
+    grasp_id: string;
+    rebuild_rehearsal?: boolean;
+  }): Promise<{
+    ok: boolean;
+    summary: string;
+    error?: string;
+    selected_grasp?: HubStateSnapshot["selected_grasp"];
+    rehearsal?: TwinRehearsalPlan;
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/select_grasp", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  visionGraspClearRehearsal(): Promise<{
+    ok: boolean;
+    summary: string;
+    vision_grasp_session: VisionGraspSessionState;
+  }> {
+    return this.req("/api/vision_grasp/clear_rehearsal", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  getTwinPointCloud(maxPoints = 10000): Promise<TwinPointCloudResponse> {
+    return this.req(`/api/twin/pointcloud?max_points=${encodeURIComponent(String(maxPoints))}`);
+  }
+
+  // ── Cartesian Impedance & Damped Gravity Compensation ─────────────────
+  getCartesianImpedanceStatus(): Promise<CartesianImpedanceStatus> {
+    return this.req("/api/impedance/status");
+  }
+
+  startCartesianImpedance(payload?: {
+    move_to_home?: boolean;
+    submode?: CartesianImpedanceSubmode;
+    preset?: string;
+    k_pos_xyz?: [number, number, number];
+    k_rot_rpy?: [number, number, number];
+    d_pos_xyz?: [number, number, number];
+    d_rot_rpy?: [number, number, number];
+    use_damping_ratio?: boolean;
+    damping_ratio?: number;
+    null_kp?: number;
+    null_kd?: number;
+    joint_kd_scale?: number;
+    coriolis_scale?: number;
+    return_assist_scale?: number;
+    fric_assist_scale?: number | null;
+  }): Promise<CartesianImpedanceStatus> {
+    return this.req("/api/impedance/start", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  updateCartesianImpedance(payload: {
+    submode?: CartesianImpedanceSubmode;
+    preset?: string;
+    k_pos_xyz?: [number, number, number];
+    k_rot_rpy?: [number, number, number];
+    d_pos_xyz?: [number, number, number];
+    d_rot_rpy?: [number, number, number];
+    use_damping_ratio?: boolean;
+    damping_ratio?: number;
+    null_kp?: number;
+    null_kd?: number;
+    joint_kd_scale?: number;
+    coriolis_scale?: number;
+    return_assist_scale?: number;
+    fric_assist_scale?: number | null;
+    recenter?: boolean;
+  }): Promise<CartesianImpedanceStatus> {
+    return this.req("/api/impedance/update", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  recenterCartesianImpedance(): Promise<CartesianImpedanceStatus> {
+    return this.req("/api/impedance/recenter", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  stopCartesianImpedance(): Promise<CartesianImpedanceStatus> {
+    return this.req("/api/impedance/stop", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  // ── L0 200 Hz Closed-Loop TCP Fixed-Point Control ─────────────────────
+  getTcpPivotStatus(): Promise<TcpPivotStatus> {
+    return this.req("/api/control/tcp_pivot");
+  }
+
+  startTcpPivot(payload?: Partial<TcpPivotConfig> & { move_to_home?: boolean }): Promise<TcpPivotStatus> {
+    return this.req("/api/control/tcp_pivot/start", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  updateTcpPivot(payload: Partial<TcpPivotConfig> & { recenter?: boolean }): Promise<TcpPivotStatus> {
+    return this.req("/api/control/tcp_pivot/update", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  recenterTcpPivot(): Promise<TcpPivotStatus> {
+    return this.req("/api/control/tcp_pivot/recenter", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  toggleTcpPivotControl(running?: boolean): Promise<TcpPivotStatus> {
+    return this.req("/api/control/tcp_pivot/toggle", {
+      method: "POST",
+      body: JSON.stringify(running === undefined ? {} : { running }),
+    });
+  }
+
+  stopTcpPivotControl(returnToAnchor = true): Promise<TcpPivotStatus> {
+    return this.req("/api/control/tcp_pivot/stop", {
+      method: "POST",
+      body: JSON.stringify({ return_to_anchor: returnToAnchor }),
+    });
+  }
+
+  private buildWsUrl(path: string): string {
+    if (this.baseUrl && /^https?:\/\//i.test(this.baseUrl)) {
+      try {
+        const parsed = new URL(this.baseUrl);
+        const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
+        return `${proto}//${parsed.host}${path}`;
+      } catch {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        return `${proto}//${this.baseUrl.replace(/^https?:\/\//i, "")}${path}`;
+      }
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}${path}`;
+  }
+
+  subscribeTelemetry(onSnapshot: (snap: HubStateSnapshot) => void, onStatus?: (connected: boolean) => void): () => void {
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      ws = new WebSocket(this.buildWsUrl("/ws/telemetry"));
+      ws.onopen = () => onStatus?.(true);
+      ws.onmessage = (ev) => {
+        try {
+          onSnapshot(JSON.parse(ev.data) as HubStateSnapshot);
+        } catch {
+          /* ignore malformed telemetry */
+        }
+      };
+      ws.onclose = () => {
+        onStatus?.(false);
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 1500);
+        }
+      };
+      ws.onerror = () => ws?.close();
+    };
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }
+
+  subscribeTwinPose(onFrame: (frame: TwinPoseFrame) => void, targetHz = 120): () => void {
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+    const hzClamped = Math.min(120, Math.max(30, Math.round(targetHz || 60)));
+
+    const connect = () => {
+      if (closed) return;
+      ws = new WebSocket(this.buildWsUrl(`/ws/twin_pose?hz=${hzClamped}`));
+      ws.onmessage = (ev) => {
+        try {
+          onFrame(JSON.parse(ev.data) as TwinPoseFrame);
+        } catch {
+          /* ignore malformed pose packet */
+        }
+      };
+      ws.onclose = () => {
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 1500);
+        }
+      };
+      ws.onerror = () => ws?.close();
+    };
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }
+}

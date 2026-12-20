@@ -1,0 +1,328 @@
+profile_id: b601_rs_gemini2_soft_tactile
+version: 2026.12.07-r1
+description: B601-RS + Soft TPU Gripper + Orbbec Gemini 2 (V1 Mount, 0.320kg) + Dual
+  SEN0705 Tactile
+assembly:
+  arm_base: b601_rs_core
+  end_effector: soft_gripper_tpu
+  wrist_mount: gemini2_v1_mount
+  wrist_xyz_m: null
+  wrist_rpy_rad: null
+  wrist_mass_kg: null
+  v13_finger_mass_kg: 0.05
+  tactile_pads: sen0705_tactile_pads
+  custom_attachments: []
+robots:
+- robot_id: b601_rs_primary
+  arm_group: main
+  family: b601_rs
+  backend: mock
+  lazy_enable: true
+  can_channel: can0
+  host_id: 253
+  control_hz: 200.0
+  gmo_osc_hz: 500.0
+  cbf_hz: 100.0
+  tactile_hz: 50.0
+  urdf_variant: soft_gripper
+  assets:
+    urdf: /home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_1d5135464121/robot_assembled.urdf
+    mjcf: /home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_1d5135464121/model.xml
+    tcp_frame: gripper_end
+    compiled_hash: 1d5135464121
+  home_joints_rad:
+  - -0.63969
+  - 0.45215
+  - 0.53269
+  - -0.14957
+  - 0.00192
+  - 0.01764
+  joint_offset_rad:
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  motors:
+  - name: joint1
+    motor_id: 1
+    model: rs-06
+    kp: 72.0
+    kd: 3.6
+    torque_soft_nm: 18.0
+    torque_hard_nm: 36.0
+  - name: joint2
+    motor_id: 2
+    model: rs-06
+    kp: 216.0
+    kd: 12.0
+    torque_soft_nm: 28.0
+    torque_hard_nm: 36.0
+  - name: joint3
+    motor_id: 3
+    model: rs-06
+    kp: 216.0
+    kd: 12.0
+    torque_soft_nm: 28.0
+    torque_hard_nm: 36.0
+  - name: joint4
+    motor_id: 4
+    model: rs-00
+    kp: 50.0
+    kd: 5.0
+    torque_soft_nm: 10.0
+    torque_hard_nm: 14.0
+  - name: joint5
+    motor_id: 5
+    model: rs-00
+    kp: 50.0
+    kd: 4.0
+    torque_soft_nm: 10.0
+    torque_hard_nm: 14.0
+  - name: joint6
+    motor_id: 6
+    model: rs-00
+    kp: 50.0
+    kd: 4.0
+    torque_soft_nm: 10.0
+    torque_hard_nm: 14.0
+  - name: gripper
+    motor_id: 7
+    model: rs-00
+    kp: 50.0
+    kd: 4.0
+    torque_soft_nm: 8.0
+    torque_hard_nm: 14.0
+  mit_v15:
+    can_fault_window_s: 0.03
+    can_fault_action: return_to_zero
+    feedback_cache: true
+    feedback_trusted: true
+    feedback_max_age_s: 0.05
+    vel_ff_enable: true
+    vel_ff_scale:
+    - 0.7
+    - 0.85
+    - 0.85
+    - 0.9
+    - 0.9
+    - 0.9
+    foh_interp_enable: true
+    foh_upper_dt_s: 0.01
+    vel_ff_watchdog_s: 0.04
+    vel_ff_watchdog_tau_s: 0.03
+    vel_ff_lpf_tau_s: 0.008
+    gravity_ff_enable: true
+    gravity_ff_scale:
+    - 0.0
+    - 1.0
+    - 1.0117
+    - 1.1231
+    - 1.002
+    - 0.0
+    gravity_ff_bias_nm:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0604
+    - 0.0
+    gravity_ff_max_nm:
+    - 0.0
+    - 12.0
+    - 12.0
+    - 2.5
+    - 2.0
+    - 1.0
+    gravity_payload_mass_kg: 0.32
+    gravity_payload_com_link6_m:
+    - 0.05600000000000001
+    - -0.011
+    - 0.095
+    gravity_payload_delta_inertial:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    gravity_static_delta: []
+    gravity_static_delta_hash: ''
+    gravity_model_mode: legacy
+    gravity_static_base_cols: []
+    gravity_static_base_params: []
+    gravity_static_base_offset_nm:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    gravity_static_base_hash: ''
+    dynamics_identified_enable: false
+    dynamics_pi_phys: []
+    dynamics_pi_phys_hash: ''
+    dynamics_coulomb_nm:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    dynamics_viscous_nms_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    dynamics_coulomb_v0_rad_s: 0.05
+    free_teach_fric_assist_scale: 0.0
+    free_teach_fric_v0_rad_s: 0.1
+    traj_dyn_ff_enable: false
+    traj_dyn_ff_scale: 0.85
+    traj_fric_ff_scale: 0.35
+    gravity_ff_ramp_in_s: 0.5
+    gravity_ff_slew_nm_s: 30.0
+    gain_sched_enable: true
+    gain_sched_r_min_m: 0.18
+    gain_sched_r_max_m: 0.36
+    gain_sched_kd_near:
+    - 4.6
+    - 13.5
+    - 14.0
+    - 5.0
+    - 4.0
+    - 4.0
+    gain_sched_kd_far:
+    - 6.4
+    - 14.5
+    - 15.0
+    - 5.0
+    - 4.0
+    - 4.0
+    gain_sched_slew_per_s: 10.0
+    supervisor_enable: true
+    track_err_limit_deg: 12.0
+    track_err_window_s: 0.08
+    tau_limit_window_s: 0.08
+    thermal_derate_start_c: 90.0
+    thermal_derate_full_c: 110.0
+    thermal_derate_min_scale: 0.4
+    temp_alarm_c: 110.0
+    temp_return_zero_c: 125.0
+    temp_disconnect_c: 140.0
+  safety_shield:
+    workspace_min_m:
+    - 0.08
+    - -0.38
+    - 0.02
+    workspace_max_m:
+    - 0.6
+    - 0.42
+    - 0.65
+    workspace_max_radius_m: 0.58
+    hard_wall_margin_m: 0.05
+    table_z_m: 0.0
+    table_clearance_m: 0.015
+    exempt_radius_m: 0.15
+    ik_limit_margin_rad: 0.025
+    shield_joint_margin_rad: 0.02
+    joint_limit_cushion_rad: 0.08
+    manipulability_threshold: 0.003
+    min_manip_speed_scale: 0.35
+    max_tcp_vel_m_s: 0.75
+    max_tcp_ang_vel_rad_s: 1.5
+  end_effector:
+    type: parallel_gripper_tactile
+    joint_name: joint7
+    open_deg: 287.65
+    closed_deg: 0.22
+    tactile_sensor: sen0705_dual_4x8
+    tactile_port: /dev/tactile_left
+    tactile_left_port: /dev/tactile_left
+    tactile_right_port: /dev/tactile_right
+    tactile_baudrate: 115200
+    tactile_left_gain: 1.0
+    tactile_right_gain: 1.0
+    tactile_left_flip_length: false
+    tactile_left_flip_width: false
+    tactile_right_flip_length: false
+    tactile_right_flip_width: false
+  active_mit_preset: precision_grasp
+  mit_presets: {}
+  calibration_status:
+    gravity_stale: true
+    handeye_stale: true
+    tactile_stale: true
+    mit_gains_stale: true
+    gripper_stale: true
+    last_updated_utc: '2026-12-18T14:12:56Z'
+cameras:
+- cam_id: wrist_rgbd
+  mount_slot: wrist
+  role: eye_in_hand
+  driver: orbbec_gemini2
+  serial: AY6B95F002P
+  device: ''
+  usb_port: ''
+  product_name: Orbbec Gemini 2
+  width: 848
+  height: 480
+  fps: 60
+  depth_valid_range_m:
+  - 0.07
+  - 1.2
+  mount_parent: b601_rs_primary/gripper_end
+  required: true
+  manual_bind_on_startup: false
+- cam_id: front_rgb
+  mount_slot: front
+  role: eye_to_hand
+  driver: uvc
+  serial: 44434000_P030102_SN0002
+  device: ''
+  usb_port: ''
+  product_name: 1080P USB Camera
+  width: 640
+  height: 480
+  fps: 30
+  depth_valid_range_m:
+  - 0.07
+  - 1.2
+  mount_parent: world
+  required: false
+  manual_bind_on_startup: true
+- cam_id: side_rgb
+  mount_slot: side
+  role: eye_to_hand
+  driver: uvc
+  serial: DC474C08_P090101_SN0002
+  device: ''
+  usb_port: ''
+  product_name: 1080P USB Camera
+  width: 640
+  height: 480
+  fps: 30
+  depth_valid_range_m:
+  - 0.07
+  - 1.2
+  mount_parent: world
+  required: false
+  manual_bind_on_startup: true
+- cam_id: overhead_rgb
+  mount_slot: overhead
+  role: eye_to_hand
+  driver: uvc
+  serial: ''
+  device: ''
+  usb_port: ''
+  product_name: ''
+  width: 640
+  height: 480
+  fps: 30
+  depth_valid_range_m:
+  - 0.07
+  - 1.2
+  mount_parent: world
+  required: false
+  manual_bind_on_startup: false

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-urdf-studio"
+version = "0.1.0"
+description = "Modular hardware URDF/MJCF auto-assembler and Pinocchio-vs-MuJoCo parity verifier"
+requires-python = ">=3.10"
+dependencies = [
+    "rebot-contracts",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.11",
+    "trimesh>=4.4",
+    "mujoco>=3.2",
+    "pin>=3.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rebot_urdf_studio = ["v13/*.stl"]
