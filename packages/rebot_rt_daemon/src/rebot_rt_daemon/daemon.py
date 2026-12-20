@@ -538,7 +538,17 @@ class ReBotRTDaemon:
             if isinstance(self.backend, RealB601RSBackend):
                 self.backend.right_wall = self.right_wall
             self._set_scope(MotionSafetyScope.NORMAL)
-            self.backend.enable()
+            try:
+                self.backend.enable()
+            except Exception as exc:
+                log_hub_event(
+                    "rt_daemon",
+                    "enable_failed",
+                    level="WARNING",
+                    summary=f"Enable motors failed on {self.robot_id}: {exc}",
+                    data={"robot_id": self.robot_id, "error": str(exc)},
+                )
+                raise
             if self._estop_event.is_set():
                 self.backend.disable(force=True)
                 self._estop_latched = True

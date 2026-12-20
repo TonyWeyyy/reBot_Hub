@@ -300,6 +300,7 @@ class RealB601RSBackend(ArmBackend):
                 # Ignore replies queued before the initial holds. Only fresh
                 # type-2 frames from all seven IDs can complete the handshake.
                 self._watch.not_before = time.time()
+                self._watch._mono_not_before = time.monotonic()
                 # 4. Immediately transmit zero-velocity hold MIT at measured q_act (zero snap)
                 for i in range(min(6, len(self._motors))):
                     kd_hold = 12.0 if i < 3 else 4.0
@@ -322,7 +323,9 @@ class RealB601RSBackend(ArmBackend):
                 deadline = time.monotonic() + .020
                 while not self._watch.recent():
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("使能握手未收到七轴 20 ms 内有效反馈，已中止使能")
+                        fresh = set(self._watch.fresh_ids())
+                        missing = [m.motor_id for m in self.cfg.motors if m.motor_id not in fresh]
+                        raise RuntimeError(f"使能握手未收到七轴 20 ms 内有效反馈（缺 ID {missing}），已中止使能")
                     time.sleep(.00025)
                 self._enabled = True
             except Exception:

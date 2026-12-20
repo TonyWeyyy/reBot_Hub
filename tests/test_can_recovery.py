@@ -301,3 +301,31 @@ def test_feedback_watch_burst_drain_and_ntp_fallback(monkeypatch):
     # Once monotonic also expires past 20 ms, fresh_ids drops to empty.
     monkeypatch.setattr(feedback_watch, "time", SimpleNamespace(time=lambda: 99.900, monotonic=lambda: 10.030))
     assert len(watch.fresh_ids()) == 0
+
+
+def test_feedback_watch_socketcan_filter_mask_excludes_can_err_flag(monkeypatch):
+    assert (feedback_watch.FeedbackWatch.CAN_FILTER_MASK & 0x20000000) == 0
+    assert feedback_watch.FeedbackWatch.CAN_FILTER_MASK == 0xDF0000FF
+
+    fake_sock = Mock()
+    monkeypatch.setattr(feedback_watch.socket, "socket", lambda *a, **k: fake_sock)
+    cfg = SimpleNamespace(
+        host_id=0xFD,
+        can_channel="can0",
+        motors=[SimpleNamespace(motor_id=i) for i in range(1, 8)],
+    )
+    feedback_watch.FeedbackWatch(cfg)
+
+    expected_id = 0x82000000 | cfg.host_id
+    expected_mask = 0xDF0000FF
+    fake_sock.setsockopt.assert_any_call(
+        feedback_watch.socket.SOL_CAN_RAW,
+        feedback_watch.socket.CAN_RAW_FILTER,
+        struct.pack("=II", expected_id, expected_mask),
+    )
+
+    # Bitwise match: disabled, enabled, and fault-flagged Type-2 replies match; TX/Type-17/wrong-host do not.
+    for frame_id in (0x820001FD, 0x820007FD, 0x828001FD, 0x828007FD, 0x82BF07FD):
+        assert (frame_id & expected_mask) == (expected_id & expected_mask)
+    for frame_id in (0x8400FD01, 0x910001FD, 0x828001FE):
+        assert (frame_id & expected_mask) != (expected_id & expected_mask)

@@ -6,6 +6,11 @@ import time
 
 class FeedbackWatch:
     MAX_DRAIN_FRAMES = 512
+    CAN_EFF_FLAG = 0x80000000
+    CAN_RTR_FLAG = 0x40000000
+    # Match EFF=1, RTR=0, RobStride comm_type (bits 28..24 = 0x02), and host_id (bits 7..0).
+    # Bit 29 (CAN_ERR_FLAG = 0x20000000) MUST remain 0 in can_mask or Linux SocketCAN drops all data frames.
+    CAN_FILTER_MASK = CAN_EFF_FLAG | CAN_RTR_FLAG | 0x1F000000 | 0x000000FF  # 0xDF0000FF
 
     def __init__(self, cfg):
         self.not_before = time.time()
@@ -18,7 +23,7 @@ class FeedbackWatch:
         try:
             # RobStride extended frame type 2, host ID in low byte.
             sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
-                            struct.pack("=II", 0x82000000 | cfg.host_id, 0xFF0000FF))
+                            struct.pack("=II", self.CAN_EFF_FLAG | 0x02000000 | cfg.host_id, self.CAN_FILTER_MASK))
             sock.setsockopt(socket.SOL_SOCKET, 35, 1)  # Linux SO_TIMESTAMPNS (64-bit)
             sock.bind((cfg.can_channel,))
             sock.setblocking(False)
@@ -46,7 +51,7 @@ class FeedbackWatch:
         mono_rx = getattr(self, "_mono_rx", None)
         try:
             for _ in range(self.MAX_DRAIN_FRAMES):
-                raw, anc, _, _ = self.sock.recvmsg(16, 64)
+                raw, anc, _, _ = self.sock.recvmsg(16, 128)
                 mid = (struct.unpack_from("=I", raw)[0] >> 8) & 255
                 if len(raw) != 16 or raw[4] != 8 or mid not in self.rx:
                     continue
