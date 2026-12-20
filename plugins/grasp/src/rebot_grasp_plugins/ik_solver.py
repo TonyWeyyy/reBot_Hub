@@ -108,7 +108,12 @@ class ChainedPinocchioIK:
         mjcf = resolve_asset_path(robot.assets.mjcf)
         self._model = _collision_model(str(mjcf), mjcf.stat().st_mtime_ns)
         self.wall = _workspace_model(str(mjcf), mjcf.stat().st_mtime_ns, tuple(robot.joint_offset_rad))
+        try:
+            self.wall.check_acceptance(robot)
+        except Exception:
+            pass
         self._data = mujoco.MjData(self._model)
+        self._mj_lock = threading.Lock()
         self._arm = [self._model.joint(f"joint{i}").qposadr[0] for i in range(1, 7)]
         self._jaws = [self._model.joint(n).qposadr[0] for n in ("joint7", "joint_left", "joint_right")]
         self.last_collision = ""
@@ -127,15 +132,16 @@ class ChainedPinocchioIK:
         """Geometry only. The caller is responsible for its task's workspace."""
         n = max(1, int(np.ceil(np.max(np.abs(b-a)) / 0.02)))
         m, d = self._model, self._data
-        for q in np.linspace(a, b, n+1):
-            d.qpos[self._arm] = q + self.dyn.joint_offset
-            for gap in (0.0, 0.025, 0.05):
-                d.qpos[self._jaws] = gap
-                mujoco.mj_fwdPosition(m, d)
-                for contact in d.contact:
-                    if contact.dist <= 0:
-                        self.last_collision = "/".join(m.body(m.geom_bodyid[g]).name for g in contact.geom)
-                        return False
+        with self._mj_lock:
+            for q in np.linspace(a, b, n+1):
+                d.qpos[self._arm] = q + self.dyn.joint_offset
+                for gap in (0.0, 0.025, 0.05):
+                    d.qpos[self._jaws] = gap
+                    mujoco.mj_fwdPosition(m, d)
+                    for contact in d.contact:
+                        if contact.dist <= 0:
+                            self.last_collision = "/".join(m.body(m.geom_bodyid[g]).name for g in contact.geom)
+                            return False
         return True
 
     def _run_dls(
@@ -258,6 +264,7 @@ class ChainedPinocchioIK:
                         rot_weight=rot_weight, rot_tol_rad=rot_tol_rad, allow_fallback_seed=False)
                     if valid and self.segment_clear(q_cur, alt):
                         q_sol, err = alt, alt_err
+                        worst_err = max(worst_err, alt_err)
                         break
                 else:
                     return False, sols, worst_err
@@ -288,10 +295,12 @@ class ChainedPinocchioIK:
         for idx in range(len(q_knots) - 1):
             qa = np.asarray(q_knots[idx], dtype=np.float64)
             qb = np.asarray(q_knots[idx + 1], dtype=np.float64)
+            q_lo = np.minimum(self.q_min, qa)
+            q_hi = np.maximum(self.q_max, qa)
             for k in range(1, max(2, steps_per_segment) + 1):
                 u = k / max(2, steps_per_segment)
                 s = u * u * (3.0 - 2.0 * u)
-                q = np.clip((1.0 - s) * qa + s * qb, self.q_min, self.q_max)
+                q = np.clip((1.0 - s) * qa + s * qb, q_lo, q_hi)
                 p, _, _ = self.dyn.fk_and_jacobian(q)
                 q_traj.append([round(float(v), 5) for v in q])
                 tcp_traj.append([round(float(v), 5) for v in p])

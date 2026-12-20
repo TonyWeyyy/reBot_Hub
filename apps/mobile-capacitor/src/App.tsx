@@ -247,9 +247,15 @@ export const MobileApp: React.FC = () => {
       }
     };
 
+    let active = true;
+    let beatTimer: number | undefined;
     const intervalMs = armed ? 140 : 2000;
-    void sendBeat();
-    const timer = window.setInterval(() => void sendBeat(), intervalMs);
+    const loopBeat = async () => {
+      await sendBeat();
+      if (!active) return;
+      beatTimer = window.setTimeout(() => void loopBeat(), intervalMs);
+    };
+    void loopBeat();
 
     const onVisibility = () => {
       if (document.hidden && armed) {
@@ -278,7 +284,8 @@ export const MobileApp: React.FC = () => {
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onVisibility);
     return () => {
-      window.clearInterval(timer);
+      active = false;
+      window.clearTimeout(beatTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onVisibility);
     };
@@ -603,11 +610,13 @@ export const MobileApp: React.FC = () => {
 
       {/* Main Content */}
       <main className="rm-main">
-        {estop && (
+        {(estop || safety?.m6_fault_latched || safety?.right_guard_reason) && (
           <div className="rm-alert-banner">
             <AlertTriangle size={16} style={{ flexShrink: 0 }} />
             <span>
               {safety?.rt_connected === false ? "实时服务通信异常，电机状态未知。请检查现场安全和硬件急停。" :
+                safety?.right_guard_reason ? `右侧边界保护触发: ${safety.right_guard_reason}` :
+                safety?.m6_fault_latched && !estop ? `M6 安全监督锁存: ${safety.m6_reason || "请检查现场与负载"}` :
                 "急停已锁存，请确认机械臂状态及现场安全，排除故障后再手动复位。"}
             </span>
           </div>

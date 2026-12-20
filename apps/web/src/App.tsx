@@ -347,9 +347,11 @@ export const App: React.FC = () => {
       window.localStorage.setItem("rebot.sidePanelWidthPct", latestPct.toFixed(1));
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }, [panelWidthPct]);
   const [modelCatalog, setModelCatalog] = useState<LLMModelItem[]>([]);
   const [modelProviders, setModelProviders] = useState<LLMProviderItem[]>([]);
@@ -581,24 +583,32 @@ export const App: React.FC = () => {
   handeyeSessionRef.current = snapshot?.handeye_session;
   handeyeDragActiveRef.current = Boolean(snapshot?.handeye_session?.drag_active);
   gravityCompActiveRef.current = Boolean(snapshot?.gravity_comp_test?.active && !handeyeDragActiveRef.current);
-  latestGravityCardRef.current =
-    [...messages]
-      .reverse()
-      .find(
-        (m) =>
-          m.card?.card_type === "CalibrationWizardCard" &&
-          (m.card.card_id.startsWith("wizard_grav_") || m.card.actions.some((a) => a.startsWith("grav_")))
-      )?.card ?? null;
-  latestHandEyeCardRef.current =
-    [...messages]
-      .reverse()
-      .find(
-        (m) =>
-          m.card?.card_type === "CalibrationWizardCard" &&
-          m.card.card_id.startsWith("wizard_he_") &&
-          !m.card.card_id.startsWith("wizard_he_cam_") &&
-          !m.card.card_id.startsWith("wizard_he_mode_")
-      )?.card ?? null;
+  const latestGravityCard = useMemo(
+    () =>
+      [...messages]
+        .reverse()
+        .find(
+          (m) =>
+            m.card?.card_type === "CalibrationWizardCard" &&
+            (m.card.card_id.startsWith("wizard_grav_") || m.card.actions.some((a) => a.startsWith("grav_")))
+        )?.card ?? null,
+    [messages]
+  );
+  const latestHandEyeCard = useMemo(
+    () =>
+      [...messages]
+        .reverse()
+        .find(
+          (m) =>
+            m.card?.card_type === "CalibrationWizardCard" &&
+            m.card.card_id.startsWith("wizard_he_") &&
+            !m.card.card_id.startsWith("wizard_he_cam_") &&
+            !m.card.card_id.startsWith("wizard_he_mode_")
+        )?.card ?? null,
+    [messages]
+  );
+  latestGravityCardRef.current = latestGravityCard;
+  latestHandEyeCardRef.current = latestHandEyeCard;
 
   const requestConfirm = useCallback((options: ConfirmDialogOptions): Promise<boolean> => {
     if (confirmResolverRef.current) {
@@ -637,7 +647,35 @@ export const App: React.FC = () => {
 
   const execRobotCommand = useCallback(
     async (label: string, op: "enable" | "disable" | "safe_home" | "estop" | "clear_estop") => {
-      const res = await runSafe(label, () => client.robotCommand(op));
+      let res: unknown = null;
+      if (op === "disable") {
+        try {
+          res = await client.robotCommand("disable");
+        } catch (err) {
+          const msg = parseApiErrorMessage(err);
+          if (msg.includes("viscous_disable_confirm_required")) {
+            const accepted = await requestConfirm({
+              title: "确认执行防摔阻尼失能",
+              badge: "48V REAL · VISCOUS DISABLE",
+              tone: "danger",
+              description: "机械臂当前处于抬起位置且存在急停/重力参数未验证锁定，无法自动安全归零。",
+              checklist: [
+                "已由现场人员可靠托住机械臂各连杆",
+                "周围无人员及障碍物",
+                "确认后将执行 500ms 高阻尼缓降并失能电机",
+              ],
+              confirmLabel: "已托住，执行阻尼失能",
+            });
+            if (!accepted) return null;
+            res = await runSafe(label, () => client.robotCommand("disable", { confirm_viscous_disable: true }));
+          } else {
+            reportError(label, err);
+            return null;
+          }
+        }
+      } else {
+        res = await runSafe(label, () => client.robotCommand(op));
+      }
       const safety = (res as { safety?: HubStateSnapshot["safety"] } | null)?.safety;
       if (safety) {
         setSnapshot((prev) => (prev ? { ...prev, safety } : prev));
@@ -647,7 +685,7 @@ export const App: React.FC = () => {
       }
       return res;
     },
-    [client, runSafe]
+    [client, runSafe, requestConfirm, reportError]
   );
 
   const refreshMetadata = useCallback(async () => {
@@ -692,6 +730,8 @@ export const App: React.FC = () => {
           snap.safety?.can_consecutive_failures,
           snap.safety?.can_error,
           snap.safety?.can_feedback_fresh,
+          snap.safety?.gravity_stale,
+          snap.safety?.right_guard_reason,
           snap.safety?.bus_released,
           snap.safety?.motors_enabled,
           snap.safety?.active_mode,
@@ -712,6 +752,9 @@ export const App: React.FC = () => {
           snap.palm_follow?.following,
           snap.twin_teleop?.active,
           snap.twin_teleop?.armed,
+          snap.twin_teleop?.operator_synced,
+          snap.twin_teleop?.preview_valid,
+          snap.twin_teleop?.operator_live,
           snap.twin_teleop?.mode,
           snap.twin_teleop?.pivot_state,
           snap.twin_teleop?.pivot_auto_running,
@@ -3509,10 +3552,14 @@ export const App: React.FC = () => {
                 <span className="rb-mono">F12</span>
               </div>
             )}
-            {!navCollapsed && snapshot?.safety && ["visual_grasp", "dynamics_calibration"].includes(snapshot.safety.motion_safety_scope ?? "") && (
+            {!navCollapsed && snapshot?.safety && (
+              ["visual_grasp", "dynamics_calibration"].includes(snapshot.safety.motion_safety_scope ?? "")
+              || Boolean(snapshot.safety.right_guard_reason)
+              || Boolean(snapshot.safety.estop_source?.startsWith("right_wall"))
+            ) && (
               <button className="rb-btn rb-mono" onClick={() => openPanel("motors")}
                 title={snapshot.safety.right_guard_reason || "查看整机最右外缘和预测余量"}
-                style={{ fontSize: 11, color: snapshot.safety.right_guard_reason ? "var(--danger)" : undefined }}>
+                style={{ fontSize: 11, color: (snapshot.safety.right_guard_reason || (snapshot.safety.right_clearance_m ?? 1) <= 0) ? "var(--danger)" : undefined }}>
                 右限 340 mm · {snapshot.safety.right_clearance_m == null ? "待检测" :
                   "余 " + Math.floor(1000 * snapshot.safety.right_clearance_m) + " mm"}
               </button>
@@ -4917,20 +4964,29 @@ export const App: React.FC = () => {
                   />
                   <CartesianImpedancePanel client={client} snapshot={snapshot} runSafe={runSafe} />
                   <TcpPivotPanel client={client} snapshot={snapshot} runSafe={runSafe} />
-                  {snapshot?.safety && ["visual_grasp", "dynamics_calibration"].includes(snapshot.safety.motion_safety_scope ?? "") &&
+                  {snapshot?.safety && (
+                    ["visual_grasp", "dynamics_calibration"].includes(snapshot.safety.motion_safety_scope ?? "")
+                    || Boolean(snapshot.safety.right_guard_reason)
+                    || Boolean(snapshot.safety.estop_source?.startsWith("right_wall"))
+                  ) &&
                     <div className="rb-card rb-mono" role="status">
-                      右侧 340 mm · {snapshot.safety.limiting_link || "等待测量"} ·
+                      右侧 340 mm · {snapshot.safety.limiting_link || "等待测量"}
                       {snapshot.safety.right_clearance_m != null &&
-                        ` 外缘 ${Math.ceil(340-1000*snapshot.safety.right_clearance_m)} mm · 剩余 ${Math.floor(1000*snapshot.safety.right_clearance_m)} mm`}
+                        ` · 外缘 ${Math.ceil(340-1000*snapshot.safety.right_clearance_m)} mm · 剩余 ${Math.floor(1000*snapshot.safety.right_clearance_m)} mm`}
                       {snapshot.safety.predicted_clearance_m != null &&
                         ` · 预计停止后剩余 ${Math.floor(1000*snapshot.safety.predicted_clearance_m)} mm`}
-                      {snapshot.safety.right_guard_reason}
+                      {snapshot.safety.right_guard_reason && (
+                        <span className="rb-text-danger"> · {snapshot.safety.right_guard_reason}</span>
+                      )}
                     </div>}
                   <DigitalTwinControlPanel
                     allowRealMotion={executionMode === "REAL_STEP" || executionMode === "REAL_AUTO"}
                     client={client}
                     snapshot={snapshot}
                     runSafe={runSafe}
+                    onTwinState={(twinState) =>
+                      setSnapshot((prev) => (prev ? { ...prev, twin_teleop: twinState } : prev))
+                    }
                     onSaveVirtualObservePose={(qRad) => {
                       void runSafe("将虚拟臂位姿存为视觉抓取观测位姿", async () => {
                         const r = await client.visionGraspRecordPoseAndDetect({

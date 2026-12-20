@@ -194,8 +194,18 @@ export class ReBotClient {
     });
   }
 
-  robotCommand(op: "enable" | "disable" | "safe_home" | "estop" | "clear_estop"): Promise<Record<string, unknown>> {
-    return this.req(`/api/robot/${op}`, { method: "POST" });
+  robotCommand(
+    op: "enable" | "disable" | "safe_home" | "estop" | "clear_estop",
+    opts?: { confirm_viscous_disable?: boolean }
+  ): Promise<Record<string, unknown>> {
+    if (op === "estop" || op === "disable" || op === "safe_home") {
+      this.clearTwinSession();
+    }
+    const init: RequestInit = { method: "POST" };
+    if (op === "disable" && opts?.confirm_viscous_disable !== undefined) {
+      init.body = JSON.stringify({ confirm_viscous_disable: opts.confirm_viscous_disable });
+    }
+    return this.req(`/api/robot/${op}`, init);
   }
 
   robotJog(deltaQRad: number[], executionMode: ExecutionMode): Promise<Record<string, unknown>> {

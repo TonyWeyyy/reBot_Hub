@@ -57,6 +57,10 @@ def _open_gripper_and_settle(
         ctx.bridge.gripper_force_release()
     except Exception:
         pass
+    try:
+        ctx.bridge.set_tactile_config(enabled=False)
+    except Exception:
+        pass
     opened = ctx.bridge.stream_joint_trajectory(
         [q_hold] * 4,
         gripper_deg=float(open_deg),
@@ -348,6 +352,16 @@ def execute_tactile_pick(
                         or not v13.ready(frame) or frame.slip_detected
                         or frame.peak_cell_adc >= force_plan.max_peak_taxel_adc
                         or frame.total_force_adc >= force_plan.max_hold_force_adc):
+                    if not ctx.cancel_event.is_set() and not status.estop_latched and not status.m6_fault_latched and status.motors_enabled:
+                        try:
+                            ctx.bridge.set_tactile_config(enabled=False)
+                            _open_gripper_and_settle(ctx, knots[1].tolist(), float(ee.open_deg), is_mock_backend=is_mock_backend)
+                            ctx.bridge.stream_joint_trajectory(
+                                list(reversed(q_approach)), gripper_deg=float(ee.open_deg), holder="grasp_pick_abort",
+                                mode=ControlMode.TRAJ_TRACK, max_speed_rad_s=0.30, cbf_enabled=False, dt_s=0.015, dry_run=False,
+                            )
+                        except Exception:
+                            pass
                     return PluginResult(ok=False, summary="触觉失效、滑移或超限，取消夹紧和抬升", error="tactile_aborted")
                 if frame.seq > last:
                     last = frame.seq
@@ -367,6 +381,17 @@ def execute_tactile_pick(
             ctx.bridge.release_motion_lease(lease.lease_id)
         feedback = ctx.bridge.read_joint_state()
         if (not feedback or not grasped_ok or not v13.safe_contact(ctx.bridge.read_tactile(), force_plan.tier.value)):
+            try:
+                status_end = ctx.bridge.get_safety_status()
+                if status_end.motors_enabled and not status_end.estop_latched and not status_end.m6_fault_latched and not ctx.cancel_event.is_set():
+                    ctx.bridge.set_tactile_config(enabled=False)
+                    _open_gripper_and_settle(ctx, knots[1].tolist(), float(ee.open_deg), is_mock_backend=is_mock_backend)
+                    ctx.bridge.stream_joint_trajectory(
+                        list(reversed(q_approach)), gripper_deg=float(ee.open_deg), holder="grasp_pick_abort",
+                        mode=ControlMode.TRAJ_TRACK, max_speed_rad_s=0.30, cbf_enabled=False, dt_s=0.015, dry_run=False,
+                    )
+            except Exception:
+                pass
             return PluginResult(ok=False, summary="未建立稳定双指接触，取消抬升", error="contact_unconfirmed")
         closed_target = float(feedback.gripper_deg)
     elif use_closed_loop_tactile:
@@ -557,6 +582,15 @@ def execute_tactile_pick(
             check_gripper_arrival=False,
         )
         if not r3a.get("ok"):
+            if using_l0_force:
+                try:
+                    ctx.bridge.gripper_force_release()
+                except Exception:
+                    pass
+            try:
+                ctx.bridge.set_tactile_config(enabled=False)
+            except Exception:
+                pass
             return PluginResult(ok=False, summary=f"Test-lift aborted: {r3a.get('error')}", error=str(r3a.get("error")))
         time.sleep(0.08 if not is_real_sensors else 0.15)
         tac = ctx.bridge.read_tactile() or ctx.belief.tactile
@@ -581,6 +615,15 @@ def execute_tactile_pick(
         check_gripper_arrival=False,
     )
     if not r3b.get("ok"):
+        if using_l0_force:
+            try:
+                ctx.bridge.gripper_force_release()
+            except Exception:
+                pass
+        try:
+            ctx.bridge.set_tactile_config(enabled=False)
+        except Exception:
+            pass
         return PluginResult(ok=False, summary=f"Retreat aborted: {r3b.get('error')}", error=str(r3b.get("error")))
 
     # Phase 4: smoothly return to saved observation pose while holding object (rebot_grasp pick_only parity)
@@ -602,6 +645,15 @@ def execute_tactile_pick(
             check_gripper_arrival=False,
         )
         if not r4.get("ok"):
+            if using_l0_force:
+                try:
+                    ctx.bridge.gripper_force_release()
+                except Exception:
+                    pass
+            try:
+                ctx.bridge.set_tactile_config(enabled=False)
+            except Exception:
+                pass
             return PluginResult(
                 ok=False,
                 summary=f"抓起后返回观测位姿失败: {r4.get('error')}",
@@ -785,6 +837,14 @@ def execute_container_place(
         check_gripper_arrival=False,
     )
     if not r1.get("ok"):
+        try:
+            ctx.bridge.gripper_force_release()
+        except Exception:
+            pass
+        try:
+            ctx.bridge.set_tactile_config(enabled=False)
+        except Exception:
+            pass
         return PluginResult(ok=False, summary=f"Place descent aborted: {r1.get('error')}", error=str(r1.get("error")))
 
     # Release force hold cleanly before opening and retracting vertically

@@ -197,7 +197,8 @@ class MultiStreamVideoRenderer:
         marker_size_m = float(cfg.get("marker_size_m") or 0.05)
         aruco_dict = str(cfg.get("aruco_dict") or "DICT_4X4_50")
         now = time.monotonic()
-        cached = self._handeye_det_cache.get(cam_id)
+        with self._lock:
+            cached = self._handeye_det_cache.get(cam_id)
         if cached is not None and (now - cached[0]) < 0.08:
             det = cached[1]
         else:
@@ -211,7 +212,8 @@ class MultiStreamVideoRenderer:
                 )
             except Exception:
                 det = None
-            self._handeye_det_cache[cam_id] = (now, det)
+            with self._lock:
+                self._handeye_det_cache[cam_id] = (now, det)
             cb = cfg.get("on_detection")
             if callable(cb):
                 try:
@@ -367,8 +369,10 @@ class MultiStreamVideoRenderer:
             )
         active_overlay = self.is_palm_overlay_active(cam_id) or force_handeye_overlay or self.is_handeye_overlay_active(cam_id)
         jpg = self._encode_jpeg(bgr, quality=86 if active_overlay else 92)
-        with self._lock:
-            self._cam_jpegs[cam_id] = jpg
+        valid_cams = {c.cam_id for c in getattr(getattr(self.bridge, "profile", None), "cameras", ())}
+        if cam_id in valid_cams:
+            with self._lock:
+                self._cam_jpegs[cam_id] = jpg
         return jpg
 
     def _render_rgb_and_depth(self) -> tuple[np.ndarray, np.ndarray]:

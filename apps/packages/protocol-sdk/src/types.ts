@@ -87,6 +87,7 @@ export interface SafetyStatus {
   can_last_operation_id?: string;
   can_recovery?: string;
   can_error?: string;
+  monotonic_ns?: number;
   tactile_guard_enabled?: boolean;
   tactile_force_tier?: string;
   free_teach_guard_reason?: string;
@@ -1141,6 +1142,10 @@ export interface TwinPoseFrame {
     active: boolean;
     mode: TwinTeleopMode;
     armed: boolean;
+    operator_synced?: boolean;
+    operator_live?: boolean;
+    pivot_state?: string;
+    pivot_stage_label?: string;
     q_des_rad: number[];
     gripper_des_deg: number;
     ik_target_xyz: [number, number, number];

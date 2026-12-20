@@ -224,13 +224,17 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                   type="button"
                   className="rb-mini-btn"
                   onClick={async () => {
-                    const r = await client.updateHandEyeSession({
-                      active: true,
-                      stage: "calibrate",
-                      mode: handeyeMode,
-                      cam_id: handeyeCamId,
-                    });
-                    onHandEyeSessionUpdate?.(r.handeye_session);
+                    try {
+                      const r = await client.updateHandEyeSession({
+                        active: true,
+                        stage: "calibrate",
+                        mode: handeyeMode,
+                        cam_id: handeyeCamId,
+                      });
+                      onHandEyeSessionUpdate?.(r.handeye_session);
+                    } catch (err) {
+                      setTactileMsg({ ok: false, text: `打开手眼实时画面失败: ${formatApiErr(err)}` });
+                    }
                   }}
                 >
                   <Camera size={11} />
@@ -289,6 +293,13 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                 });
               } catch (err) {
                 setTactileMsg({ ok: false, text: formatApiErr(err) });
+                try {
+                  const st = await client.getCalibrationStatus();
+                  if (st.tactile_step) setTouchStep(st.tactile_step);
+                  if (st.calibration_status) setFreshness(st.calibration_status);
+                } catch {
+                  setTouchStep("tare");
+                }
               } finally {
                 setBusy("");
               }
@@ -297,6 +308,15 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
             <CheckCircle2 size={12} />
             {busy === "tactile" ? "采集中..." : touchStep === "left" ? "核验左指尖" : touchStep === "right" ? "核验右指尖" : "执行触觉空载归零"}
           </button>
+          {(touchStep === "left" || touchStep === "right") && (
+            <button
+              className="rb-mini-btn"
+              disabled={Boolean(busy)}
+              onClick={() => { setTouchStep("tare"); setTactileMsg(null); }}
+            >
+              重新从空载归零开始
+            </button>
+          )}
           {tactileMsg && (
             <div className={`rb-mono ${tactileMsg.ok ? "rb-text-ok" : "rb-text-danger"}`} style={{ fontSize: 11 }}>
               {tactileMsg.text}

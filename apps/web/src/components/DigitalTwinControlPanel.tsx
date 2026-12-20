@@ -1,7 +1,7 @@
 import { TwinOperatorPanel } from "./TwinOperatorPanel";
 import React, { useEffect, useRef, useState } from "react";
 import { Anchor, BookmarkCheck, Pause, Play, RefreshCw, RotateCcw, ShieldAlert, Square } from "lucide-react";
-import type { HubStateSnapshot, ReBotClient, TcpPivotPattern } from "@rebot/protocol-sdk";
+import type { DigitalTwinTeleopV15Status, HubStateSnapshot, ReBotClient, TcpPivotPattern } from "@rebot/protocol-sdk";
 
 interface DigitalTwinControlPanelProps {
   allowRealMotion?: boolean;
@@ -10,6 +10,7 @@ interface DigitalTwinControlPanelProps {
   runSafe: (label: string, fn: () => Promise<unknown>) => Promise<unknown>;
   onSwitchPalmReal: () => Promise<void>;
   onSaveVirtualObservePose?: (qRad: number[]) => void;
+  onTwinState?: (state: DigitalTwinTeleopV15Status) => void;
 }
 
 const JOINT_LABELS = ["J1 底座", "J2 大臂", "J3 小臂", "J4 腕1", "J5 腕2", "J6 腕3"];
@@ -32,6 +33,7 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
   onSwitchPalmReal,
   allowRealMotion = false,
   onSaveVirtualObservePose,
+  onTwinState,
 }) => {
   const palm = snapshot?.palm_follow;
   const twin = snapshot?.twin_teleop;
@@ -196,7 +198,7 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
         </div>
       )}
 
-      {twin?.active && snapshot?.backend === "real" && <TwinOperatorPanel client={client} twin={twin} safety={snapshot.safety} allowMotion={allowRealMotion} onSave={onSaveVirtualObservePose} />}
+      {twin?.active && snapshot?.backend === "real" && <TwinOperatorPanel client={client} twin={twin} safety={snapshot.safety} allowMotion={allowRealMotion} onSave={onSaveVirtualObservePose} onTwinState={onTwinState} />}
       {twin?.active && snapshot?.backend !== "real" && (
         <div className="rb-card" style={{ borderColor: twin.armed ? "rgba(56, 189, 248, 0.65)" : undefined }}>
           <div className="rb-card-head" style={{ flexWrap: "wrap", gap: 8 }}>

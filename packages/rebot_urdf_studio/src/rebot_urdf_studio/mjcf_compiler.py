@@ -164,11 +164,12 @@ def compile_mjcf_from_urdf(
         child.add_geom(
             name=f"geom_{comp.component_id}_visual",
             type=mujoco.mjtGeom.mjGEOM_BOX,
+            pos=list(comp.com_xyz_m) if comp.category != "wrist_mount" else [0.0, 0.0, 0.0],
             size=half,
             rgba=list(comp.rgba),
             group=2,
-            contype=int(comp.category == "wrist_mount"),
-            conaffinity=int(comp.category == "wrist_mount"),
+            contype=int(comp.category == "wrist_mount" or comp.category == "custom"),
+            conaffinity=int(comp.category == "wrist_mount" or comp.category == "custom"),
             mass=0.0,
             density=0.0,
         )
@@ -229,6 +230,29 @@ def _sync_visual_geometry(xml: str, assembled: AssembledModel) -> str:
             if geom.get("mesh") == f"pla_{side}" or any(x in geom.get("name", "") for x in
                                                          ("_front_", "_mid_", "_rear_")):
                 body.remove(geom)
+        # Synchronize V13 finger inertial properties from URDF into MJCF.
+        urdf_inertial = link.find("inertial")
+        if urdf_inertial is not None:
+            mj_inertial = body.find("inertial")
+            mass_el = urdf_inertial.find("mass")
+            orig_el = urdf_inertial.find("origin")
+            in_el = urdf_inertial.find("inertia")
+            if mj_inertial is None:
+                mj_inertial = ET.SubElement(body, "inertial")
+            if mass_el is not None and mass_el.get("value"):
+                mj_inertial.set("mass", mass_el.get("value"))
+            if orig_el is not None and orig_el.get("xyz"):
+                mj_inertial.set("pos", orig_el.get("xyz"))
+            if in_el is not None:
+                ixx = in_el.get("ixx", "0")
+                iyy = in_el.get("iyy", "0")
+                izz = in_el.get("izz", "0")
+                ixy = in_el.get("ixy", "0")
+                ixz = in_el.get("ixz", "0")
+                iyz = in_el.get("iyz", "0")
+                for conflict_attr in ("diaginertia", "quat", "axisangle", "xyaxes", "zaxis", "euler"):
+                    mj_inertial.attrib.pop(conflict_attr, None)
+                mj_inertial.set("fullinertia", f"{ixx} {iyy} {izz} {ixy} {ixz} {iyz}")
         for v in visuals:
             geom = v.find("geometry")
             mesh = geom.find("mesh")

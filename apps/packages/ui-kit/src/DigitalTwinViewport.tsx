@@ -49,6 +49,7 @@ interface DigitalTwinViewportProps {
   cameraPipTitle?: string;
   livePoseClient?: {
     twinOwner?: boolean;
+    notifyTwinForceRelease?: (err?: unknown) => void;
     twinOperator?: (action: "preview"|"release", payload?: {ik_target_xyz?:number[]; pivot_rpy_deg?:[number,number,number]}) => Promise<unknown>;
     subscribeTwinPose: (onFrame: (frame: TwinPoseFrame) => void, targetHz?: number) => () => void;
   } | null;

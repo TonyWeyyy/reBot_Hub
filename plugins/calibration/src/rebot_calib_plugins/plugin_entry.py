@@ -240,6 +240,10 @@ def _run_auto_gravity_friction_plugin(ctx: PluginExecutionContext, params: dict[
         robot.calibration_status.gravity_stale = False
         _apply_gravity(ctx, robot.mit_v15, False)
         if not ctx.persist_profile():
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise RuntimeError("重力参数未保存")
         try:
             staged.replace(latest)
@@ -735,6 +739,11 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                     gravity_payload_delta_inertial=compute_applied_payload_delta(prelim_fit),
                     gravity_static_delta=compute_applied_static_delta(prelim_fit)[0],
                     gravity_static_delta_hash=compute_applied_static_delta(prelim_fit)[1],
+                    gravity_model_mode="legacy",
+                    gravity_static_base_cols=[],
+                    gravity_static_base_params=[],
+                    gravity_static_base_offset_nm=[0.0] * 6,
+                    gravity_static_base_hash="",
                 )
                 if not pre_rt.get("ok"):
                     raise RuntimeError("精校前 RT 参数加载失败")
@@ -1081,12 +1090,15 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
     enable_traj_dyn_ff = bool(params.get("enable_traj_dyn_ff", False))
     fric_assist_scale = float(np.clip(float(params.get("free_teach_fric_assist_scale", robot.mit_v15.free_teach_fric_assist_scale)), 0.0, 0.50))
 
-    st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    is_real_hw = ctx.bridge.backend_name == "real"
+    if is_real_hw and phase != "preflight":
+        st0 = _measured(ctx, None)
+    else:
+        st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
     q_home = np.asarray(robot.home_joints_rad[:6], dtype=np.float64)
     dyn = _build_pinocchio_model(robot)
     mjcf_path = getattr(getattr(robot, "assets", None), "mjcf", None)
     asset_hash = str(getattr(robot.assets, "compiled_hash", "") or "")
-    is_real_hw = ctx.bridge.backend_name == "real"
 
     bundle = generate_fourier_excitation_trajectories(
         dyn,
@@ -1463,7 +1475,11 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
         preview.extend(_smooth_interp(prev_p, q_target, steps=18))
         prev_p = q_target
 
-    RightWall.from_robot(robot).require_path(q_start, preview)
+    is_real_hw = ctx.bridge.backend_name == "real"
+    wall_check = RightWall.from_robot(robot)
+    if is_real_hw:
+        wall_check.check_acceptance(robot)
+    wall_check.require_path(q_start, preview)
     active_scales = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]]
     active_bias = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]]
     active_pdelta = [round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]]
@@ -1500,7 +1516,6 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
     if blocked is not None:
         return blocked
 
-    is_real_hw = ctx.bridge.backend_name == "real"
     seg_steps = 24 if is_real_hw else 6
     move_speed = max_speed if is_real_hw else min(1.0, max(max_speed, 0.95))
     rt_daemon = getattr(ctx.bridge, "rt_daemon", None)
@@ -1894,6 +1909,7 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
 
     if is_real_hw and (cancelled or any_early_aborted or poses_passed != len(test_poses)):
         robot.calibration_status.gravity_stale = True
+        robot.calibration_status.gravity_verified_digest = ""
         _apply_gravity(ctx, robot.mit_v15, True)
     if cancelled:
         return PluginResult(

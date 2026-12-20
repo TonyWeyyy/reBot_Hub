@@ -164,6 +164,20 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
     return Number.isFinite(n) ? n : fallback;
   };
 
+  const formatApiErr = (err: unknown): string => {
+    const text = err instanceof Error ? err.message : String(err);
+    const idx = text.indexOf("{");
+    if (idx >= 0) {
+      try {
+        const parsed = JSON.parse(text.slice(idx));
+        if (parsed && typeof parsed.detail === "string" && parsed.detail) return parsed.detail;
+      } catch {
+        // fall through
+      }
+    }
+    return text;
+  };
+
   const runScan = async (override?: { vendor?: string; start_id?: number; end_id?: number; model?: string }) => {
     setBusy("scan");
     setErrMsg("");
@@ -190,7 +204,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
         }`
       );
     } catch (err) {
-      setErrMsg(`扫描失败: ${String(err)}`);
+      setErrMsg(`扫描失败: ${formatApiErr(err)}`);
     } finally {
       setBusy("");
     }
@@ -211,7 +225,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
         } · FAIL=${rep.summary.FAIL ?? 0}`
       );
     } catch (err) {
-      setErrMsg(`一键自检失败: ${String(err)}`);
+      setErrMsg(`一键自检失败: ${formatApiErr(err)}`);
     } finally {
       setBusy("");
     }
@@ -244,7 +258,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
           .join(", ")}] 已设为机械零点。`
       );
     } catch (err) {
-      setErrMsg(`标零失败: ${String(err)}`);
+      setErrMsg(`标零失败: ${formatApiErr(err)}`);
     } finally {
       setBusy("");
     }
@@ -278,7 +292,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
         })${real ? "" : " · pos=" + reading(res.motor.pos_rad, 3, " rad")}`
       );
     } catch (err) {
-      setErrMsg(`执行 ${action} 失败: ${String(err)}`);
+      setErrMsg(`执行 ${action} 失败: ${formatApiErr(err)}`);
     } finally {
       setBusy("");
     }
@@ -302,7 +316,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
       setParamReadResult(`${res.param_hex} (${res.data_type}) = ${res.value} [${res.source}]`);
       setParamWriteVal(String(res.value));
     } catch (err) {
-      setErrMsg(`读取参数失败: ${String(err)}`);
+      setErrMsg(`读取参数失败: ${formatApiErr(err)}`);
     } finally {
       setBusy("");
     }
@@ -333,7 +347,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
       setParamReadResult(`已写入 0x${addr.toString(16).toUpperCase()} = ${res.value}${res.stored ? " (已存 Flash)" : ""}`);
       await refresh();
     } catch (err) {
-      setErrMsg(`写入参数失败: ${String(err)}`);
+      setErrMsg(`写入参数失败: ${formatApiErr(err)}`);
     } finally {
       setBusy("");
     }
@@ -375,7 +389,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
 
   useEffect(() => {
     setConfirmRate(false);
-    setCanNotice("");
+    if (setup?.code === "ready") setCanNotice("");
   }, [setup?.code, setup?.connected, setup?.feedback, can0?.bitrate]);
 
   const configureCan = async (auto?: boolean) => {
@@ -393,12 +407,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
         await client.setCanAuto(auto);
       }
     } catch (err) {
-      const text = String(err);
-      try {
-        setCanNotice(JSON.parse(text.slice(text.indexOf("{"))).detail || text);
-      } catch {
-        setCanNotice(text);
-      }
+      setCanNotice(formatApiErr(err));
     } finally {
       await refresh();
       setBusy("");
@@ -413,7 +422,9 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
           <span className="rb-mono">最右外缘 {safety.right_clearance_m == null ? "—" :
               Math.ceil(340 - 1000*safety.right_clearance_m) + " mm"}</span>
           <span>最近部件 {safety.limiting_link || "—"}</span>
-          <span>剩余 {safety.right_clearance_m == null ? "—" : Math.floor(1000*safety.right_clearance_m) + " mm"}</span>
+          <span className={safety.right_clearance_m != null && safety.right_clearance_m <= 0 ? "rb-mono rb-text-danger" : "rb-mono"}>
+            剩余 {safety.right_clearance_m == null ? "—" : Math.floor(1000*safety.right_clearance_m) + " mm"}
+          </span>
           <span>预计停止余量 {safety.predicted_clearance_m == null ? "—" :
               Math.floor(1000*safety.predicted_clearance_m) + " mm"}</span>
           <span className={safety.right_guard_reason ? "rb-text-danger" : "rb-muted"}>
@@ -421,12 +432,12 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               (safety.motion_safety_scope === "normal" ? "专项保护未启用" : "监测中") : "专项边界待验收")}</span>
           {real && <span>重力参数 · {safety.gravity_stale ? "待验证" : "已验证"}</span>}
         </div>
-        {safety.right_wall_signature && <details style={{ marginTop: 8, fontSize: 12 }}>
+        <details open={Boolean(safety.right_guard_reason || (real && !safety.right_wall_verified))} style={{ marginTop: 8, fontSize: 12 }}>
           <summary>装配标识与越界恢复</summary>
-          <code style={{overflowWrap:"anywhere"}}>{safety.right_wall_signature}</code>
+          {safety.right_wall_signature && <code style={{overflowWrap:"anywhere"}}>{safety.right_wall_signature}</code>}
           <p>底座中心朝工作台前方，右侧为 −Y。触及边界后禁止自动归位。由现场人员隔离危险、可靠支撑机械臂，
             确认失能后向内恢复。复核所有部件和停止余量，确认安全后再人工解锁。更换装配后需重新验收。</p>
-        </details>}
+        </details>
       </section>}
       {/* Header */}
       <div className="rb-page-head">
@@ -610,7 +621,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               <button
                 type="button"
                 className="rb-btn"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                 onClick={() => void runScan({ vendor: "robstride", start_id: 1, end_id: 7, model: "rs-00" })}
               >
                 <Search size={12} />
@@ -619,7 +630,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               <button
                 type="button"
                 className="rb-btn rb-btn-warn"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                 onClick={() => {
                   setZeroConfirmed(false);
                   setZeroModalIds([1, 2, 3, 4, 5, 6, 7]);
@@ -980,7 +991,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               <button
                 type="button"
                 className="rb-btn rb-btn-warn"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                 onClick={() => {
                   setZeroConfirmed(false);
                   setZeroModalIds([selectedMotor.motor_id]);

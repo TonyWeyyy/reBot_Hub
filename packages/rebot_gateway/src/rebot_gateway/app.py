@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
 import yaml
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -767,6 +767,10 @@ class TwinTeleopCommandRequest(BaseModel):
     pivot_action: Literal["start", "pause", "resume", "toggle_pause", "stop"] | None = None
 
 
+class DisableRobotRequest(BaseModel):
+    confirm_viscous_disable: bool = False
+
+
 class TwinOperatorRequest(BaseModel):
     action: Literal["sync", "preview", "home", "start", "pulse", "release", "leave"]
     token: str = Field(default="", max_length=64, pattern="^[a-f0-9]*$")
@@ -1269,6 +1273,10 @@ class ReBotGatewayContext:
         self.twin_v15 = DigitalTwinTeleopV15Service(self.bridge, self.belief, self.profile,
             on_before_start=self.twin_v15._on_before_start)
         set_active_twin_v15_service(self.twin_v15)
+        try:
+            self.agent.bind_runtime_ops(twin_v15=self.twin_v15)
+        except Exception:
+            pass
 
     def apply_hardware(self, candidate: HardwareProfile, *, path=None, manual=False):
         """Prepare privately, then publish all consumers under an RT enable interlock."""
@@ -2119,6 +2127,11 @@ class ReBotGatewayContext:
                 gravity_payload_delta_inertial=[round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]],
                 gravity_static_delta=[round(float(x), 6) for x in robot.mit_v15.gravity_static_delta],
                 gravity_static_delta_hash=str(robot.mit_v15.gravity_static_delta_hash or ""),
+                gravity_model_mode=str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
+                gravity_static_base_cols=list(getattr(robot.mit_v15, "gravity_static_base_cols", [])),
+                gravity_static_base_params=list(getattr(robot.mit_v15, "gravity_static_base_params", [])),
+                gravity_static_base_offset_nm=list(getattr(robot.mit_v15, "gravity_static_base_offset_nm", [0.0] * 6)),
+                gravity_static_base_hash=str(getattr(robot.mit_v15, "gravity_static_base_hash", "") or ""),
                 gravity_stale=bool(robot.calibration_status.gravity_stale),
             )
         except Exception:
@@ -3464,6 +3477,11 @@ class ReBotGatewayContext:
             gravity_payload_delta_inertial=cur_pdelta,
             gravity_static_delta=cur_sdelta,
             gravity_static_delta_hash=cur_sdelta_hash,
+            gravity_model_mode=str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
+            gravity_static_base_cols=list(getattr(robot.mit_v15, "gravity_static_base_cols", [])),
+            gravity_static_base_params=list(getattr(robot.mit_v15, "gravity_static_base_params", [])),
+            gravity_static_base_offset_nm=list(getattr(robot.mit_v15, "gravity_static_base_offset_nm", [0.0] * 6)),
+            gravity_static_base_hash=str(getattr(robot.mit_v15, "gravity_static_base_hash", "") or ""),
             gravity_stale=bool(robot.calibration_status.gravity_stale),
         )
         self.bridge.set_free_teach(True, holder="gravity_comp_interactive")
@@ -3859,6 +3877,7 @@ class ReBotGatewayContext:
         new_rounded = round(new_val, 4)
         if self.bridge.backend_name == "real":
             robot.calibration_status.gravity_stale = True
+            robot.calibration_status.gravity_verified_digest = ""
         robot.mit_v15.gravity_ff_scale[idx] = new_rounded
         full_scale = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]]
         full_bias = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]]
@@ -3871,6 +3890,11 @@ class ReBotGatewayContext:
             gravity_payload_delta_inertial=full_pdelta,
             gravity_static_delta=full_sdelta,
             gravity_static_delta_hash=full_sdelta_hash,
+            gravity_model_mode=str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
+            gravity_static_base_cols=list(getattr(robot.mit_v15, "gravity_static_base_cols", [])),
+            gravity_static_base_params=list(getattr(robot.mit_v15, "gravity_static_base_params", [])),
+            gravity_static_base_offset_nm=list(getattr(robot.mit_v15, "gravity_static_base_offset_nm", [0.0] * 6)),
+            gravity_static_base_hash=str(getattr(robot.mit_v15, "gravity_static_base_hash", "") or ""),
             gravity_stale=self.bridge.backend_name == "real",
         )
         with self._gravity_test_lock:
@@ -3893,6 +3917,8 @@ class ReBotGatewayContext:
         robot = self.profile.primary_robot()
         snap_path = save_profile_snapshot(self.profile, tag="pre_gravity_manual_tune")
         robot.calibration_status.gravity_stale = self.bridge.backend_name == "real"
+        if robot.calibration_status.gravity_stale:
+            robot.calibration_status.gravity_verified_digest = ""
         full_scale = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]]
         full_bias = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]]
         full_pdelta = [round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]]
@@ -3904,6 +3930,11 @@ class ReBotGatewayContext:
             gravity_payload_delta_inertial=full_pdelta,
             gravity_static_delta=full_sdelta,
             gravity_static_delta_hash=full_sdelta_hash,
+            gravity_model_mode=str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
+            gravity_static_base_cols=list(getattr(robot.mit_v15, "gravity_static_base_cols", [])),
+            gravity_static_base_params=list(getattr(robot.mit_v15, "gravity_static_base_params", [])),
+            gravity_static_base_offset_nm=list(getattr(robot.mit_v15, "gravity_static_base_offset_nm", [0.0] * 6)),
+            gravity_static_base_hash=str(getattr(robot.mit_v15, "gravity_static_base_hash", "") or ""),
             gravity_stale=self.bridge.backend_name == "real",
         )
         persisted = self.persist_profile()
@@ -3946,6 +3977,11 @@ class ReBotGatewayContext:
             gravity_payload_delta_inertial=saved_pdelta,
             gravity_static_delta=saved_sdelta,
             gravity_static_delta_hash=saved_sdelta_hash,
+            gravity_model_mode=str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
+            gravity_static_base_cols=list(getattr(robot.mit_v15, "gravity_static_base_cols", [])),
+            gravity_static_base_params=list(getattr(robot.mit_v15, "gravity_static_base_params", [])),
+            gravity_static_base_offset_nm=list(getattr(robot.mit_v15, "gravity_static_base_offset_nm", [0.0] * 6)),
+            gravity_static_base_hash=str(getattr(robot.mit_v15, "gravity_static_base_hash", "") or ""),
             gravity_stale=bool(robot.calibration_status.gravity_stale),
         )
         log_hub_event(
@@ -3975,6 +4011,9 @@ class ReBotGatewayContext:
                 merged[k] = updates[k]
                 patch[k] = updates[k]
         validated = robot.mit_v15.__class__.model_validate(merged)
+        if self.bridge.backend_name == "real" and robot.calibration_status.gravity_stale:
+            if validated.dynamics_identified_enable or validated.traj_dyn_ff_enable:
+                raise RuntimeError("真机重力参数待验证，禁止启用辨识动力学前馈或动态轨迹前馈")
         robot.mit_v15 = validated
         rt_res = self.bridge.set_dynamics_model(
             dynamics_identified_enable=bool(validated.dynamics_identified_enable),
@@ -4013,7 +4052,32 @@ class ReBotGatewayContext:
         if imp.get("requires_force_override"):
             return imp
 
+        is_real = self.bridge.backend_name == "real"
         asset_hash = str(getattr(robot.assets, "compiled_hash", "") or "")
+        if is_real:
+            # Real-hardware policy: imported dynamics are staged as candidate only; never auto-activate without hover verification.
+            from rebot_contracts import get_assets_root
+            cand_dir = get_assets_root() / "calibrations" / f"{robot.robot_id}_candidate"
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            cand_path = cand_dir / "imported_dynamics_candidate.yaml"
+            cand_payload = {
+                "source_npz": str(npz_path),
+                "asset_hash": asset_hash,
+                "imported": imp,
+            }
+            cand_path.write_text(yaml.safe_dump(cand_payload, sort_keys=False), encoding="utf-8")
+            robot.calibration_status.gravity_stale = True
+            robot.calibration_status.gravity_verified_digest = ""
+            robot.mit_v15.dynamics_identified_enable = False
+            return {
+                **imp,
+                "candidate_only": True,
+                "candidate_path": str(cand_path),
+                "applied_to_rt": False,
+                "profile_persisted": False,
+                "dynamics_identified_enable": False,
+                "summary": f"真机模式仅保存候选动力学文件 ({cand_path.name})，需通过独立验证与悬停验收后方可启用",
+            }
         if imp["static_cols"] and imp["static_params"]:
             robot.mit_v15.gravity_model_mode = "static_base_v2"
             robot.mit_v15.gravity_static_base_cols = list(imp["static_cols"])
@@ -4213,14 +4277,62 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                 ctx.stop()
 
     app = FastAPI(title="ReBot Hub Gateway", version=APP_VERSION, lifespan=lifespan)
+    _ALLOWED_CORS_ORIGINS = [
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://localhost",
+        "capacitor://localhost",
+        "tauri://localhost",
+    ]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_ALLOWED_CORS_ORIGINS,
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\]|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
     app.state.ctx = ctx
+
+    # Shared short-TTL cache for blocking RT status RPCs so ws_telemetry never blocks the asyncio event loop.
+    _rt_tel_cache: dict[str, Any] = {
+        "ts": 0.0,
+        "gravity_comp_test": None,
+        "cartesian_impedance": None,
+        "tcp_pivot": None,
+    }
+    _rt_tel_lock = asyncio.Lock()
+
+    async def _get_cached_rt_statuses() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        now_m = time.monotonic()
+        if (now_m - float(_rt_tel_cache["ts"])) < 0.08 and _rt_tel_cache["gravity_comp_test"] is not None:
+            return (
+                _rt_tel_cache["gravity_comp_test"],
+                _rt_tel_cache["cartesian_impedance"],
+                _rt_tel_cache["tcp_pivot"],
+            )
+        async with _rt_tel_lock:
+            now_m = time.monotonic()
+            if (now_m - float(_rt_tel_cache["ts"])) < 0.08 and _rt_tel_cache["gravity_comp_test"] is not None:
+                return (
+                    _rt_tel_cache["gravity_comp_test"],
+                    _rt_tel_cache["cartesian_impedance"],
+                    _rt_tel_cache["tcp_pivot"],
+                )
+            def _fetch() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+                return (
+                    ctx.get_gravity_comp_test_status(),
+                    ctx.get_cartesian_impedance_status(),
+                    ctx.get_tcp_pivot_status(),
+                )
+            g_st, c_st, p_st = await asyncio.to_thread(_fetch)
+            _rt_tel_cache["ts"] = time.monotonic()
+            _rt_tel_cache["gravity_comp_test"] = g_st
+            _rt_tel_cache["cartesian_impedance"] = c_st
+            _rt_tel_cache["tcp_pivot"] = p_st
+            return g_st, c_st, p_st
 
     @app.middleware("http")
     async def no_cache_html_middleware(request: Any, call_next: Any) -> Any:
@@ -4414,7 +4526,12 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         )
 
     @app.get("/api/pairing/qr")
-    def api_pairing_qr(ip: str | None = Query(default=None), target: str = Query(default="mobile")) -> dict[str, Any]:
+    def api_pairing_qr(request: Request, ip: str | None = Query(default=None), target: str = Query(default="mobile")) -> dict[str, Any]:
+        client_host = request.client.host if request.client else ""
+        sim_remote = request.headers.get("x-rebot-simulate-remote", "").strip() == "1"
+        is_local = (client_host in ("127.0.0.1", "::1", "localhost", "testclient")) and not sim_remote
+        if not is_local:
+            raise HTTPException(status_code=403, detail="Pairing QR and token are only accessible from localhost")
         cands = _detect_lan_candidates()
         chosen_ip = ip.strip() if ip and ip.strip() else (cands[0]["ip"] if cands else _detect_lan_ip())
         url = f"http://{chosen_ip}:{ctx.port}"
@@ -4477,6 +4594,8 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         snap["tcp_pivot"] = ctx.get_tcp_pivot_status()
         snap["handeye_session"] = ctx.get_handeye_session()
         snap["vision_grasp_session"] = ctx.get_vision_grasp_session()
+        snap["palm_follow"] = ctx.palm_v14.status_dict()
+        snap["twin_teleop"] = ctx.twin_v15.status_dict()
         snap["security"] = {"auth_enforced": ctx.auth_enforced}
         snap["mobile"] = {
             "watchdog": ctx.mobile_watchdog.status_dict(),
@@ -4494,15 +4613,19 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/robot/disable")
-    def api_robot_disable() -> dict[str, Any]:
+    def api_robot_disable(req: DisableRobotRequest | None = Body(default=None)) -> dict[str, Any]:
+        confirm_viscous = bool(req.confirm_viscous_disable) if req is not None else False
         ctx._clear_gravity_test_state()
         ctx._stop_cartesian_impedance_if_active()
         ctx._stop_tcp_pivot_if_active()
         ctx.palm_v14.on_estop()
         ctx.twin_v15.close()
         ctx.teleop_hw.stop_stream()
-        st = ctx.bridge.disable_motors()
-        return {"ok": True, "safety": st.model_dump(mode="json")}
+        try:
+            st = ctx.bridge.disable_motors(confirm_viscous_disable=confirm_viscous)
+            return {"ok": True, "safety": st.model_dump(mode="json")}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/robot/safe_home")
     def api_robot_safe_home(disable_on_done: bool = False) -> dict[str, Any]:
@@ -4513,8 +4636,11 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         ctx.twin_v15.close()
         ctx.teleop_hw.stop_stream()
         ctx.engine.cancel()
-        st = ctx.bridge.safe_home(disable_on_done=disable_on_done)
-        return {"ok": True, "safety": st.model_dump(mode="json")}
+        try:
+            st = ctx.bridge.safe_home(disable_on_done=disable_on_done)
+            return {"ok": True, "safety": st.model_dump(mode="json")}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/robot/estop")
     def api_robot_estop() -> dict[str, Any]:
@@ -4587,7 +4713,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
 
     @app.post("/api/agent/chat/stream")
     async def api_agent_chat_stream(req: ChatRequest) -> StreamingResponse:
-        img = ctx.video.get_jpeg("rgb") if req.include_image else None
+        img = (await asyncio.to_thread(ctx.video.get_jpeg, "rgb")) if req.include_image else None
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
@@ -6323,7 +6449,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                     async for packet in palm_stream(ctx.palm_v14._cam_id, request):
                         yield packet
                     continue
-                data = ctx.video.get_jpeg(name)
+                data = await asyncio.to_thread(ctx.video.get_jpeg, name)
                 if data:
                     yield b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n" + data + b"\r\n"
                 if name == "pointcloud":
@@ -6352,7 +6478,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                     async for packet in palm_stream(cam_id, request):
                         yield packet
                     continue
-                data = ctx.video.get_camera_jpeg(cam_id, force_handeye_overlay=force_he)
+                data = await asyncio.to_thread(ctx.video.get_camera_jpeg, cam_id, force_handeye_overlay=force_he)
                 if data:
                     yield b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n" + data + b"\r\n"
                 interval = 1.0 / 15.0
@@ -6458,7 +6584,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             auth = ws.headers.get("authorization", "")
             if not token and auth.lower().startswith("bearer "):
                 token = auth[7:].strip()
-            if not token or token != ctx.pairing.pairing_token:
+            if not token or not secrets.compare_digest(token, ctx.pairing_token):
                 await ws.close(code=4401)
                 return
         await ws.accept()
@@ -6857,22 +6983,30 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
     @app.post("/api/twin/teleop/close")
-    def api_twin_teleop_close() -> dict[str, Any]:
+    def api_twin_teleop_close(request: Request) -> dict[str, Any]:
+        if ctx.bridge.backend_name == "real":
+            require_local_operator(request)
         res = ctx.twin_v15.close()
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
     @app.post("/api/twin/teleop/sync")
-    def api_twin_teleop_sync() -> dict[str, Any]:
+    def api_twin_teleop_sync(request: Request) -> dict[str, Any]:
+        if ctx.bridge.backend_name == "real":
+            require_local_operator(request)
         res = ctx.twin_v15.sync_to_real()
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
     @app.post("/api/twin/teleop/arm")
-    def api_twin_teleop_arm(req: TwinTeleopArmRequest) -> dict[str, Any]:
+    def api_twin_teleop_arm(req: TwinTeleopArmRequest, request: Request) -> dict[str, Any]:
+        if ctx.bridge.backend_name == "real":
+            require_local_operator(request)
         res = ctx.twin_v15.set_armed(req.armed)
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
     @app.post("/api/twin/teleop/command")
-    def api_twin_teleop_command(req: TwinTeleopCommandRequest) -> dict[str, Any]:
+    def api_twin_teleop_command(req: TwinTeleopCommandRequest, request: Request) -> dict[str, Any]:
+        if ctx.bridge.backend_name == "real":
+            require_local_operator(request)
         res = ctx.twin_v15.update_command(
             mode=req.mode,
             q_des_rad=req.q_des_rad,
@@ -6896,7 +7030,9 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
     @app.post("/api/twin/teleop/pivot/toggle")
-    def api_twin_teleop_pivot_toggle(req: TcpPivotToggleRequest | None = None) -> dict[str, Any]:
+    def api_twin_teleop_pivot_toggle(request: Request, req: TcpPivotToggleRequest | None = None) -> dict[str, Any]:
+        if ctx.bridge.backend_name == "real":
+            require_local_operator(request)
         want_run = req.running if req is not None else None
         if ctx.get_tcp_pivot_status().get("active"):
             res = ctx.toggle_tcp_pivot_pause(running=want_run)
@@ -6905,7 +7041,9 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
     @app.post("/api/twin/teleop/pivot/stop")
-    def api_twin_teleop_pivot_stop(req: TcpPivotStopRequest | None = None) -> dict[str, Any]:
+    def api_twin_teleop_pivot_stop(request: Request, req: TcpPivotStopRequest | None = None) -> dict[str, Any]:
+        if ctx.bridge.backend_name == "real":
+            require_local_operator(request)
         return_to_anchor = bool(req.return_to_anchor) if req is not None else True
         if ctx.get_tcp_pivot_status().get("active"):
             res = ctx.stop_tcp_pivot(return_to_anchor=return_to_anchor)
@@ -6914,7 +7052,9 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
     @app.post("/api/twin/teleop/home")
-    def api_twin_teleop_home() -> dict[str, Any]:
+    def api_twin_teleop_home(request: Request) -> dict[str, Any]:
+        if ctx.bridge.backend_name == "real":
+            require_local_operator(request)
         res = ctx.twin_v15.reset_home()
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
@@ -7065,9 +7205,10 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                 snap["voice"] = ctx.voice.status().model_dump(mode="json")
                 snap["world_watcher"] = ctx.world_watcher.status_dict()
                 snap["free_teach"] = ctx.teach.status_dict()
-                snap["gravity_comp_test"] = ctx.get_gravity_comp_test_status()
-                snap["cartesian_impedance"] = ctx.get_cartesian_impedance_status()
-                snap["tcp_pivot"] = ctx.get_tcp_pivot_status()
+                grav_st, imp_st, piv_st = await _get_cached_rt_statuses()
+                snap["gravity_comp_test"] = grav_st
+                snap["cartesian_impedance"] = imp_st
+                snap["tcp_pivot"] = piv_st
                 snap["handeye_session"] = ctx.get_handeye_session()
                 snap["vision_grasp_session"] = ctx.get_vision_grasp_session()
                 snap["palm_follow"] = ctx.palm_v14.status_dict()

@@ -81,7 +81,11 @@ def _add_fixed_attachment(root: ET.Element, spec: ComponentSpec, mesh_stl: Path 
         ET.SubElement(vgeom, "box", {"size": f"{sx:.5f} {sy:.5f} {sz:.5f}"})
     if spec.category == "wrist_mount":
         collision = ET.SubElement(link, "collision")
-        ET.SubElement(ET.SubElement(collision, "geometry"), "box", size=vgeom.find("box").get("size"))
+        box_el = vgeom.find("box")
+        if box_el is not None and box_el.get("size"):
+            ET.SubElement(ET.SubElement(collision, "geometry"), "box", size=box_el.get("size"))
+        elif mesh_stl is not None:
+            ET.SubElement(ET.SubElement(collision, "geometry"), "mesh", {"filename": str(mesh_stl.resolve())})
     mat = ET.SubElement(vis, "material", {"name": f"mat_{spec.component_id}"})
     ET.SubElement(mat, "color", {"rgba": " ".join(f"{c:.3f}" for c in spec.rgba)})
 
@@ -144,11 +148,12 @@ def assemble_urdf(
             (tactile_spec and tactile_spec.component_id != "none" and tactile_spec.category != "tactile_pads")):
         raise ValueError("Invalid hardware component category")
     if wrist_spec.component_id != "none":
+        eff_wrist_mass = assembly.wrist_mass_kg if assembly.wrist_mass_kg is not None else wrist_spec.mass_kg
         wrist_spec = replace(wrist_spec,
             mount_xyz_m=assembly.wrist_xyz_m or wrist_spec.mount_xyz_m,
             mount_rpy_rad=assembly.wrist_rpy_rad or wrist_spec.mount_rpy_rad,
-            mass_kg=assembly.wrist_mass_kg or wrist_spec.mass_kg,
-            diag_inertia=tuple(i * (assembly.wrist_mass_kg or wrist_spec.mass_kg) / wrist_spec.mass_kg
+            mass_kg=eff_wrist_mass,
+            diag_inertia=tuple(i * eff_wrist_mass / wrist_spec.mass_kg
                                for i in wrist_spec.diag_inertia))
     is_v13 = ee_spec.component_id == "tactile_gripper_v13"
     if ee_spec.urdf_template_key == "urdf_soft_gemini305":

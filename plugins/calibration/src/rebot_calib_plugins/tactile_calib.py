@@ -138,27 +138,41 @@ def run_tactile_check(ctx, step="tare"):
         persisted = False
         snapshot = res.snapshot_path
         if strict and verified:
+            profile_persisted_flag = False
+            staged = None
             try:
                 folder = get_assets_root() / "calibrations" / robot.robot_id
                 folder.mkdir(parents=True, exist_ok=True)
                 snapshot = folder / res.snapshot_path.name
                 snapshot.write_bytes(res.snapshot_path.read_bytes())
-                if not ctx.persist_profile():
-                    raise ValueError("触觉核验结果未持久化")
                 if sd._pair_epoch != epoch or sd.robot_cfg is not robot:
                     raise ValueError("核验过程中设备发生变化")
                 latest = folder / "tactile_l1_l6_latest.yaml"
                 staged = latest.with_suffix(".tmp")
                 staged.write_bytes(snapshot.read_bytes())
                 staged.replace(latest)
-                sd._verified_pair = True
-                if sd._pair_epoch != epoch:
+                staged = None
+                if not ctx.persist_profile():
+                    raise ValueError("触觉核验结果未持久化")
+                profile_persisted_flag = True
+                if sd._pair_epoch != epoch or sd.robot_cfg is not robot:
                     raise ValueError("触觉已掉线，请重新归零")
+                sd._verified_pair = True
                 persisted = True
             except Exception:
+                if staged is not None:
+                    try:
+                        staged.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 sd._verified_pair = False
                 sd._pair_stage = "tare"
                 robot.calibration_status.tactile_stale = True
+                if profile_persisted_flag:
+                    try:
+                        ctx.persist_profile()
+                    except Exception:
+                        pass
                 raise
         elif verified and not (use_v13 and mock):
             persisted = bool(ctx.persist_profile())
