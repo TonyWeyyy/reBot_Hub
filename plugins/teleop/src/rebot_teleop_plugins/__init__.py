@@ -39,6 +39,13 @@ from .tcp_pivot_controller import (
     register_tcp_pivot_plugins,
     teleop_tcp_pivot_orbit,
 )
+from .teach_controller import (
+    get_active_teach_manager,
+    register_teach_plugins,
+    set_active_teach_manager,
+    teach_drag_session,
+    teach_replay_path,
+)
 from .twin_teleop_v15 import (
     DigitalTwinTeleopV15Service,
     get_active_twin_v15_service,
@@ -55,6 +62,7 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
         + register_palm_v14_plugins(registry)
         + register_twin_v15_plugins(registry)
         + register_tcp_pivot_plugins(registry)
+        + register_teach_plugins(registry)
     )
 
 
@@ -68,6 +76,7 @@ __all__ = [
     "TeleopDeviceType",
     "TeleopHardwareRunner",
     "get_active_palm_v14_service",
+    "get_active_teach_manager",
     "get_active_teleop_runner",
     "get_active_twin_v15_service",
     "get_teleop_device_manager",
@@ -76,10 +85,14 @@ __all__ = [
     "register_palm_v14_plugins",
     "register_plugins",
     "register_tcp_pivot_plugins",
+    "register_teach_plugins",
     "register_twin_v15_plugins",
     "set_active_palm_v14_service",
+    "set_active_teach_manager",
     "set_active_teleop_runner",
     "set_active_twin_v15_service",
+    "teach_drag_session",
+    "teach_replay_path",
     "teleop_delta_jog",
     "teleop_device_arm",
     "teleop_device_step",

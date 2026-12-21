@@ -186,7 +186,8 @@ def test_camera_mode_restored(profile,fail_fast):
 
 def test_original_palm_limits(profile):
     cfg=_load_v14_cfg_for_profile(profile)
-    assert cfg.safety.workspace_min[1] == -.38
+    # Right boundary (-Y) is clamped inside the physical -0.340 m wall with 40 mm reserve.
+    assert cfg.safety.workspace_min[1] == pytest.approx(-0.30)
     assert max(cfg.safety.max_vel_joints) == 2.5
     assert [2.5*v for v in PalmFollowV14Service.SPEEDS.values()] == [.625,1.25,1.875,2.5]
 
@@ -366,3 +367,548 @@ def test_v15_preview_rollback_and_velocity_vector_and_gemini2_recovery(profile, 
     with pytest.raises(RuntimeError, match="boom"):
         drv.set_palm_mode(False)
     assert drv._restoring is False and drv.palm_fast is False
+
+
+def test_palm_real_start_reports_gravity_stale_and_blocks_before_home(profile, monkeypatch):
+    from rebot_contracts import camera_binding
+
+    sf = SafetyStatus(motors_enabled=True, estop_latched=False, m6_fault_latched=False, gravity_stale=True)
+    bridge = NS(
+        backend_name="real",
+        get_safety_status=lambda: sf,
+        read_camera=lambda cam_id, max_age_s=0.15: (np.zeros((10, 10, 3), np.uint8), np.ones((10, 10), np.float32), {}),
+        read_joint_state=lambda: JointState(q_act_rad=[0.0] * 6),
+        stream_joint_trajectory=Mock(side_effect=AssertionError("must not move arm")),
+    )
+    svc = PalmFollowV14Service(bridge, BeliefStore(), profile)
+
+    # (a) Unbound camera + gravity_stale -> wrist_camera_unverified mentioning gravity_stale
+    monkeypatch.setattr(camera_binding, "bound_handeye", lambda *_: None)
+    r_unbound = svc.start(cam_id="wrist_rgbd", virtual_preview=False, move_to_home=True)
+    assert r_unbound["ok"] is False
+    assert r_unbound["error"] == "wrist_camera_unverified"
+    assert "gravity_stale=True" in r_unbound["summary"]
+    bridge.stream_joint_trajectory.assert_not_called()
+
+    # (b) Bound camera + fresh depth + gravity_stale -> gravity_unverified without moving arm
+    monkeypatch.setattr(camera_binding, "bound_handeye", lambda *_: {"t_cam2tcp_4x4": np.eye(4)})
+    r_grav = svc.start(cam_id="wrist_rgbd", virtual_preview=False, move_to_home=True)
+    assert r_grav["ok"] is False
+    assert r_grav["error"] == "gravity_unverified"
+    assert "gravity_stale=True" in r_grav["summary"]
+    bridge.stream_joint_trajectory.assert_not_called()
+
+
+def test_palm_ws_right_wall_clamp_and_tactile_offline_error_and_startup_noop(profile, tmp_path, monkeypatch):
+    from pathlib import Path
+    from rebot_contracts import v13
+    from rebot_core.runtime_bridge import HubRuntimeBridge
+    from rebot_sensor_daemon.tactile.sen0705_rs485 import SEN0705TactileDriver
+    from rebot_teleop_plugins.palm_follow_v14 import _load_v14_cfg_for_profile
+
+    # 1. Palm workspace min Y is clamped inside the physical -0.340 m right wall
+    cfg = _load_v14_cfg_for_profile(profile)
+    assert cfg.safety.workspace_min[1] >= -0.30 - 1e-6
+
+    # 2. V13 tactile offline/re-enumerating raises transient OSError, NOT serial mismatch RuntimeError
+    drv = SEN0705TactileDriver(left_port="/dev/nonexistent_tac_l", right_port="/dev/nonexistent_tac_r")
+    drv.require_v13 = True
+    with pytest.raises(OSError, match="离线/重枚举"):
+        drv.open()
+
+    # Wrong serials when ports DO exist still raise RuntimeError serial mismatch
+    fake_l = tmp_path / "tac_l"
+    fake_r = tmp_path / "tac_r"
+    fake_l.write_text("")
+    fake_r.write_text("")
+    drv2 = SEN0705TactileDriver(left_port=str(fake_l), right_port=str(fake_r))
+    drv2.require_v13 = True
+    import rebot_sensor_daemon.tactile.sen0705_rs485 as tac_mod
+    monkeypatch.setattr(
+        tac_mod,
+        "inspect_tactile_serial_ports",
+        lambda: [
+            {"realpath": str(fake_l.resolve()), "serial": v13.SERIALS[1]},
+            {"realpath": str(fake_r.resolve()), "serial": v13.SERIALS[0]},
+        ],
+    )
+    with pytest.raises(RuntimeError, match="序列号不匹配"):
+        drv2.open()
+
+    # 3. HubRuntimeBridge.start does NOT recompile URDF when compiled hash + files are already valid
+    import rebot_urdf_studio
+    boom = Mock(side_effect=AssertionError("must not recompile unchanged assembly on startup"))
+    monkeypatch.setattr(rebot_urdf_studio, "build_and_sync_profile", boom)
+    rb = HubRuntimeBridge(profile, BeliefStore(), backend="mock", socket_path=tmp_path / "rb.sock", enable_evdev=False)
+    # Force non-rebuild branch verification using real asset paths
+    assets = profile.primary_robot().assets
+    assert Path(assets.urdf).is_file() and Path(assets.mjcf).is_file()
+    rb.start()
+    try:
+        boom.assert_not_called()
+    finally:
+        rb.stop()
+
+
+def test_visual_servo_v13_guarded_pinch_close_open_and_no_arm_estop(profile, tmp_path, monkeypatch):
+    from rebot_contracts import RTCommandPacket, v13
+
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
+    rt = ReBotRTDaemon(profile, backend_override="mock", socket_path=tmp_path / "vs_grip.sock", enable_keyboard_evdev=False)
+    rt.backend.connect()
+    try:
+        rt.enable_motors()
+        rt.tactile_guard.v13_enabled = True
+        rt.tactile_guard.require_verified = True
+        rt._gripper_cmd_deg = 200.0
+        rt.backend.gripper_deg = 200.0
+        lease = rt.acquire_lease("palm_follow_v14", ControlMode.VISUAL_SERVO)
+        q_hold = rt.backend.read_feedback().q_act.tolist()
+        seq = 0
+        box: dict[str, object] = {"tac": None, "cmd": None}
+        rt.shm_tactile = NS(read=lambda: box["tac"])
+        rt.shm_cmd = NS(read=lambda: box["cmd"])
+
+        def _tick(gripper_deg: float, *, guarded: bool = True, tac: TactileFrame | None = None):
+            nonlocal seq
+            seq += 1
+            if tac is None:
+                tac = TactileFrame(
+                    seq=seq,
+                    sensor_ok=True,
+                    v13_verified=True,
+                    monotonic_ns=time.monotonic_ns(),
+                )
+            box["tac"] = tac
+            box["cmd"] = RTCommandPacket(
+                robot_id=rt.robot_id,
+                lease_id=lease.lease_id,
+                mode=ControlMode.VISUAL_SERVO,
+                q_des_rad=q_hold,
+                dq_des_rad_s=[0.0] * 6,
+                gripper_deg=gripper_deg,
+                max_speed_rad_s=1.0,
+                tactile_guard_enabled=guarded,
+                tactile_force_tier="L4_standard",
+                armed=True,
+            )
+            rt._last_cmd_rx_mono = time.monotonic()
+            rt._control_step(0.005)
+            return rt._gripper_cmd_deg
+
+        # 1. Opening always succeeds
+        g1 = _tick(240.0, guarded=False)
+        assert g1 == pytest.approx(240.0)
+        assert not rt._estop_latched
+
+        # 2. Closing with tactile_guard_enabled=False is blocked (no blind close)
+        g2 = _tick(180.0, guarded=False)
+        assert g2 == pytest.approx(240.0)
+        assert not rt._estop_latched
+
+        # 3. Closing with tactile_guard_enabled=True + verified zero-force closes fast in free air
+        g3 = _tick(180.0, guarded=True)
+        assert g3 < 239.0 and g3 >= 180.0
+        assert not rt._estop_latched
+
+        # 4a. Overload stops closing without arm E-Stop
+        spec = v13.LEVELS["L4_standard"]
+        tac_over = TactileFrame(
+            seq=seq + 10,
+            sensor_ok=True,
+            v13_verified=True,
+            monotonic_ns=time.monotonic_ns(),
+            left_force_adc=spec["effective"][2],
+            right_force_adc=spec["effective"][2],
+            total_force_adc=spec["effective"][2] * 2,
+            peak_cell_adc=spec["effective"][1] + 50,
+        )
+        g4 = _tick(100.0, guarded=True, tac=tac_over)
+        assert g4 == pytest.approx(g3)
+        assert not rt._estop_latched
+
+        # 4b. Asymmetric single-sided touch stops closing without arm E-Stop
+        tac_asym = TactileFrame(
+            seq=seq + 20,
+            sensor_ok=True,
+            v13_verified=True,
+            monotonic_ns=time.monotonic_ns(),
+            left_force_adc=spec["touch"] + 100.0,
+            right_force_adc=0.0,
+            total_force_adc=spec["touch"] + 100.0,
+        )
+        g5 = _tick(100.0, guarded=True, tac=tac_asym)
+        assert g5 == pytest.approx(g3)
+        assert not rt._estop_latched
+
+        # 4c. Offline sensor stops closing without arm E-Stop
+        tac_off = TactileFrame(seq=seq + 30, sensor_ok=False, v13_verified=False, monotonic_ns=time.monotonic_ns())
+        g6 = _tick(100.0, guarded=True, tac=tac_off)
+        assert g6 == pytest.approx(g3)
+        assert not rt._estop_latched
+
+        # 4d. Balanced target contact latches _v13_held without E-Stop
+        half_t = 0.5 * spec["effective"][0]
+        tac_hold = TactileFrame(
+            seq=seq + 40,
+            sensor_ok=True,
+            v13_verified=True,
+            monotonic_ns=time.monotonic_ns(),
+            left_force_adc=half_t,
+            right_force_adc=half_t,
+            total_force_adc=spec["effective"][0],
+            peak_cell_adc=100.0,
+        )
+        g7 = _tick(100.0, guarded=True, tac=tac_hold)
+        assert g7 == pytest.approx(g3)
+        assert rt._v13_held == "L4_standard"
+        assert not rt._estop_latched
+
+        # 5. Opening immediately clears _v13_held and opens smoothly even if contact drops
+        g8 = _tick(260.0, guarded=True, tac=tac_off)
+        assert g8 == pytest.approx(260.0)
+        assert rt._v13_held == ""
+        assert not rt._estop_latched
+    finally:
+        rt.backend.disable(force=True)
+        rt.stop()
+
+
+def test_pinch_mapper_normalized_ratio_and_motion_threshold():
+    from rebot_teleop_plugins.palm_follow_v14 import PinchGripperMapper
+    from rebot_teleop_plugins.v14_core import pinch_ratio_and_px
+
+    mapper = PinchGripperMapper(closed_deg=0.0, open_deg=280.0)
+    assert mapper.move_speed_threshold >= 0.35
+
+    # Distance-invariant ratio: 0.22 -> closed, 1.00 -> open (OneEuro filters rapid step)
+    mapper.seed(140.0)
+    assert mapper.update(None, 1.0, 0.25, pinch_ratio=0.22) == pytest.approx(0.0, abs=1e-3)
+    assert mapper.frozen_by_motion is False
+    g_open = mapper.update(None, 1.1, 0.25, pinch_ratio=1.00)
+    assert g_open is not None and g_open > 240.0
+    mapper.seed(140.0)
+    assert mapper.update(None, 1.15, 0.25, pinch_ratio=1.00) == pytest.approx(280.0, abs=1e-3)
+
+    # Freezes above threshold (0.50 > 0.35)
+    assert mapper.update(None, 1.2, 0.50, pinch_ratio=0.22) is None
+    assert mapper.frozen_by_motion is True
+
+    # Pixel fallback remains functional
+    mapper.seed(140.0)
+    assert mapper.update(20.0, 1.3, 0.0) == pytest.approx(0.0, abs=1e-3)
+
+    # pinch_ratio_and_px computes normalized ratio independent of scale
+    def _make_lm(scale: float):
+        lms = [NS(x=0.5, y=0.5) for _ in range(21)]
+        lms[0] = NS(x=0.5, y=0.5)
+        lms[9] = NS(x=0.5, y=0.5 - scale)
+        lms[4] = NS(x=0.5, y=0.5)
+        lms[8] = NS(x=0.5 + 0.5 * scale, y=0.5)
+        return lms
+
+    r_near, px_near, _, _ = pinch_ratio_and_px(_make_lm(0.20), (480, 640, 3))
+    r_far, px_far, _, _ = pinch_ratio_and_px(_make_lm(0.10), (480, 640, 3))
+    assert px_near == pytest.approx(px_far * 2.0, abs=2.0)
+    assert r_near == pytest.approx(r_far, abs=0.05)
+
+
+def test_lk_palm_bridge_lazy_gray_and_bridge_fallback():
+    from rebot_teleop_plugins.v14_core import LKPalmBridge
+
+    bridge = LKPalmBridge(enable=True, max_frames=5, box_half=20, max_step_px=50.0)
+    img = np.zeros((120, 160, 3), dtype=np.uint8)
+    for y in range(20, 100, 10):
+        for x in range(20, 140, 10):
+            img[y : y + 4, x : x + 4] = 220
+
+    # Detection frame skips eager grayscale conversion
+    u, v, src = bridge.update_rgb(img, (80.0, 60.0))
+    assert src == "det" and u == 80.0 and v == 60.0
+    assert bridge._prev_gray is None
+
+    # Drop detection -> lazily converts previous frame and bridges via LK
+    u2, v2, src2 = bridge.update_rgb(img, None)
+    assert src2 == "lk"
+    assert abs(u2 - 80.0) < 1.5 and abs(v2 - 60.0) < 1.5
+
+
+def test_camera_palm_exposure_set_and_restore(profile, monkeypatch):
+    import sys
+    import types
+
+    fake_prop = NS(
+        OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT=1,
+        OB_PROP_COLOR_AUTO_EXPOSURE_BOOL=2,
+        OB_PROP_COLOR_AE_MAX_EXPOSURE_INT=3,
+    )
+    fake_perm = NS(PERMISSION_READ_WRITE=3)
+    fake_mod = types.ModuleType("pyorbbecsdk")
+    fake_mod.OBPropertyID = fake_prop
+    fake_mod.OBPermissionType = fake_perm
+    monkeypatch.setitem(sys.modules, "pyorbbecsdk", fake_mod)
+
+    cfg = profile.cameras[0]
+    drv = Gemini2CameraDriver(cfg)
+    drv._hw_info = {"serial": cfg.serial}
+    old_m, new_m = NS(name="Dense"), NS(name="Binned Sparse Default")
+    props = {1: 1, 2: False, 3: 33000}
+    dev = NS(
+        current=old_m,
+        get_depth_work_mode_list=lambda: NS(get_count=lambda: 2, get_depth_work_mode_by_index=lambda i: [old_m, new_m][i]),
+        get_depth_work_mode=lambda: dev.current,
+        set_depth_work_mode=lambda m: setattr(dev, "current", m),
+        is_property_supported=lambda pid, perm=None: True,
+        get_int_property=lambda pid: props[pid],
+        set_int_property=lambda pid, val: props.__setitem__(pid, int(val)),
+        get_bool_property=lambda pid: props[pid],
+        set_bool_property=lambda pid, val: props.__setitem__(pid, bool(val)),
+        get_int_property_range=lambda pid: NS(min=100, max=33000),
+    )
+    drv._pipeline = NS(get_device=lambda: dev, stop=Mock())
+    drv.open = lambda: setattr(drv, "_pipeline", NS(get_device=lambda: dev, stop=Mock()))
+
+    drv.set_palm_mode(True)
+    assert props[1] == 0 and props[2] is True and props[3] == 12000
+
+    drv.set_palm_mode(False)
+    assert props[1] == 1 and props[2] is False and props[3] == 33000
+
+
+def test_safe_home_v13_tactile_guarded_close_and_contact_stop(profile, tmp_path, monkeypatch):
+    from rebot_contracts import v13
+
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
+    rt = ReBotRTDaemon(profile, backend_override="mock", socket_path=tmp_path / "sh_v13.sock", enable_keyboard_evdev=False)
+    rt.backend.connect()
+    try:
+        # 1. Free-air verified SEN0705: Safe-Home targets closed_deg and closes smoothly with reduced kd7
+        rt.enable_motors()
+        rt.tactile_guard.v13_enabled = True
+        rt.tactile_guard.require_verified = True
+        rt.backend.q[:] = 0.0
+        rt.backend.gripper_deg = 220.0
+        rt._gripper_cmd_deg = 220.0
+        box: dict[str, object] = {"tac": None}
+        rt.shm_tactile = NS(read=lambda: box["tac"])
+        captured_mits = []
+        orig_send = rt.backend.send_mit
+
+        def _spy_send(q, dq, kp, kd, tau, g_deg, gripper_mit=None):
+            captured_mits.append((g_deg, gripper_mit))
+            return orig_send(q, dq, kp, kd, tau, g_deg, gripper_mit=gripper_mit)
+
+        monkeypatch.setattr(rt.backend, "send_mit", _spy_send)
+        rt.request_safe_home(disable_on_done=False)
+        expected_closed = float(rt.robot_cfg.end_effector.closed_deg)
+        assert rt._home_target_gripper_deg == pytest.approx(expected_closed)
+        assert rt._home_gripper_blocked is False
+
+        seq = 0
+        for _ in range(40):
+            seq += 1
+            box["tac"] = TactileFrame(seq=seq, sensor_ok=True, v13_verified=True, monotonic_ns=time.monotonic_ns())
+            rt._home_start_t -= 0.1
+            rt._control_step(0.005)
+        assert not rt._estop_latched
+        assert rt._gripper_cmd_deg < 210.0
+        mit_entries = [m for _, m in captured_mits if m is not None]
+        assert mit_entries and any(m[3] <= 0.6 and m[1] == 0.0 for m in mit_entries)
+
+        # 2. Contact during Safe-Home halts closing safely without E-Stop and arm still finishes homing
+        rt.backend.gripper_deg = 180.0
+        rt._gripper_cmd_deg = 180.0
+        rt.request_safe_home(disable_on_done=False)
+        spec = v13.LEVELS["L4_standard"]
+        seq += 1
+        box["tac"] = TactileFrame(
+            seq=seq,
+            sensor_ok=True,
+            v13_verified=True,
+            monotonic_ns=time.monotonic_ns(),
+            left_force_adc=spec["effective"][0] * 0.5,
+            right_force_adc=spec["effective"][0] * 0.5,
+            total_force_adc=spec["effective"][0],
+            peak_cell_adc=100.0,
+        )
+        rt._home_start_t -= 0.5
+        rt._control_step(0.005)
+        assert rt._home_gripper_blocked is True
+        assert not rt._estop_latched
+        assert rt._gripper_cmd_deg == pytest.approx(180.0)
+        # Advance past settle/timeout: arm returns to HOLD_GRAVITY without crushing gripper
+        rt._home_start_t = time.monotonic() - (rt._home_duration_s + 2.5)
+        rt._control_step(0.005)
+        assert rt._mode == ControlMode.HOLD_GRAVITY
+        assert rt._gripper_cmd_deg == pytest.approx(180.0)
+        assert not rt._estop_latched
+
+        # 3. Offline tactile sensor during Safe-Home blocks closing without E-Stop
+        rt.backend.gripper_deg = 160.0
+        rt._gripper_cmd_deg = 160.0
+        rt.request_safe_home(disable_on_done=False)
+        box["tac"] = None
+        rt._home_start_t -= 0.5
+        rt._control_step(0.005)
+        assert rt._home_gripper_blocked is True
+        assert rt._gripper_cmd_deg == pytest.approx(160.0)
+        assert not rt._estop_latched
+    finally:
+        rt.backend.disable(force=True)
+        rt.stop()
+
+
+def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, tmp_path, monkeypatch):
+    from rebot_contracts import RTCommandPacket, v13
+
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
+    rt = ReBotRTDaemon(profile, backend_override="mock", socket_path=tmp_path / "vs_fast.sock", enable_keyboard_evdev=False)
+    rt.backend.connect()
+    try:
+        rt.enable_motors()
+        rt.tactile_guard.v13_enabled = True
+        rt.tactile_guard.require_verified = True
+        rt._gripper_cmd_deg = 220.0
+        rt.backend.gripper_deg = 220.0
+        lease = rt.acquire_lease("palm_follow_v14", ControlMode.VISUAL_SERVO)
+        q_hold = rt.backend.read_feedback().q_act.tolist()
+        box: dict[str, object] = {"tac": None, "cmd": None}
+        rt.shm_tactile = NS(read=lambda: box["tac"])
+        rt.shm_cmd = NS(read=lambda: box["cmd"])
+        last_mit: list[tuple[float, float, float, float, float] | None] = [None]
+        orig_send = rt.backend.send_mit
+
+        def _spy(q, dq, kp, kd, tau, g_deg, gripper_mit=None):
+            last_mit[0] = gripper_mit
+            return orig_send(q, dq, kp, kd, tau, g_deg, gripper_mit=gripper_mit)
+
+        monkeypatch.setattr(rt.backend, "send_mit", _spy)
+        spec = v13.LEVELS["L4_standard"]
+        m7 = rt.robot_cfg.motors[6]
+
+        # Free-air closing: fast step (-3.5 deg), reduced kd7 == 0.35, torque cap intact, dq=0
+        box["tac"] = TactileFrame(seq=1, sensor_ok=True, v13_verified=True, monotonic_ns=time.monotonic_ns())
+        box["cmd"] = RTCommandPacket(
+            robot_id=rt.robot_id,
+            lease_id=lease.lease_id,
+            mode=ControlMode.VISUAL_SERVO,
+            q_des_rad=q_hold,
+            dq_des_rad_s=[0.0] * 6,
+            gripper_deg=100.0,
+            max_speed_rad_s=1.0,
+            tactile_guard_enabled=True,
+            tactile_force_tier="L4_standard",
+            armed=True,
+        )
+        rt._last_cmd_rx_mono = time.monotonic()
+        rt._control_step(0.005)
+        assert rt._gripper_cmd_deg == pytest.approx(216.5, abs=0.1)
+        assert last_mit[0] is not None
+        g_pos, g_vel, g_kp, g_kd, g_tau = last_mit[0]
+        assert g_vel == 0.0
+        assert g_kd == pytest.approx(0.35)
+        assert g_kp * abs(g_pos - math.radians(rt.backend.gripper_deg)) <= spec["torque"] + 1e-3
+
+        # Regression: staying clamped at fb.gripper_deg - max_delta with stationary feedback must NOT stutter kd7 back to m7.kd
+        fb_fixed = 220.0
+        max_delta_deg = math.degrees(spec["torque"] / max(m7.kp * spec["kp"], 0.001))
+        for step_seq in range(2, 5):
+            rt.backend.gripper_deg = fb_fixed
+            box["tac"] = TactileFrame(seq=step_seq, sensor_ok=True, v13_verified=True, monotonic_ns=time.monotonic_ns())
+            rt._last_cmd_rx_mono = time.monotonic()
+            rt._control_step(0.005)
+            assert rt._gripper_cmd_deg == pytest.approx(fb_fixed - max_delta_deg, abs=0.05)
+            assert last_mit[0] is not None
+            assert last_mit[0][3] == pytest.approx(0.35)
+            assert last_mit[0][2] * abs(last_mit[0][0] - math.radians(fb_fixed)) <= spec["torque"] + 1e-3
+
+        # Touch >= 0.75 * touch immediately reverts damping back to full m7.kd
+        rt.backend.gripper_deg = rt._gripper_cmd_deg
+        box["tac"] = TactileFrame(
+            seq=5,
+            sensor_ok=True,
+            v13_verified=True,
+            monotonic_ns=time.monotonic_ns(),
+            left_force_adc=spec["touch"] * 0.80,
+            right_force_adc=spec["touch"] * 0.80,
+            total_force_adc=spec["touch"] * 1.60,
+            peak_cell_adc=50.0,
+        )
+        rt._last_cmd_rx_mono = time.monotonic()
+        rt._control_step(0.005)
+        assert last_mit[0] is not None
+        assert last_mit[0][3] == pytest.approx(float(m7.kd))
+        assert not rt._estop_latched
+    finally:
+        rt.backend.disable(force=True)
+        rt.stop()
+
+
+def test_compute_p1_mit_step_no_chatter_at_small_err_under_jitter():
+    from rebot_rt_daemon.mit_v15_core import compute_p1_mit_step
+
+    _, dq_small_err, _ = compute_p1_mit_step(
+        target=0.002,
+        command=0.0,
+        dq_target=0.5,
+        dq_prev_send=0.0,
+        max_speed=2.0,
+        period=0.005,
+        elapsed=0.018,
+        vel_ff_enable=True,
+        vel_ff_scale=0.85,
+        foh_enable=True,
+        foh_upper_dt_s=0.010,
+        watchdog_s=0.040,
+        watchdog_tau_s=0.030,
+        lpf_tau_s=0.0,
+        mit_vel_mode=True,
+    )
+    assert dq_small_err > 0.0
+
+    _, dq_arrived, _ = compute_p1_mit_step(
+        target=0.00005,
+        command=0.0,
+        dq_target=0.5,
+        dq_prev_send=0.0,
+        max_speed=2.0,
+        period=0.005,
+        elapsed=0.018,
+        vel_ff_enable=True,
+        vel_ff_scale=0.85,
+        foh_enable=True,
+        foh_upper_dt_s=0.010,
+        watchdog_s=0.040,
+        watchdog_tau_s=0.030,
+        lpf_tau_s=0.0,
+        mit_vel_mode=True,
+    )
+    assert dq_arrived == 0.0
+
+
+def test_shm_camera_ring_zero_copy_and_skip_depth():
+    import uuid
+    from rebot_contracts import CameraFrameMeta, ShmCameraRingBuffer
+
+    cam_id = f"test_zc_{uuid.uuid4().hex[:6]}"
+    writer = ShmCameraRingBuffer(cam_id, width=64, height=48, slots=2, create=True)
+    reader = ShmCameraRingBuffer(cam_id, width=64, height=48, slots=2, create=False)
+    try:
+        rgb = np.full((48, 64, 3), 123, dtype=np.uint8)
+        depth = np.full((48, 64), 0.35, dtype=np.float32)
+        meta = CameraFrameMeta(cam_id=cam_id, width=64, height=48, has_depth=True, seq=1, monotonic_ns=time.monotonic_ns())
+        writer.write(rgb, depth, meta)
+
+        full = reader.read_latest()
+        assert full is not None
+        assert full[0].shape == (48, 64, 3) and int(full[0][0, 0, 0]) == 123
+        assert full[1] is not None and float(full[1][0, 0]) == pytest.approx(0.35)
+
+        rgb_only = reader.read_latest(include_depth=False)
+        assert rgb_only is not None
+        assert rgb_only[0].shape == (48, 64, 3) and int(rgb_only[0][0, 0, 0]) == 123
+        assert rgb_only[1] is None
+    finally:
+        reader.close()
+        writer.close()
+        writer.unlink()

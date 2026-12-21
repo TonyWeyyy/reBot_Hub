@@ -4,6 +4,9 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import os
+import tempfile
+import time
 from pathlib import Path
 import threading
 
@@ -18,6 +21,7 @@ from contextlib import contextmanager
 
 class MotionSafetyScope(str, Enum):
     NORMAL = "normal"
+    TEACH_REPLAY = "teach_replay"
     GRASP = "visual_grasp"
     CALIBRATION = "dynamics_calibration"
 
@@ -26,6 +30,8 @@ task_scope = ContextVar("motion_safety_scope", default=MotionSafetyScope.NORMAL)
 
 
 def motion_scope(holder: str, inherited=None) -> MotionSafetyScope:
+    if holder == "teach_replay":
+        return MotionSafetyScope.TEACH_REPLAY
     if holder.startswith(("grasp_", "vision_grasp")):
         return MotionSafetyScope.GRASP
     if holder.startswith(("auto_gravity_sysid", "gravity_comp_", "dynamic_sdp_sysid")):
@@ -54,6 +60,9 @@ def graph_scope(plugins):
 
 RIGHT_LIMIT = 0.340
 MARGIN = 0.020  # minimum inboard planning reserve, never an outward allowance
+CALIBRATION_VELOCITY_NOISE = .20
+CALIBRATION_TRACKING_LEAD_S = .16
+CALIBRATION_TRACKING_OFFSET_RAD = .003
 SIGNS = np.array(list(itertools.product((-1., 1.), repeat=3)))
 
 
@@ -81,6 +90,7 @@ class RightWall:
         self.idx = m.jnt_qposadr[joints]
         self.margin, self.delay, self.decel = MARGIN, .025, 4.
         self.accepted = False
+        self.acceptance_reason = "尚未核对现场验收记录"
         self.signature = ""
         clouds = {}
         for i in range(m.ngeom):
@@ -109,9 +119,13 @@ class RightWall:
         self.parts = []
         self.radii = np.zeros((len(clouds), 6))
         for row, (b, vs) in enumerate(clouds.items()):
-            if m.body(b).name.startswith("attach_") and m.body(b).name != "attach_sen0705_tactile_pads":
-                # Extra conservative proxy around simplified wrist mount, including cable exit.
+            if m.body(b).name == "attach_wrist_camera":
+                # Include connector and cable routing reserve in camera coordinates.
                 vs.append(SIGNS * [.085, .085, .085])
+            elif m.body(b).name.startswith("attach_") and m.body(b).name != "attach_sen0705_tactile_pads":
+                # CAD mounts already have their mesh and hull. Preserve legacy proxies.
+                if not any(m.body(i).name == "attach_wrist_camera" and m.body_parentid[i] == b for i in clouds):
+                    vs.append(SIGNS * [.085, .085, .085])
             v = np.concatenate(vs)
             if not np.isfinite(v).all():
                 raise ValueError("nonfinite mesh")
@@ -175,34 +189,79 @@ class RightWall:
             tuple((m.name, m.motor_id, m.model, float(m.torque_soft_nm), float(m.torque_hard_nm)) for m in robot.motors),
         )
 
+    @staticmethod
+    def acceptance_path(robot):
+        return get_assets_root() / "calibrations" / robot.robot_id / "right_wall_acceptance.json"
+
+    def validate_acceptance(self, robot, rec):
+        if not getattr(self, "asset_pair_ok", False) or not self.signature or not robot.assets.compiled_hash:
+            raise ValueError("实时安全模型与当前装配不一致，请重新生成并应用装配")
+        if not isinstance(rec, dict) or not rec.get("signature"):
+            raise ValueError("验收记录缺少装配签名")
+        if rec["signature"] != self.signature:
+            raise ValueError("验收记录与当前装配签名不符，换装或零偏改变后需重新验收")
+        for key, label in (("minus_y_confirmed", "右侧 −Y 方向"), ("envelope_confirmed", "整机全行程外缘"),
+                           ("loaded_stop_verified", "带载停止能力")):
+            if rec.get(key) is not True:
+                raise ValueError(f"尚未核验{label}")
+        values = []
+        for key, label in (("margin_m", "向内余量"), ("latency_s", "延迟上界"),
+                           ("min_decel_rad_s2", "带载减速度下界")):
+            value = rec.get(key)
+            if type(value) not in (int, float) or not np.isfinite(float(value)):
+                raise ValueError(f"{label}缺少有效实测值")
+            values.append(float(value))
+        margin, delay, decel = values
+        if not MARGIN <= margin < RIGHT_LIMIT:
+            raise ValueError("向内余量须至少 20 mm 且小于 340 mm")
+        if not .025 <= delay <= .5:
+            raise ValueError("延迟上界须在 25～500 ms 内")
+        if not 0 < decel <= 4:
+            raise ValueError("带载减速度下界须大于 0 且不超过 4 rad/s²")
+        return margin, delay, decel
+
     def check_acceptance(self, robot):
-        """Only a local commissioning record for the exact physical configuration permits a protected task."""
-        path = get_assets_root() / "calibrations" / robot.robot_id / "right_wall_acceptance.json"
-        if not path.is_file():
-            self.accepted = False
-            return False
+        """Only an exact, valid commissioning record permits protected motion."""
         try:
-            rec = json.loads(path.read_text())
-            if not getattr(self, "asset_pair_ok", False) or rec["signature"] != self.signature or not self.signature or not robot.assets.compiled_hash:
-                self.accepted = False
-                return False
-            if not all(rec[k] is True for k in ("minus_y_confirmed","envelope_confirmed","loaded_stop_verified")):
-                self.accepted = False
-                return False
-            raw_vals = [rec[k] for k in ("margin_m", "latency_s", "min_decel_rad_s2")]
-            if any(isinstance(v, bool) for v in raw_vals):
-                self.accepted = False
-                return False
-            margin, delay, decel = (float(v) for v in raw_vals)
-            if not (MARGIN <= margin < RIGHT_LIMIT and .025 <= delay <= .5 and 0 < decel <= 4):
-                self.accepted = False
-                return False
-            self.margin, self.delay, self.decel = margin, delay, decel
-            self.accepted = True
-        except (OSError, KeyError, TypeError, ValueError):
-            self.accepted = False
-            return False
-        return True
+            rec = json.loads(self.acceptance_path(robot).read_text())
+            self.margin, self.delay, self.decel = self.validate_acceptance(robot, rec)
+        except FileNotFoundError:
+            self.acceptance_reason = "当前工作站没有右侧 340 mm 现场验收记录"
+        except (json.JSONDecodeError, UnicodeError, OverflowError):
+            self.acceptance_reason = "现场验收记录格式损坏"
+        except OSError:
+            self.acceptance_reason = "现场验收记录无法读取，请检查文件权限"
+        except ValueError as exc:
+            self.acceptance_reason = str(exc)
+        else:
+            self.acceptance_reason = ""
+        self.accepted = not self.acceptance_reason
+        return self.accepted
+
+    def save_acceptance(self, robot, rec):
+        """Called only by the disabled RT service after the local operator submits measurements."""
+        values = self.validate_acceptance(robot, rec)
+        path = self.acceptance_path(robot)
+        now = time.time_ns()
+        payload = dict(rec, recorded_ns=now, assembly_hash=robot.assets.compiled_hash)
+        data = json.dumps(payload, allow_nan=False, ensure_ascii=False, indent=2)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            archive = path.parent / "right_wall_history"
+            archive.mkdir(exist_ok=True)
+            (archive / f"{now}.json").write_bytes(path.read_bytes())
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            staged = Path(tmp.name)
+            try:
+                tmp.write(data.encode())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+        self.margin, self.delay, self.decel = values
+        self.acceptance_reason = ""
+        self.accepted = True
 
     def clearances(self, q):
         d = getattr(self._local, "data", None)
@@ -258,3 +317,75 @@ class RightWall:
             raise ValueError("invalid stop estimate")
         k = int(current.argmin())
         return float(current[k]), self.names[k], float(future.min()), self.names[int(future.argmin())]
+
+    def preview_calibration_segment(self, start, end, speed):
+        """Evaluate a calibration leg with the same stopping model used by RT.
+
+        The preview includes a bounded tracking lead and encoder velocity
+        uncertainty. RT remains authoritative for measured feedback.
+        """
+        a, b = np.asarray(start, float).reshape(6), np.asarray(end, float).reshape(6)
+        if not np.isfinite([a, b]).all() or not np.isfinite(speed) or speed <= 0:
+            raise ValueError("无效标定轨迹或速度")
+        if not self.segment_safe(a, b):
+            return {"ok": False, "reason": "right_wall_geometry"}
+        delta = b - a
+        span = float(np.max(np.abs(delta)))
+        velocity = delta / max(span, 1e-12) * float(speed)
+        # Allow for position lag and raw velocity excursions in RS feedback.
+        # These are planning budgets; the live predictor is never relaxed.
+        steps = max(1, int(np.ceil(span / 0.025)))
+        minimum, min_current, limiting = float("inf"), float("inf"), ""
+        for i in range(steps + 1):
+            q = a + delta * (i / steps)
+            remaining = b - q
+            lead = np.sign(remaining) * np.minimum(np.abs(remaining), np.abs(velocity) * CALIBRATION_TRACKING_LEAD_S + CALIBRATION_TRACKING_OFFSET_RAD)
+            dq_bound = np.abs(velocity) + CALIBRATION_VELOCITY_NOISE
+            current, _, predicted, link = self.predict(q, dq_bound, q + lead, velocity, .005)
+            min_current = min(min_current, current)
+            if predicted < minimum:
+                minimum, limiting = predicted, link
+        return {"ok": minimum > self.margin, "reason": "" if minimum > self.margin else "right_wall_stop",
+                "predicted_clearance_m": float(minimum), "limiting_link": limiting,
+                "min_clearance_m": float(min_current), "velocity_rad_s": velocity.tolist(),
+                "speed_rad_s": float(speed)}
+
+    def choose_safe_j1_brake_direction(
+        self,
+        q_start,
+        q_min,
+        q_max,
+        stroke_rad: float = 0.24,
+        min_clearance_m: float = 0.120,
+        max_drop_m: float = 0.005,
+    ) -> tuple[int, float, str]:
+        """Select a J1 rotation direction strictly staying away from the right wall."""
+        q0 = np.asarray(q_start, float).reshape(6)
+        qmin = np.asarray(q_min, float).reshape(6)
+        qmax = np.asarray(q_max, float).reshape(6)
+        c_start = float(self.clearances(q0).min())
+        if c_start < min_clearance_m:
+            return (
+                0,
+                c_start,
+                f"当前距右侧 340 mm 警戒面仅 {int(c_start * 1000)} mm，需至少 {int(min_clearance_m * 1000)} mm（距 35 cm 右墙约 13 cm）才能安全自测",
+            )
+        best_d = 0
+        best_seg_min = -float("inf")
+        floor = max(min_clearance_m - 0.005, min(c_start, 0.200) - max_drop_m)
+        for d in (-1, 1):
+            q_end = q0.copy()
+            q_end[0] = q0[0] + d * stroke_rad
+            if not (qmin[0] + 0.08 <= q_end[0] <= qmax[0] - 0.08):
+                continue
+            seg_min = min(float(self.clearances(q0 + s * (q_end - q0)).min()) for s in np.linspace(0.0, 1.0, 9))
+            if seg_min >= floor and seg_min > best_seg_min + 1e-9:
+                best_d = d
+                best_seg_min = seg_min
+        if best_d == 0:
+            return (
+                0,
+                c_start,
+                "当前 J1 接近关节限位或左右微转均会靠近右侧墙面，请先将机械臂调整至中前方安全区后再自测",
+            )
+        return best_d, best_seg_min, ""

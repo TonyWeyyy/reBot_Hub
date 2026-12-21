@@ -51,7 +51,10 @@ from rebot_contracts import (
     shutdown_hub_logging,
 )
 
-from rebot_contracts.workspace import RightWall, gravity_digest, MotionSafetyScope, motion_scope
+from rebot_contracts.workspace import (
+    RightWall, gravity_digest, MotionSafetyScope, motion_scope,
+    CALIBRATION_VELOCITY_NOISE, CALIBRATION_TRACKING_LEAD_S, CALIBRATION_TRACKING_OFFSET_RAD,
+)
 from rebot_contracts import v13, can_link
 from rebot_contracts.can_maintenance import owner_alive
 from .backends import ArmBackend, MockArmBackend, MuJoCoArmBackend, ParallelGripperAdapter, RealB601RSBackend
@@ -164,7 +167,11 @@ class ReBotRTDaemon:
 
         self.right_wall = RightWall.from_robot(self.robot_cfg)
         self._motion_scope = MotionSafetyScope.NORMAL
+        self._calibration_home_inhibit = False
         self._wall_status = (None, "", None, "")
+        self._wall_fault_details = {}
+        self._safety_fault_epoch = time.monotonic_ns()
+        self._reset_feedback_window = deque(maxlen=256)
         self._history = deque(maxlen=300)
         self._record_until = None
         self._motion_fault_recorded = False
@@ -204,6 +211,9 @@ class ReBotRTDaemon:
 
         self.can_monitor = CanFaultMonitor(self.robot_cfg.mit_v15.can_fault_window_s, self.robot_cfg.control_hz)
         self.gain_sched = GainScheduler(kp_init, kd_init, self.robot_cfg.mit_v15)
+        self._nominal_kp = kp_init.copy()
+        self._nominal_kd_near = np.asarray(self.robot_cfg.mit_v15.gain_sched_kd_near, dtype=np.float64).copy()
+        self._nominal_kd_far = np.asarray(self.robot_cfg.mit_v15.gain_sched_kd_far, dtype=np.float64).copy()
         self.supervisor = SafetySupervisor(self.robot_cfg.mit_v15, tau_soft)
         self.shield = SafetyShield(self.robot_cfg.safety_shield, self.dyn.q_min, self.dyn.q_max)
         self.teleop_guard = SafeTeleopController(SafeTeleopConfig(), self.shield.q_min, self.shield.q_max)
@@ -263,7 +273,11 @@ class ReBotRTDaemon:
         self._q_cmd = np.zeros(6, dtype=np.float64)
         self._dq_prev_send = np.zeros(6, dtype=np.float64)
         self._ddq_des_filt = np.zeros(6, dtype=np.float64)
+        self._dq_lpf = np.zeros(6, dtype=np.float64)
+        self._q_hist: deque[tuple[float, np.ndarray]] = deque(maxlen=40)
         self._gripper_cmd_deg = self.robot_cfg.end_effector.open_deg
+        self._gripper_direct_target_deg: float | None = None
+        self._gripper_direct_rate_deg_s: float = 360.0
         self._last_cmd_rx_mono = 0.0
         self._last_cmd_hb_seq = -1
         self._state_seq = 0
@@ -275,10 +289,14 @@ class ReBotRTDaemon:
         self._home_start_q = np.zeros(6, dtype=np.float64)
         self._home_start_gripper_deg = 0.0
         self._home_target_gripper_deg = 0.0
+        self._home_gripper_blocked = False
         self._home_start_t = 0.0
         self._home_duration_s = 3.0
         self._home_settle_since = 0.0
         self._home_disable_on_done = False
+        self._home_segments: list[tuple[np.ndarray, np.ndarray, float]] = []
+        self._home_seg_idx = 0
+        self._home_seg_start_t = 0.0
         self._m6_logged_latched = False
         self._ft_runaway_accum_s = 0.0
         self._ft_fast_runaway_accum_s = 0.0
@@ -301,6 +319,7 @@ class ReBotRTDaemon:
         self._pivot_perf_dq_max_rad_s = 0.0
         self._pivot_perf_tau_max_nm = 0.0
         self._pivot_perf_sat_ticks = 0
+        self._calib_vel_spike_ticks = 0
         self._trim_probe: dict[str, Any] | None = None
         self._trim_probe_last_result: dict[str, Any] = {
             "ok": False,
@@ -308,6 +327,15 @@ class ReBotRTDaemon:
             "done": False,
             "aborted": False,
             "reason": "idle",
+        }
+        self._wall_brake_probe: dict[str, Any] | None = None
+        self._wall_brake_probe_last_result: dict[str, Any] = {
+            "ok": False,
+            "active": False,
+            "done": False,
+            "aborted": False,
+            "reason": "idle",
+            "phase": "idle",
         }
 
         # SHM channels (created on start)
@@ -342,6 +370,12 @@ class ReBotRTDaemon:
         self._estop_req_source = source
         self._estop_event.set()
         with self._state_lock:
+            if not self._estop_latched:
+                self._safety_fault_epoch = time.monotonic_ns()
+                self._reset_feedback_window.clear()
+            if (not self._estop_latched and not source.startswith("right_wall")
+                    and self._wall_fault_details.get("reason") != source):
+                self._wall_fault_details = {"reason": source}
             if not self._estop_latched and self.backend.enabled and self._record_until is None:
                 self._record_until = (self._state_seq + 40, source)
             self._estop_latched = True
@@ -349,6 +383,7 @@ class ReBotRTDaemon:
             self._mode = ControlMode.ESTOP_LATCHED
             self._lease = LeaseInfo(robot_id=self.robot_id)
             self._v13_held = ""
+            self._gripper_direct_target_deg = None
             if not self._bus_released:
                 try:
                     fb = self.backend.read_feedback()
@@ -363,6 +398,7 @@ class ReBotRTDaemon:
             self._ft_fast_runaway_accum_s = 0.0
             self._imp_runaway_accum_s = 0.0
             self._imp_fast_runaway_accum_s = 0.0
+            self._calib_vel_spike_ticks = 0
             if self._trim_probe is not None:
                 self._trim_probe = None
                 self._trim_probe_last_result = {
@@ -371,6 +407,16 @@ class ReBotRTDaemon:
                     "done": True,
                     "aborted": True,
                     "reason": f"estop_latched:{source}",
+                }
+            if self._wall_brake_probe is not None:
+                self._wall_brake_probe = None
+                self._wall_brake_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": f"estop_latched:{source}",
+                    "phase": "aborted",
                 }
             self.teleop_guard.trigger_local_disarm()
             self.osc.reset()
@@ -388,23 +434,37 @@ class ReBotRTDaemon:
 
     def clear_estop(self) -> SafetyStatus:
         with self._state_lock:
-            if self._estop_latched and (isinstance(self.backend, RealB601RSBackend)
+            fb = None
+            if isinstance(self.backend, RealB601RSBackend) and not (self._estop_latched or self.supervisor.latched):
+                return self.get_safety_status()
+            if (self._estop_latched or self.supervisor.latched) and (isinstance(self.backend, RealB601RSBackend)
                                         or self._estop_source.startswith("right_wall")):
                 if self._bus_released or self._can_error:
                     raise RuntimeError("请先恢复总线，核实位置后手动复位")
                 fb = self.backend.read_feedback()
-                if (not fb.can_ok or (not self.backend.enabled and
+                if isinstance(self.backend, RealB601RSBackend):
+                    window = self._reset_feedback_window
+                    now = time.monotonic()
+                    max_age = .05 if self.backend.enabled else 1.0
+                    if (len(window) < 2 or window[-1][0] - window[0][0] < .20
+                            or not 0 <= now - window[-1][0] <= max_age
+                            or float(np.max(np.abs(np.r_[fb.q_act, np.deg2rad(fb.gripper_deg)] - window[0][1]))) > .005):
+                        raise RuntimeError("请等待七轴反馈和位置连续稳定至少 200 ms 后手动复位")
+                if (not fb.can_ok or (isinstance(self.backend, RealB601RSBackend) and not self.backend.can_feedback_fresh) or (not self.backend.enabled and
                         not getattr(self.backend, "can_feedback_fresh", True)) or
                         not np.isfinite(fb.gripper_deg) or not np.isfinite(fb.tau_act).all() or
-                        np.max(np.abs(fb.dq_act)) > .03 or
-                        ((self._guarded or self._estop_source.startswith("right_wall")) and
-                         self.right_wall.predict(fb.q_act, fb.dq_act, fb.q_act, np.zeros(6), .005)[2]
+                        not self._is_motionless(fb) or
+                        ((isinstance(self.backend, RealB601RSBackend) or self._guarded or self._estop_source.startswith("right_wall")) and
+                         self.right_wall.predict(fb.q_act, self._wall_dq_for_predict(fb), fb.q_act, np.zeros(6), .005)[2]
                          <= self.right_wall.margin)):
                     raise RuntimeError("请确认整机已回到安全区内、静止且七轴反馈正常后手动复位")
+            if self._estop_latched or self.supervisor.latched:
+                self._safety_fault_epoch = time.monotonic_ns()
             self._estop_latched = False
             self._estop_event.clear()
             self._estop_req_source = ""
             self._estop_source = ""
+            self._wall_fault_details = {}
             self._v13_held = ""
             self._watchdog_tripped = False
             self._can_fault_homing_triggered = False
@@ -415,18 +475,25 @@ class ReBotRTDaemon:
             self._imp_runaway_accum_s = 0.0
             self._imp_fast_runaway_accum_s = 0.0
             self._imp_last_guard_reason = ""
+            self._calib_vel_spike_ticks = 0
             self.can_monitor.consecutive = 0
             self.supervisor.clear_fault()
             self.gmo.reset()
             self.osc.reset()
             self.cart_imp.reset()
             self.tcp_pivot.reset()
-            if not self._bus_released:
+            if not self._bus_released and not isinstance(self.backend, RealB601RSBackend):
                 try:
                     self.backend.clear_faults()
                 except Exception as exc:
                     log_hub_event("rt_daemon", "clear_faults_warn", level="WARNING", summary=str(exc), exc=exc)
                 fb = self.backend.read_feedback()
+                self._q_cmd = fb.q_act.copy()
+                self._gripper_cmd_deg = float(fb.gripper_deg)
+                self._dq_prev_send[:] = 0.0
+            elif not self._bus_released:
+                # Preserve the healthy bus session and hold the newly measured pose.
+                assert fb is not None
                 self._q_cmd = fb.q_act.copy()
                 self._gripper_cmd_deg = float(fb.gripper_deg)
                 self._dq_prev_send[:] = 0.0
@@ -509,6 +576,8 @@ class ReBotRTDaemon:
                         self.backend.release_bus()
                         raise RuntimeError("CAN 设备已更换，请重新初始化")
                     self._can_error = ""
+                    self._dq_lpf[:] = 0.0
+                    self._q_hist.clear()
             except Exception as exc:
                 self._can_error = str(exc) or "CAN 连接失败"
                 raise
@@ -561,6 +630,9 @@ class ReBotRTDaemon:
                 raise RuntimeError("使能时七轴反馈异常，已触发急停")
             self._q_cmd = fb.q_act.copy()
             self._dq_prev_send[:] = 0.0
+            self._dq_lpf[:] = 0.0
+            self._q_hist.clear()
+            self._gripper_direct_target_deg = None
             self._gripper_cmd_deg = fb.gripper_deg
             self._v13_held = ""
             self._osc_q_null_ref = fb.q_act.copy()
@@ -571,6 +643,7 @@ class ReBotRTDaemon:
             self._imp_runaway_accum_s = 0.0
             self._imp_fast_runaway_accum_s = 0.0
             self._imp_last_guard_reason = ""
+            self._calib_vel_spike_ticks = 0
             self.can_monitor.consecutive = 0
             self.dyn.reset_gravity_ramp()
             self.gmo.reset()
@@ -595,6 +668,7 @@ class ReBotRTDaemon:
             if not self.backend.enabled:
                 self._mode = ControlMode.STANDBY_ZERO
                 self._v13_held = ""
+                self._calibration_home_inhibit = False
                 self._set_scope(MotionSafetyScope.NORMAL)
                 return self.get_safety_status()
             fb = None
@@ -611,18 +685,28 @@ class ReBotRTDaemon:
                 isinstance(self.backend, RealB601RSBackend)
                 and self.robot_cfg.calibration_status.gravity_stale
             )
-            locked = bool(self._estop_latched or self.supervisor.latched or gravity_stale)
+            locked = bool(self._estop_latched or self.supervisor.latched)
             if not elevated:
                 do_direct_disable = True
             elif locked:
                 if not confirm_viscous_disable:
                     raise RuntimeError(
-                        "viscous_disable_confirm_required: 机械臂处于抬起状态且存在急停/重力未验证锁定，"
+                        "viscous_disable_confirm_required: 机械臂处于抬起状态且存在急停/M6故障锁定，"
                         "无法自动安全归零；请先人工可靠托住机械臂，再确认执行防摔阻尼失能"
                     )
                 do_direct_disable = True
             else:
-                return self.request_safe_home(disable_on_done=True)
+                try:
+                    return self.request_safe_home(
+                        disable_on_done=True,
+                        max_vel_rad_s=0.30 if gravity_stale else 0.40,
+                    )
+                except RuntimeError as exc:
+                    if not confirm_viscous_disable:
+                        raise RuntimeError(
+                            f"viscous_disable_confirm_required: {exc}；请先人工可靠托住机械臂，再确认执行防摔阻尼失能"
+                        ) from exc
+                    do_direct_disable = True
             if do_direct_disable:
                 self._lease = LeaseInfo(robot_id=self.robot_id)
                 self._v13_held = ""
@@ -631,12 +715,23 @@ class ReBotRTDaemon:
                 self.osc.reset()
                 self.gripper_force.release()
                 self._trim_probe = None
+                if self._wall_brake_probe is not None:
+                    self._wall_brake_probe = None
+                    self._wall_brake_probe_last_result = {
+                        "ok": False,
+                        "active": False,
+                        "done": True,
+                        "aborted": True,
+                        "reason": "motors_disabled",
+                        "phase": "aborted",
+                    }
         if do_direct_disable:
             # Run 500ms drop-proof viscous braking outside _state_lock so evdev E-Stop is never blocked.
             self.backend.disable(force=False)
             with self._state_lock:
                 self._mode = ControlMode.STANDBY_ZERO
                 self._v13_held = ""
+                self._calibration_home_inhibit = False
                 self._set_scope(MotionSafetyScope.NORMAL)
             log_hub_event(
                 "rt_daemon",
@@ -646,38 +741,96 @@ class ReBotRTDaemon:
             )
         return self.get_safety_status()
 
+    def _plan_safe_home_waypoints(self, q_start: np.ndarray, check_wall: bool) -> list[np.ndarray] | None:
+        """Plan direct or multi-segment retreat waypoints from q_start back to zero respecting RightWall."""
+        q0 = np.asarray(q_start, dtype=np.float64).reshape(6)
+        q_zero = np.zeros(6, dtype=np.float64)
+        if not check_wall or self.right_wall.segment_safe(q0, q_zero):
+            return [q_zero]
+        q_min = np.asarray(self.shield.q_min, dtype=np.float64)
+        q_max = np.asarray(self.shield.q_max, dtype=np.float64)
+        q_center = np.clip(np.array([0.0, 0.58, 0.68, 0.15, 0.0, 0.0], dtype=np.float64), q_min, q_max)
+        q_tuck = np.clip(np.array([0.0, 0.42, 0.52, 0.10, 0.0, 0.0], dtype=np.float64), q_min, q_max)
+        q_j1_zero = np.clip(np.array([0.0, q0[1], q0[2], q0[3], q0[4], q0[5]], dtype=np.float64), q_min, q_max)
+        q_j1_left = np.clip(
+            np.array([max(float(q0[0]) + 0.45, 0.25), q0[1], q0[2], q0[3], q0[4], q0[5]], dtype=np.float64),
+            q_min,
+            q_max,
+        )
+        q_left_tuck = np.clip(np.array([0.35, 0.45, 0.55, 0.10, 0.0, 0.0], dtype=np.float64), q_min, q_max)
+        for v in (q_j1_zero, q_center, q_tuck, q_left_tuck):
+            if self.right_wall.segment_safe(q0, v) and self.right_wall.segment_safe(v, q_zero):
+                return [v, q_zero]
+        for v1, v2 in ((q_j1_left, q_center), (q_j1_left, q_tuck), (q_j1_zero, q_center)):
+            if (
+                self.right_wall.segment_safe(q0, v1)
+                and self.right_wall.segment_safe(v1, v2)
+                and self.right_wall.segment_safe(v2, q_zero)
+            ):
+                return [v1, v2, q_zero]
+        return None
+
     def request_safe_home(self, disable_on_done: bool = True, max_vel_rad_s: float = 0.40) -> SafetyStatus:
         with self._state_lock:
             self._v13_held = ""
             if not self.backend.enabled:
                 self._mode = ControlMode.STANDBY_ZERO
+                self._calibration_home_inhibit = False
                 self._set_scope(MotionSafetyScope.NORMAL)
             elif self._estop_latched:
                 raise RuntimeError("Cannot safe-home while E-Stop is latched; clear_estop first")
             else:
                 fb = self.backend.read_feedback()
-                if isinstance(self.backend, RealB601RSBackend) and (
-                        self.robot_cfg.calibration_status.gravity_stale or not fb.can_ok or (self._guarded and not self.right_wall.accepted)):
-                    return self.trigger_estop("homing:反馈或标定未通过，禁止自动归位")
-                if self.supervisor.latched or (self._guarded and not self.right_wall.segment_safe(fb.q_act, np.zeros(6))):
-                    return self.trigger_estop("right_wall_or_m6:归位路径不可用")
+                is_real = isinstance(self.backend, RealB601RSBackend)
+                gravity_stale = bool(is_real and self.robot_cfg.calibration_status.gravity_stale)
+                if is_real and not fb.can_ok:
+                    raise RuntimeError("homing:CAN 反馈异常或过期，禁止自动归位（请先确认总线正常或人工托举后阻尼失能）")
+                if is_real and self._guarded and not self.right_wall.accepted:
+                    raise RuntimeError("homing:右侧边界未完成现场验收，禁止自动归位")
+                if self.supervisor.latched:
+                    raise RuntimeError("right_wall_or_m6:M6 保护未解除，禁止自动归位")
+                check_wall = bool(self._guarded or (is_real and self.right_wall.accepted))
+                waypoints = self._plan_safe_home_waypoints(fb.q_act, check_wall)
+                if waypoints is None:
+                    raise RuntimeError(
+                        "right_wall_or_m6:归位路径未通过右侧边界检查，禁止自动归位（请先人工托举后阻尼失能，或低速向左侧点动撤离）"
+                    )
                 self._home_start_q = fb.q_act.copy()
                 self._home_start_gripper_deg = float(fb.gripper_deg)
-                self._home_target_gripper_deg = fb.gripper_deg if self.tactile_guard.require_verified else 0.0
+                self._home_gripper_blocked = False
+                self._home_target_gripper_deg = (
+                    self.ee_adapter.clamp_command(float(self.robot_cfg.end_effector.closed_deg))
+                    if self.tactile_guard.require_verified
+                    else 0.0
+                )
                 self._q_cmd = fb.q_act.copy()
                 self._gripper_cmd_deg = self._home_start_gripper_deg
-                max_disp = float(np.max(np.abs(self._home_start_q)))
-                vel = max(0.10, min(0.50, float(max_vel_rad_s)))
-                # Smoothstep peak vel is 1.5 * disp / T (cover both arm J1..J6 and gripper J7 -> 0.0 deg)
-                arm_dur = (1.5 * max_disp / vel) if max_disp > 0.02 else 0.0
+                vel = max(0.10, min(0.30 if gravity_stale else 0.50, float(max_vel_rad_s)))
+                # Restore nominal MIT gains so homing never runs on floppy calibration low-Kp.
+                self.gain_sched.set_targets(self._nominal_kp, self._nominal_kd_near, self._nominal_kd_far)
+                # Build smooth multi-segment trajectory (cover arm J1..J6 and gripper J7 -> 0.0 deg)
+                segments: list[tuple[np.ndarray, np.ndarray, float]] = []
+                q_prev_seg = fb.q_act.copy()
+                for q_next in waypoints:
+                    seg_disp = float(np.max(np.abs(q_next - q_prev_seg)))
+                    seg_dur = (max(0.35, 1.5 * seg_disp / vel) if seg_disp > 0.02 else 0.15)
+                    segments.append((q_prev_seg, q_next.copy(), seg_dur))
+                    q_prev_seg = q_next.copy()
+                self._home_segments = segments
+                self._home_seg_idx = 0
                 grip_disp_deg = abs(self._home_start_gripper_deg - self._home_target_gripper_deg)
                 grip_dur = (1.5 * grip_disp_deg / 140.0) if grip_disp_deg > 2.0 else 0.0
+                arm_total_dur = sum(d for _, _, d in segments)
                 self._home_duration_s = (
-                    max(0.6, arm_dur, grip_dur) if (max_disp > 0.02 or grip_disp_deg > 2.0) else 0.15
+                    max(0.6, arm_total_dur, grip_dur)
+                    if (any(float(np.max(np.abs(q2 - q1))) > 0.02 for q1, q2, _ in segments) or grip_disp_deg > 2.0)
+                    else 0.15
                 )
                 self._home_start_t = time.monotonic()
+                self._home_seg_start_t = self._home_start_t
                 self._home_settle_since = 0.0
                 self._home_disable_on_done = bool(disable_on_done)
+                self._calibration_home_inhibit = False
                 if self._trim_probe is not None:
                     self._trim_probe = None
                     self._trim_probe_last_result = {
@@ -687,6 +840,16 @@ class ReBotRTDaemon:
                         "aborted": True,
                         "reason": "safe_home_requested",
                     }
+                if self._wall_brake_probe is not None:
+                    self._wall_brake_probe = None
+                    self._wall_brake_probe_last_result = {
+                        "ok": False,
+                        "active": False,
+                        "done": True,
+                        "aborted": True,
+                        "reason": "safe_home_requested",
+                        "phase": "aborted",
+                    }
                 self._lease = LeaseInfo(robot_id=self.robot_id)
                 self.tcp_pivot.reset()
                 self.gripper_force.release()
@@ -695,12 +858,13 @@ class ReBotRTDaemon:
             "rt_daemon",
             "safe_home_requested",
             level="INFO",
-            summary=f"Safe home requested (disable_on_done={disable_on_done}, mode={self._mode.name})",
+            summary=f"Safe home requested (disable_on_done={disable_on_done}, mode={self._mode.name}, segments={len(self._home_segments)})",
             data={
                 "disable_on_done": disable_on_done,
                 "max_vel_rad_s": max_vel_rad_s,
                 "start_gripper_deg": round(self._home_start_gripper_deg, 1),
                 "duration_s": round(self._home_duration_s, 2),
+                "segments": len(self._home_segments),
             },
         )
         return self.get_safety_status()
@@ -720,24 +884,61 @@ class ReBotRTDaemon:
             except KeyError:
                 pass  # legacy simulation assets
 
+    def _update_motion_filter(self, fb: Any, dt_s: float, now_mono: float) -> None:
+        if not (np.isfinite(fb.q_act).all() and np.isfinite(fb.dq_act).all()):
+            return
+        alpha = min(1.0, max(0.03, float(dt_s) / 0.08))
+        self._dq_lpf = (1.0 - alpha) * self._dq_lpf + alpha * fb.dq_act
+        self._q_hist.append((now_mono, fb.q_act.copy()))
+        cutoff = now_mono - 0.20
+        while len(self._q_hist) > 1 and self._q_hist[0][0] < cutoff:
+            self._q_hist.popleft()
+
+    def _has_motion_window(self) -> bool:
+        return len(self._q_hist) >= 3 and (self._q_hist[-1][0] - self._q_hist[0][0]) >= 0.05
+
+    def _is_motionless(
+        self,
+        fb: Any,
+        *,
+        max_disp_rad: float = 0.005,
+        max_dq_lpf: float = 0.08,
+        max_dq_raw: float = 0.30,
+    ) -> bool:
+        if not (np.isfinite(fb.q_act).all() and np.isfinite(fb.dq_act).all()):
+            return False
+        if float(np.max(np.abs(fb.dq_act))) > max_dq_raw:
+            return False
+        if self._has_motion_window():
+            disp = float(np.max(np.abs(fb.q_act - self._q_hist[0][1])))
+            return disp <= max_disp_rad and float(np.max(np.abs(self._dq_lpf))) <= max_dq_lpf
+        return float(np.max(np.abs(fb.dq_act))) <= 0.06
+
+    def _wall_dq_for_predict(self, fb: Any) -> np.ndarray:
+        if self._has_motion_window():
+            # Preserve instant single-tick E-Stop protection for real fast motion (>0.25 rad/s)
+            # while filtering zero-mean RS stationary encoder velocity jitter (0.03-0.22 rad/s).
+            return np.where(np.abs(fb.dq_act) > 0.25, fb.dq_act, self._dq_lpf)
+        return fb.dq_act
+
     def _begin_scope(self, scope):
-        if self._mode == ControlMode.SAFE_HOMING or self._trim_probe is not None:
+        if self._mode == ControlMode.SAFE_HOMING or self._trim_probe is not None or self._wall_brake_probe is not None:
             raise RuntimeError("运动尚未结束")
         if self._guarded and scope == MotionSafetyScope.NORMAL:
             fb = self.backend.read_feedback()
-            if self._lease.lease_id or np.max(np.abs(fb.dq_act)) > .03:
+            if self._lease.lease_id or not self._is_motionless(fb):
                 raise RuntimeError("受保护任务尚未停止")
         if scope != MotionSafetyScope.NORMAL:
             if isinstance(self.backend, RealB601RSBackend) and not self.right_wall.check_acceptance(self.robot_cfg):
-                raise RuntimeError("右侧 340 mm 边界尚未完成现场验收")
+                raise RuntimeError(f"right_wall: {self.right_wall.acceptance_reason}。请到电机与总线核对现场验收")
             fb = self.backend.read_feedback()
             if (not fb.can_ok or not np.isfinite(fb.dq_act).all() or
-                    self.right_wall.predict(fb.q_act, fb.dq_act, fb.q_act, np.zeros(6), .005)[2]
+                    self.right_wall.predict(fb.q_act, self._wall_dq_for_predict(fb), fb.q_act, np.zeros(6), .005)[2]
                     <= self.right_wall.margin):
                 raise RuntimeError("right_wall: 起点或预计停止位置不安全")
         self._set_scope(scope)
 
-    def acquire_lease(self, holder: str, mode: ControlMode, scope=None) -> LeaseInfo:
+    def acquire_lease(self, holder: str, mode: ControlMode, scope=None, expected_safety_epoch=None) -> LeaseInfo:
         allowed_modes = {
             ControlMode.TRAJ_TRACK,
             ControlMode.GMO_OSC,
@@ -751,6 +952,8 @@ class ReBotRTDaemon:
         if mode not in allowed_modes:
             raise ValueError(f"Mode {mode.name} cannot be acquired as a motion lease")
         with self._state_lock:
+            if expected_safety_epoch is not None and expected_safety_epoch != self._safety_fault_epoch:
+                raise RuntimeError("标定期间保护状态已变化，禁止续跑")
             if self._estop_latched or self.supervisor.latched:
                 raise RuntimeError("Cannot acquire lease while safety fault or E-Stop is latched")
             if not self.backend.enabled:
@@ -759,11 +962,26 @@ class ReBotRTDaemon:
                 if (mode, holder) not in {(ControlMode.TRAJ_TRACK, "auto_gravity_sysid"),
                                          (ControlMode.TRAJ_TRACK, "auto_gravity_sysid_probe"),
                                          (ControlMode.TRAJ_TRACK, "gravity_comp_test"),
-                                         (ControlMode.FREE_TEACH, "gravity_comp_test")}:
-                    raise RuntimeError("当前装配重力补偿待复核，仅允许受保护的重力验证")
+                                         (ControlMode.FREE_TEACH, "gravity_comp_test"),
+                                         (ControlMode.TRAJ_TRACK, "teleop_jog"),
+                                         (ControlMode.TRAJ_TRACK, "move_ready"),
+                                         (ControlMode.TRAJ_TRACK, "teleop_ready")}:
+                    raise RuntimeError("当前装配重力补偿待复核，仅允许受保护的重力验证或低速点动撤回")
             if self._lease.lease_id and self._lease.holder != holder:
                 raise RuntimeError(f"Lease currently held by '{self._lease.holder}'")
-            self._begin_scope(motion_scope(holder, scope))
+            if self._lease.lease_id and motion_scope(holder, scope) == MotionSafetyScope.CALIBRATION:
+                raise RuntimeError("标定运动租约已被占用，请等待当前运动结束")
+            req_scope = motion_scope(holder, scope)
+            if (
+                isinstance(self.backend, RealB601RSBackend)
+                and self.robot_cfg.calibration_status.gravity_stale
+                and holder in ("teleop_jog", "move_ready", "teleop_ready")
+                and self.right_wall.accepted
+            ):
+                req_scope = MotionSafetyScope.CALIBRATION
+            self._begin_scope(req_scope)
+            if mode != ControlMode.FREE_TEACH:
+                self._gripper_direct_target_deg = None
             if mode == ControlMode.TELEOP_STREAM:
                 self.teleop_guard.reset()
             now_ns = time.monotonic_ns()
@@ -783,6 +1001,7 @@ class ReBotRTDaemon:
             self._ft_fast_runaway_accum_s = 0.0
             self._imp_runaway_accum_s = 0.0
             self._imp_fast_runaway_accum_s = 0.0
+            self._calib_vel_spike_ticks = 0
             if self._trim_probe is not None:
                 self._trim_probe = None
                 self._trim_probe_last_result = {
@@ -791,6 +1010,16 @@ class ReBotRTDaemon:
                     "done": True,
                     "aborted": True,
                     "reason": f"lease_acquired:{holder}",
+                }
+            if self._wall_brake_probe is not None:
+                self._wall_brake_probe = None
+                self._wall_brake_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": f"lease_acquired:{holder}",
+                    "phase": "aborted",
                 }
             if mode == ControlMode.FREE_TEACH:
                 self._ft_last_guard_reason = ""
@@ -849,6 +1078,7 @@ class ReBotRTDaemon:
                 self._ft_fast_runaway_accum_s = 0.0
                 self._imp_runaway_accum_s = 0.0
                 self._imp_fast_runaway_accum_s = 0.0
+                self._calib_vel_spike_ticks = 0
                 self.cart_imp.reset()
                 self._reset_imp_perf_peaks()
                 self.tcp_pivot.reset()
@@ -865,6 +1095,16 @@ class ReBotRTDaemon:
                 np.asarray(kd_far, dtype=np.float64),
             )
 
+    def get_calibration_runtime(self):
+        from rebot_contracts.gravity_commissioning import GRAVITY_RUNTIME_FIELDS
+        with self._state_lock:
+            cfg = self.robot_cfg.mit_v15.model_dump(mode="json")
+            return {"ok": True, "gravity": {k: cfg[k] for k in GRAVITY_RUNTIME_FIELDS},
+                    "gravity_stale": self.robot_cfg.calibration_status.gravity_stale,
+                    "gravity_verified_digest": self.robot_cfg.calibration_status.gravity_verified_digest,
+                    "kp": self.gain_sched.kp_target.tolist(), "kd_near": self.gain_sched.kd_near.tolist(),
+                    "kd_far": self.gain_sched.kd_far.tolist()}
+
     def start_gravity_trim_probe(
         self,
         q_target: list[float],
@@ -878,6 +1118,7 @@ class ReBotRTDaemon:
         max_dev_rad: float = 0.09,
         kp_probe: list[float] | None = None,
         kd_probe: list[float] | None = None,
+        expected_safety_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Start a non-blocking 200 Hz monotonic constant-velocity PI gravity probe in HOLD_GRAVITY."""
         qt = np.asarray(q_target, dtype=np.float64).reshape(-1)
@@ -908,12 +1149,16 @@ class ReBotRTDaemon:
         )
 
         with self._state_lock:
+            if expected_safety_epoch is not None and expected_safety_epoch != self._safety_fault_epoch:
+                return {"ok": False, "error": "safety_epoch_changed"}
             if self._estop_latched or self.supervisor.latched:
                 return {"ok": False, "error": "safety_fault_latched"}
             if self._bus_released or not self.backend.enabled:
                 return {"ok": False, "error": "motors_not_enabled"}
             if self._mode != ControlMode.HOLD_GRAVITY or self._lease.lease_id:
                 return {"ok": False, "error": f"invalid_mode_{self._mode.name}"}
+            if self._wall_brake_probe is not None:
+                return {"ok": False, "error": "wall_brake_probe_active"}
             fb = self.backend.read_feedback()
             init_disp = float(np.max(np.abs(fb.q_act - qt)))
             if init_disp > 0.18:
@@ -925,10 +1170,16 @@ class ReBotRTDaemon:
             q_start = fb.q_act.copy()
             q_end = qt.copy()
             q_end[1:5] = np.clip(qt[1:5] + sgn * overshoot, q_min[1:5] + 0.05, q_max[1:5] - 0.05)
+            prev_scope = self._motion_scope
             self._begin_scope(MotionSafetyScope.CALIBRATION)
             if not self.right_wall.segment_safe(q_start, q_end):
-                self._set_scope(MotionSafetyScope.NORMAL)
+                self._set_scope(prev_scope)
                 return {"ok": False, "error": "right_wall:trim_probe"}
+            if isinstance(self.backend, RealB601RSBackend):
+                preview = self.right_wall.preview_calibration_segment(q_start, q_end, float(np.clip(creep_speed_rad_s, .02, .14)))
+                if not preview["ok"]:
+                    self._set_scope(prev_scope)
+                    return {"ok": False, "error": "right_wall_stop", "stop_preview": preview}
             total_span = max(
                 float(np.max(np.abs(q_end[1:5] - q_start[1:5]))),
                 float(np.max(np.abs(q_end - q_start))),
@@ -1016,6 +1267,233 @@ class ReBotRTDaemon:
                     "q_target_rad": [round(float(v), 5) for v in probe["q_target"]],
                 }
             return dict(self._trim_probe_last_result)
+
+    def start_right_wall_brake_probe(
+        self,
+        stroke_rad: float = 0.24,
+        speed_rad_s: float = 0.45,
+    ) -> dict[str, Any]:
+        """Run a short, strictly away-from-wall J1 acceleration and damped brake measurement."""
+        with self._state_lock:
+            if self._estop_latched or self.supervisor.latched:
+                return {"ok": False, "error": "急停或安全故障锁存中，无法启动制动自测"}
+            if self._bus_released or not self.backend.enabled:
+                return {"ok": False, "error": "请先使能电机后再开始制动自测"}
+            if self._assembly_busy:
+                return {"ok": False, "error": "装配更新进行中，请稍后重试"}
+            if (
+                self._mode != ControlMode.HOLD_GRAVITY
+                or self._lease.lease_id
+                or self._trim_probe is not None
+                or self._wall_brake_probe is not None
+            ):
+                return {"ok": False, "error": f"当前控制状态不可启动自测（{self._mode.name}）"}
+            if isinstance(self.backend, RealB601RSBackend) and (
+                self._can_error or not self.backend.can_feedback_fresh or len(self.backend.feedback_ids) != 7
+            ):
+                return {"ok": False, "error": "请先确认 CAN 和七轴反馈正常"}
+            fb = self.backend.read_feedback()
+            if not fb.can_ok or not np.isfinite(fb.q_act).all() or not np.isfinite(fb.dq_act).all():
+                return {"ok": False, "error": "关节反馈不完整或异常"}
+            if not self._is_motionless(fb, max_disp_rad=0.006, max_dq_lpf=0.06, max_dq_raw=0.30):
+                return {"ok": False, "error": "请等待机械臂完全静止后再开始自测"}
+            stroke = float(np.clip(stroke_rad, 0.14, 0.26))
+            v_target = float(np.clip(speed_rad_s, 0.25, 0.55))
+            direction, _, hint = self.right_wall.choose_safe_j1_brake_direction(
+                fb.q_act,
+                self.shield.q_min,
+                self.shield.q_max,
+                stroke_rad=stroke,
+            )
+            if direction == 0:
+                return {"ok": False, "error": hint}
+            now_m = time.monotonic()
+            start_clear = float(self.right_wall.clearances(fb.q_act).min())
+            self._q_cmd = fb.q_act.copy()
+            self._dq_prev_send[:] = 0.0
+            self._wall_brake_probe = {
+                "q_start": fb.q_act.copy(),
+                "q_des": fb.q_act.copy(),
+                "q_brake_anchor": None,
+                "direction": int(direction),
+                "v_target": v_target,
+                "accel_cmd": 1.6,
+                "accel_stroke_rad": min(stroke * 0.62, 0.16),
+                "max_stroke_rad": stroke + 0.08,
+                "start_clearance_m": start_clear,
+                "min_clearance_m": start_clear,
+                "phase": "accel",
+                "start_mono": now_m,
+                "phase_start_mono": now_m,
+                "last_poll_mono": now_m,
+                "brake_cmd_mono": None,
+                "dt_samples": [],
+                "can_age_samples": [],
+                "accel_tail": [],
+                "brake_trace": [],
+                "stopped_ticks": 0,
+            }
+            self._wall_brake_probe_last_result = {
+                "ok": True,
+                "active": True,
+                "done": False,
+                "aborted": False,
+                "reason": "running",
+                "phase": "accel",
+                "direction": int(direction),
+                "stroke_deg": 0.0,
+                "min_clearance_mm": round(start_clear * 1000.0, 1),
+                "signature": self.right_wall.signature,
+            }
+            return dict(self._wall_brake_probe_last_result)
+
+    def get_right_wall_brake_probe(self) -> dict[str, Any]:
+        """Return live progress or final result of the right-wall J1 brake probe."""
+        with self._state_lock:
+            probe = self._wall_brake_probe
+            if probe is not None:
+                probe["last_poll_mono"] = time.monotonic()
+                fb = self.backend.read_feedback()
+                stroke_deg = abs(float(fb.q_act[0] - probe["q_start"][0])) * 180.0 / math.pi
+                return {
+                    "ok": True,
+                    "active": True,
+                    "done": False,
+                    "aborted": False,
+                    "reason": "running",
+                    "phase": str(probe["phase"]),
+                    "direction": int(probe["direction"]),
+                    "stroke_deg": round(stroke_deg, 1),
+                    "min_clearance_mm": round(float(probe["min_clearance_m"]) * 1000.0, 1),
+                    "signature": self.right_wall.signature,
+                }
+            return dict(self._wall_brake_probe_last_result)
+
+    def stop_right_wall_brake_probe(self, reason: str = "stopped_by_caller") -> dict[str, Any]:
+        """Abort any active right-wall brake probe and hold current position."""
+        with self._state_lock:
+            probe = self._wall_brake_probe
+            if probe is not None:
+                fb = self.backend.read_feedback()
+                self._q_cmd = fb.q_act.copy()
+                self._dq_prev_send[:] = 0.0
+                self._wall_brake_probe = None
+                self._wall_brake_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": str(reason),
+                    "phase": "aborted",
+                    "direction": int(probe["direction"]),
+                    "min_clearance_mm": round(float(probe["min_clearance_m"]) * 1000.0, 1),
+                    "signature": self.right_wall.signature,
+                }
+            return dict(self._wall_brake_probe_last_result)
+
+    def _finalize_wall_brake_probe(self, probe: dict[str, Any], fb: Any, kp: np.ndarray, kd: np.ndarray) -> None:
+        """Compute conservative latency and loaded deceleration bounds from probe telemetry."""
+        self._q_cmd = fb.q_act.copy()
+        self._dq_prev_send[:] = 0.0
+        self.gain_sched.sync_current(kp, kd)
+        self._wall_brake_probe = None
+        trace: list[tuple[float, float, float]] = list(probe["brake_trace"])
+        tail: list[tuple[float, float, float]] = list(probe["accel_tail"])
+        stroke_deg = abs(float(fb.q_act[0] - probe["q_start"][0])) * 180.0 / math.pi
+        min_clear_mm = round(float(probe["min_clearance_m"]) * 1000.0, 1)
+        common = {
+            "direction": int(probe["direction"]),
+            "stroke_deg": round(stroke_deg, 1),
+            "min_clearance_mm": min_clear_mm,
+            "signature": self.right_wall.signature,
+        }
+        if len(trace) < 2:
+            self._wall_brake_probe_last_result = {
+                "ok": False,
+                "active": False,
+                "done": True,
+                "aborted": True,
+                "reason": "制动采样不足，请重试自测",
+                "phase": "aborted",
+                **common,
+            }
+            return
+        brake_mono = float(probe["brake_cmd_mono"])
+        candidates: list[tuple[float, float, float]] = [
+            (max(0.0, t_abs - brake_mono), q0, abs(dq0)) for (t_abs, q0, dq0) in tail
+        ]
+        for t_rel, q0, dq0 in trace:
+            if t_rel <= 0.060:
+                candidates.append((float(t_rel), float(q0), abs(float(dq0))))
+        if not candidates:
+            candidates.append((float(trace[0][0]), float(trace[0][1]), abs(float(trace[0][2]))))
+        t_peak, q_peak, v0 = max(candidates, key=lambda item: item[2])
+        if v0 < 0.15:
+            self._wall_brake_probe_last_result = {
+                "ok": False,
+                "active": False,
+                "done": True,
+                "aborted": True,
+                "reason": "速度未达到有效测速阈值，请确认机械臂未受阻后重试",
+                "phase": "aborted",
+                **common,
+            }
+            return
+        max_dt = max(probe["dt_samples"]) if probe["dt_samples"] else 0.005
+        max_can_age = max(probe["can_age_samples"]) if probe["can_age_samples"] else max_dt
+        onset_thresh = 0.90 * v0
+        t_onset = float(trace[-1][0])
+        for i, (t_rel, _, dq0) in enumerate(trace):
+            if abs(dq0) <= onset_thresh:
+                if i + 1 >= len(trace) or abs(trace[i + 1][2]) <= onset_thresh:
+                    t_onset = float(t_rel)
+                    break
+        t_onset = max(t_onset, max_dt)
+        measured_latency_s = max(t_onset, 2.0 * max_dt + max_can_age)
+        recommended_latency_s = round(float(np.clip(max(measured_latency_s * 1.5 + 0.020, 0.045), 0.035, 0.500)), 3)
+        stop_point = trace[-1]
+        for t_rel, q0, dq0 in trace:
+            if t_rel >= t_peak and abs(dq0) <= 0.04:
+                stop_point = (t_rel, q0, dq0)
+                break
+        t_stop, q_stop, _ = stop_point
+        delta_t = max(float(t_stop) - float(t_peak), 0.020)
+        delta_theta = abs(float(q_stop) - float(q_peak))
+        a_time = v0 / delta_t
+        if delta_theta >= 0.004:
+            a_dist = (v0 * v0) / (2.0 * delta_theta)
+            measured_decel = min(a_time, a_dist)
+        else:
+            measured_decel = a_time
+        if not np.isfinite(measured_decel) or measured_decel < 0.30:
+            self._wall_brake_probe_last_result = {
+                "ok": False,
+                "active": False,
+                "done": True,
+                "aborted": True,
+                "reason": "实测减速度偏低或数据异常，请检查电机状态后重试",
+                "phase": "aborted",
+                **common,
+            }
+            return
+        recommended_min_decel = round(float(np.clip(measured_decel * 0.70, 0.40, 3.50)), 2)
+        self._wall_brake_probe_last_result = {
+            "ok": True,
+            "active": False,
+            "done": True,
+            "aborted": False,
+            "reason": "ok",
+            "phase": "done",
+            "v_peak_rad_s": round(float(v0), 3),
+            "stop_time_ms": round(float(delta_t) * 1000.0, 1),
+            "stop_dist_deg": round(float(delta_theta) * 180.0 / math.pi, 2),
+            "max_loop_dt_ms": round(float(max_dt) * 1000.0, 1),
+            "measured_latency_ms": round(float(measured_latency_s) * 1000.0, 1),
+            "measured_decel_rad_s2": round(float(measured_decel), 2),
+            "recommended_latency_s": recommended_latency_s,
+            "recommended_min_decel_rad_s2": recommended_min_decel,
+            **common,
+        }
 
     def set_cbf_config(
         self,
@@ -1164,6 +1642,7 @@ class ReBotRTDaemon:
         self._pivot_perf_dq_max_rad_s = 0.0
         self._pivot_perf_tau_max_nm = 0.0
         self._pivot_perf_sat_ticks = 0
+        self._calib_vel_spike_ticks = 0
 
     def set_tcp_pivot_config(
         self,
@@ -1302,6 +1781,7 @@ class ReBotRTDaemon:
                     raise RuntimeError("夹爪行程变更必须先失能，再重新验收")
                 self.right_wall.accepted = False
                 self.right_wall.asset_pair_ok = False
+                self.right_wall.acceptance_reason = "夹爪行程改变，请重新加载装配并验收"
                 self._wall_status = (None, "", None, "行程变更，请重新加载装配并验收")
             self.robot_cfg.end_effector.closed_deg = c_deg
             self.robot_cfg.end_effector.open_deg = o_deg
@@ -1364,6 +1844,31 @@ class ReBotRTDaemon:
             self.gripper_force.release()
             return {"ok": True, "state": self.gripper_force.state}
 
+    def set_gripper_target(self, target_deg: float) -> dict[str, Any]:
+        """Smoothly ramp J7 gripper target in FREE_TEACH or HOLD_GRAVITY without dropping the active lease."""
+        val = float(target_deg)
+        if not math.isfinite(val):
+            raise ValueError(f"invalid_gripper_target:{target_deg}")
+        with self._state_lock:
+            if self._estop_latched or self.supervisor.latched:
+                raise RuntimeError("estop_or_m6_latched")
+            if self._bus_released or not self.backend.enabled:
+                raise RuntimeError("motors_disabled")
+            if self._mode not in (ControlMode.FREE_TEACH, ControlMode.HOLD_GRAVITY):
+                raise RuntimeError(f"gripper_target_unsupported_in_{self._mode.name}")
+            clamped = float(self.ee_adapter.clamp_command(val))
+            if self.tactile_guard.require_verified and clamped < self._gripper_cmd_deg - 0.5:
+                raise RuntimeError("v13_tactile_guard_requires_closed_loop_grasp")
+            if self.gripper_force.is_active:
+                self.gripper_force.release()
+            self._gripper_direct_target_deg = clamped
+            cur_deg = float(self._gripper_cmd_deg)
+        return {
+            "ok": True,
+            "target_deg": round(clamped, 2),
+            "current_deg": round(cur_deg, 2),
+        }
+
     def get_motor_telemetry_snapshot(self) -> dict[str, Any]:
         """Read-only per-joint telemetry snapshot served by L0 so MotorStudio never opens a competing CAN0 handle."""
         with self._state_lock:
@@ -1397,6 +1902,21 @@ class ReBotRTDaemon:
                 "m6_reason": self.supervisor.reason,
                 "estop_latched": bool(self._estop_latched),
             }
+
+    def commission_right_wall(self, record: dict) -> SafetyStatus:
+        """The RT service owns both the current assembly identity and enable interlock."""
+        with self._state_lock:
+            if not isinstance(self.backend, RealB601RSBackend):
+                raise RuntimeError("仿真不能签署真机验收记录")
+            if (self.backend.enabled or self._lease.lease_id or self._assembly_busy or self._bus_released
+                    or self._guarded or self._stop_evt.is_set() or self._wall_brake_probe is not None):
+                raise RuntimeError("请结束控制和总线维护，确认电机已失能后再验收")
+            if self._estop_latched or self._estop_event.is_set() or self.supervisor.latched:
+                raise RuntimeError("急停或安全故障锁存中，禁止提交验收")
+            if self._can_error or not self.backend.can_feedback_fresh or len(self.backend.feedback_ids) != 7:
+                raise RuntimeError("请先确认 CAN 和七轴反馈正常")
+            self.right_wall.save_acceptance(self.robot_cfg, record)
+            return self.get_safety_status()
 
     def assembly_update(self, action: str, profile: HardwareProfile | None = None) -> dict[str, Any]:
         """Hold the enable interlock through model publication, sensor restart and rollback."""
@@ -1503,6 +2023,8 @@ class ReBotRTDaemon:
         gravity_static_base_offset_nm: list[float] | None = None,
         gravity_static_base_hash: str | None = None,
         gravity_stale: bool | None = None,
+        gravity_verified_digest: str | None = None,
+        expected_safety_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Hot-reload per-joint gravity feedforward scaling, bounded bias, payload delta, and static_base_v2 into live 200 Hz RT control."""
         if not isinstance(gravity_ff_scale, (list, tuple)) or len(gravity_ff_scale) < 6:
@@ -1577,6 +2099,8 @@ class ReBotRTDaemon:
             ]
 
         with self._state_lock:
+            if expected_safety_epoch is not None and expected_safety_epoch != self._safety_fault_epoch:
+                raise RuntimeError("标定期间保护状态已变化，禁止加载候选参数")
             if clamped_sdelta is not None:
                 self.robot_cfg.mit_v15.gravity_static_delta = list(clamped_sdelta)
                 self.robot_cfg.mit_v15.gravity_static_delta_hash = (
@@ -1616,11 +2140,21 @@ class ReBotRTDaemon:
             if gravity_stale is not None:
                 if is_real and not bool(gravity_stale):
                     expected_digest = gravity_digest(self.right_wall.signature, self.robot_cfg.mit_v15)
-                    if self.robot_cfg.calibration_status.gravity_verified_digest != expected_digest:
+                    cand_digest = (
+                        str(gravity_verified_digest)
+                        if gravity_verified_digest is not None and str(gravity_verified_digest)
+                        else self.robot_cfg.calibration_status.gravity_verified_digest
+                    )
+                    if cand_digest != expected_digest:
                         raise RuntimeError("真机重力参数未通过悬停验证摘要校验，禁止标记为已验证")
+                    self.robot_cfg.calibration_status.gravity_verified_digest = expected_digest
+                elif bool(gravity_stale) and gravity_verified_digest == "":
+                    self.robot_cfg.calibration_status.gravity_verified_digest = ""
                 self.robot_cfg.calibration_status.gravity_stale = bool(gravity_stale)
             elif is_real:
                 expected_digest = gravity_digest(self.right_wall.signature, self.robot_cfg.mit_v15)
+                if gravity_verified_digest is not None and str(gravity_verified_digest) == expected_digest:
+                    self.robot_cfg.calibration_status.gravity_verified_digest = expected_digest
                 if self.robot_cfg.calibration_status.gravity_verified_digest != expected_digest:
                     self.robot_cfg.calibration_status.gravity_stale = True
             cur_stale = bool(self.robot_cfg.calibration_status.gravity_stale)
@@ -1697,11 +2231,23 @@ class ReBotRTDaemon:
                 is_real = isinstance(self.backend, RealB601RSBackend)
                 if is_real and not bool(kwargs["gravity_stale"]):
                     expected_digest = gravity_digest(self.right_wall.signature, self.robot_cfg.mit_v15)
-                    if self.robot_cfg.calibration_status.gravity_verified_digest != expected_digest:
+                    incoming_digest = kwargs.get("gravity_verified_digest")
+                    cand_digest = (
+                        str(incoming_digest)
+                        if incoming_digest is not None and str(incoming_digest)
+                        else self.robot_cfg.calibration_status.gravity_verified_digest
+                    )
+                    if cand_digest != expected_digest:
                         raise RuntimeError("真机动力学参数未通过验证摘要校验，禁止标记为已验证")
+                    self.robot_cfg.calibration_status.gravity_verified_digest = expected_digest
+                elif bool(kwargs["gravity_stale"]) and kwargs.get("gravity_verified_digest") == "":
+                    self.robot_cfg.calibration_status.gravity_verified_digest = ""
                 self.robot_cfg.calibration_status.gravity_stale = bool(kwargs["gravity_stale"])
             elif isinstance(self.backend, RealB601RSBackend) and any(k.startswith("gravity_") for k in updates):
                 expected_digest = gravity_digest(self.right_wall.signature, self.robot_cfg.mit_v15)
+                incoming_digest = kwargs.get("gravity_verified_digest")
+                if incoming_digest is not None and str(incoming_digest) == expected_digest:
+                    self.robot_cfg.calibration_status.gravity_verified_digest = expected_digest
                 if self.robot_cfg.calibration_status.gravity_verified_digest != expected_digest:
                     self.robot_cfg.calibration_status.gravity_stale = True
             self.dyn.sync_runtime_dynamics_config(self.robot_cfg.mit_v15)
@@ -1752,13 +2298,18 @@ class ReBotRTDaemon:
                 motion_safety_scope=self._motion_scope.value,
                 right_clearance_m=self._wall_status[0], limiting_link=self._wall_status[1],
                 predicted_clearance_m=self._wall_status[2], right_guard_reason=self._wall_status[3],
+                right_guard_details=dict(self._wall_fault_details),
                 right_wall_signature=self.right_wall.signature,
                 gravity_stale=self.robot_cfg.calibration_status.gravity_stale,
                 right_wall_verified=self.right_wall.accepted or not isinstance(self.backend, RealB601RSBackend),
+                right_wall_reason=self.right_wall.acceptance_reason if isinstance(self.backend, RealB601RSBackend) else "",
+                right_wall_measurements=({"margin_m": self.right_wall.margin, "latency_s": self.right_wall.delay,
+                                          "min_decel_rad_s2": self.right_wall.decel} if self.right_wall.accepted else None),
                 active_mode=self._mode,
                 motors_enabled=self.backend.enabled,
                 estop_latched=self._estop_latched,
                 estop_source=self._estop_source,
+                safety_fault_epoch=self._safety_fault_epoch,
                 m6_fault_latched=self.supervisor.latched,
                 m6_reason=self.supervisor.reason,
                 watchdog_tripped=self._watchdog_tripped,
@@ -1783,10 +2334,16 @@ class ReBotRTDaemon:
             return "invalid_joint_command"
         if not self._guarded:
             if isinstance(self.backend, RealB601RSBackend) and self.backend.enabled and not fb.can_ok:
+                if not self._estop_latched:
+                    self._wall_fault_details = {"reason": "CAN 反馈异常或过期",
+                        "feedback_ids": list(self.backend.feedback_ids),
+                        "hardware_faults": dict(getattr(fb, "extra", {}).get("hardware_faults", {}))}
                 return "CAN 反馈异常或过期"
             return ""
         try:
-            current, link, predicted, risk = self.right_wall.predict(fb.q_act, fb.dq_act, q, dq, dt)
+            current, link, predicted, risk = self.right_wall.predict(
+                fb.q_act, self._wall_dq_for_predict(fb), q, dq, dt
+            )
         except (ValueError, FloatingPointError):
             self._wall_status = (None, "", None, "无效关节反馈")
             return "invalid_joint_state"
@@ -1803,8 +2360,36 @@ class ReBotRTDaemon:
                 return "missing_feedback"
         if predicted <= self.right_wall.margin:
             fault = f"right_wall:{risk}"
+        elif (not fault and isinstance(self.backend, RealB601RSBackend)
+              and self._lease.holder in ("auto_gravity_sysid", "auto_gravity_sysid_probe", "gravity_comp_test")
+              and self._mode == ControlMode.TRAJ_TRACK):
+            # Physical right-wall stop prediction (40 mm) and M6 stay 100% strict above.
+            # Here we only trip on true runaway motion, not low-Kp wrist stick-slip (0.48-0.55 rad/s).
+            vel_lim = 1.20
+            dq_peak = float(np.max(np.abs(fb.dq_act)))
+            if dq_peak > vel_lim:
+                if dq_peak > 1.50 or not self._has_motion_window():
+                    fault = "calibration_velocity_spike"
+                else:
+                    self._calib_vel_spike_ticks += 1
+                    if self._calib_vel_spike_ticks >= 2:
+                        fault = "calibration_velocity_spike"
+            else:
+                self._calib_vel_spike_ticks = 0
+            if not fault and float(np.max(np.abs(q - fb.q_act))) > 0.30:
+                fault = "calibration_tracking_error"
+        else:
+            self._calib_vel_spike_ticks = 0
         self._wall_status = (current, link, predicted, fault or
                              (self._estop_source if self._estop_latched else ""))
+        if fault and not self._estop_latched:
+            self._wall_fault_details = {
+                "reason": fault, "current_clearance_m": current, "predicted_clearance_m": predicted,
+                "limiting_link": risk, "margin_m": self.right_wall.margin,
+                "latency_s": self.right_wall.delay, "min_decel_rad_s2": self.right_wall.decel,
+                "q_actual_rad": fb.q_act.tolist(), "q_target_rad": q.tolist(),
+                "velocity_rad_s": fb.dq_act.tolist(), "desired_velocity_rad_s": dq.tolist(),
+            }
         return fault
 
     def _record_motion(self, fb, q, dq, tau, mode, reason):
@@ -1858,10 +2443,37 @@ class ReBotRTDaemon:
 
         if bus_released:
             self._wall_status = (None, "", None, self._can_error or "总线维护中，无有效反馈")
+            if (self.backend.enabled and (self._motion_scope == MotionSafetyScope.CALIBRATION
+                                          or self._calibration_home_inhibit)
+                    and not self._estop_latched):
+                self.trigger_estop("calibration_can_unavailable")
             # While bus is explicitly yielded to MotorStudio/AutoTuner (motors disabled), publish cached state
             return
 
         fb = self.backend.read_feedback()
+        if isinstance(self.backend, RealB601RSBackend):
+            with self._state_lock:
+                window = self._reset_feedback_window
+                sample_time = self.backend.feedback_sample_time
+                feedback_now = time.monotonic()
+                max_gap = .05 if self.backend.enabled else 1.0
+                if (not fb.can_ok or not self.backend.can_feedback_fresh
+                        or not self._safety_fault_epoch * 1e-9 <= sample_time <= feedback_now
+                        or sample_time <= 0 or feedback_now - sample_time > max_gap
+                        or not all(np.isfinite(x).all() for x in (fb.q_act, fb.dq_act, fb.tau_act, fb.gripper_deg))):
+                    window.clear()
+                elif not window or sample_time > window[-1][0]:
+                    if window and sample_time - window[-1][0] > max_gap:
+                        window.clear()
+                    positions = np.r_[fb.q_act, np.deg2rad(fb.gripper_deg)]
+                    window.append((sample_time, positions))
+                    while len(window) > 1 and sample_time - window[1][0] >= .20:
+                        window.popleft()
+                    if float(np.max(np.abs(positions - window[0][1]))) > .005:
+                        window.clear()
+                        window.append((sample_time, positions))
+                elif sample_time < window[-1][0]:
+                    window.clear()
         if not all(np.isfinite(x).all() for x in (fb.q_act, fb.dq_act, fb.tau_act, fb.gripper_deg)):
             self._wall_status = (None, "", None, "无效关节反馈")
             if enabled:
@@ -1879,6 +2491,7 @@ class ReBotRTDaemon:
             return
         tcp_pos, tcp_rot, J = self.dyn.fk_and_jacobian(fb.q_act)
         reach_r = float(math.hypot(float(tcp_pos[0]), float(tcp_pos[1])))
+        self._update_motion_filter(fb, dt_s, now_mono)
 
         # Disabled / STANDBY_ZERO: do NOT poison GMO or latch M6 on manual arm movement; publish passive state only
         if not enabled or mode == ControlMode.STANDBY_ZERO:
@@ -1928,6 +2541,8 @@ class ReBotRTDaemon:
         if verdict.latched and not self._m6_logged_latched:
             self._m6_logged_latched = True
             with self._state_lock:
+                self._safety_fault_epoch = time.monotonic_ns()
+                self._reset_feedback_window.clear()
                 if mode == ControlMode.TCP_PIVOT:
                     self._pivot_last_guard_reason = f"m6_latched:{verdict.reason}"
                 self._q_cmd = fb.q_act.copy()
@@ -1958,6 +2573,9 @@ class ReBotRTDaemon:
         if verdict.thermal_action == "disconnect":
             self.backend.disable(force=True)
             with self._state_lock:
+                if not self._estop_latched:
+                    self._safety_fault_epoch = time.monotonic_ns()
+                    self._reset_feedback_window.clear()
                 self._estop_latched = True
                 self._estop_source = "thermal_disconnect_140c"
                 self._mode = ControlMode.ESTOP_LATCHED
@@ -2033,6 +2651,9 @@ class ReBotRTDaemon:
 
         grip_before = self._gripper_cmd_deg
         # Compute actuator targets according to active mode
+        if mode == ControlMode.VISUAL_SERVO:
+            link6_act = self.dyn.link6_pos(fb.q_act)
+            reach_r = float(math.hypot(float(link6_act[0]), float(link6_act[1])))
         kp, kd = self.gain_sched.step(reach_r, dt_s)
         q_send = self._q_cmd.copy()
         dq_send = np.zeros(6, dtype=np.float64)
@@ -2089,17 +2710,31 @@ class ReBotRTDaemon:
             elif mode == ControlMode.SAFE_HOMING and not verdict.latched:
                 # Guarded M6 fault / deadman so thermal return_zero, disable, and stop() can ALWAYS park all 7 axes safely
                 elapsed_home = max(0.0, now_mono - self._home_start_t)
-                u = min(1.0, elapsed_home / max(self._home_duration_s, 1e-3))
-                s = u * u * (3.0 - 2.0 * u)  # zero-endpoint-velocity smoothstep
-                q_send = (1.0 - s) * self._home_start_q
+                u_total = min(1.0, elapsed_home / max(self._home_duration_s, 1e-3))
+                s_total = u_total * u_total * (3.0 - 2.0 * u_total)
+                segs = self._home_segments
+                if segs:
+                    idx = min(self._home_seg_idx, len(segs) - 1)
+                    q_from, q_to, seg_dur = segs[idx]
+                    u_seg = min(1.0, max(0.0, now_mono - self._home_seg_start_t) / max(seg_dur, 1e-3))
+                    s_seg = u_seg * u_seg * (3.0 - 2.0 * u_seg)
+                    q_send = (1.0 - s_seg) * q_from + s_seg * q_to
+                    if u_seg >= 1.0 and idx + 1 < len(segs):
+                        self._home_seg_idx = idx + 1
+                        self._home_seg_start_t = now_mono
+                    on_final_done = (idx == len(segs) - 1) and (u_seg >= 1.0)
+                else:
+                    q_send = (1.0 - s_total) * self._home_start_q
+                    on_final_done = u_total >= 1.0
                 self._q_cmd = q_send.copy()
-                self._gripper_cmd_deg = (1.0 - s) * self._home_start_gripper_deg + s * self._home_target_gripper_deg
+                if self._home_gripper_blocked:
+                    self._gripper_cmd_deg = grip_before
+                else:
+                    self._gripper_cmd_deg = (1.0 - s_total) * self._home_start_gripper_deg + s_total * self._home_target_gripper_deg
                 dq_send[:] = 0.0
-                near_zero = (
-                    float(np.max(np.abs(fb.q_act))) < 0.08
-                    and abs(float(fb.gripper_deg) - self._home_target_gripper_deg) < 8.0
-                )
-                if u >= 1.0 and near_zero:
+                grip_done = self._home_gripper_blocked or abs(float(fb.gripper_deg) - self._home_target_gripper_deg) < 8.0
+                near_zero = float(np.max(np.abs(fb.q_act))) < 0.08 and grip_done
+                if on_final_done and near_zero:
                     if self._home_settle_since <= 0.0:
                         self._home_settle_since = now_mono
                 else:
@@ -2111,8 +2746,14 @@ class ReBotRTDaemon:
                     with self._state_lock:
                         self._home_settle_since = 0.0
                         self._can_fault_homing_triggered = False
-                        self._gripper_cmd_deg = self._home_target_gripper_deg
+                        if not self._home_gripper_blocked:
+                            self._gripper_cmd_deg = self._home_target_gripper_deg
+                        else:
+                            self._gripper_cmd_deg = grip_before
+                        self._home_gripper_blocked = False
                         self._v13_held = ""
+                        self._home_segments = []
+                        self._home_seg_idx = 0
                         if self._home_disable_on_done:
                             disable_now = True
                             self._mode = ControlMode.STANDBY_ZERO
@@ -2121,6 +2762,8 @@ class ReBotRTDaemon:
                         else:
                             self._mode = ControlMode.HOLD_GRAVITY
                             mode = ControlMode.HOLD_GRAVITY
+                            if settled:
+                                self._set_scope(MotionSafetyScope.NORMAL)
                     if disable_now:
                         self.backend.disable()
             elif verdict.latched or deadman_blocked or mode == ControlMode.HOLD_GRAVITY:
@@ -2128,6 +2771,7 @@ class ReBotRTDaemon:
                 # or active low-Kp pure-tau_ff integral equilibrium probe when fault-free.
                 with self._state_lock:
                     probe = self._trim_probe
+                    brake_probe = self._wall_brake_probe
                 if probe is not None and (verdict.latched or deadman_blocked or mode != ControlMode.HOLD_GRAVITY):
                     abort_why = (
                         f"m6_fault_{verdict.reason}"
@@ -2136,6 +2780,14 @@ class ReBotRTDaemon:
                     )
                     self.stop_gravity_trim_probe(abort_why)
                     probe = None
+                if brake_probe is not None and (verdict.latched or deadman_blocked or mode != ControlMode.HOLD_GRAVITY):
+                    abort_why = (
+                        f"m6_fault_{verdict.reason}"
+                        if verdict.latched
+                        else ("deadman_released" if deadman_blocked else f"mode_changed_{mode.name}")
+                    )
+                    self.stop_right_wall_brake_probe(abort_why)
+                    brake_probe = None
                 if probe is not None:
                     with self._state_lock:
                         probe = self._trim_probe
@@ -2215,8 +2867,8 @@ class ReBotRTDaemon:
                                     tau_ff[0] = 0.0
                                     if (
                                         u_next > 0.0
-                                        and float(np.max(np.abs(fb.q_act - probe["q_target"])))
-                                        <= float(probe["capture_window_rad"])
+                                        and float(np.max(np.abs(fb.q_act[1:5] - probe["q_target"][1:5])))
+                                        <= max(float(probe["capture_window_rad"]), 0.012)
                                     ):
                                         probe["buf_q"].append(fb.q_act.copy())
                                         probe["buf_tau_ff"].append(tau_ff.copy())
@@ -2260,6 +2912,119 @@ class ReBotRTDaemon:
                                         "tau_act_med_nm": [round(float(v), 5) for v in act_med],
                                         "samples": len(probe["buf_q"]),
                                     }
+                elif brake_probe is not None:
+                    with self._state_lock:
+                        bp = self._wall_brake_probe
+                        if bp is not None:
+                            cur_clear = float(self.right_wall.clearances(fb.q_act).min())
+                            bp["min_clearance_m"] = min(float(bp["min_clearance_m"]), cur_clear)
+                            bp["dt_samples"].append(float(dt_s))
+                            can_age = float(dt_s)
+                            if isinstance(self.backend, RealB601RSBackend):
+                                last_reply_mono = getattr(self.backend, "last_reply_mono", None)
+                                if last_reply_mono is not None:
+                                    age_cand = now_mono - float(last_reply_mono)
+                                    if 0.0 <= age_cand <= 0.5:
+                                        can_age = age_cand
+                                else:
+                                    last_reply = getattr(self.backend, "last_reply_time", None)
+                                    if last_reply is not None:
+                                        age_cand = now_mono - float(last_reply)
+                                        if 0.0 <= age_cand <= 0.5:
+                                            can_age = age_cand
+                            bp["can_age_samples"].append(can_age)
+                            abort_why = ""
+                            if not fb.can_ok:
+                                abort_why = "can_feedback_lost"
+                            elif (now_mono - float(bp["last_poll_mono"])) > 2.5:
+                                abort_why = "poll_watchdog_timeout"
+                            elif (now_mono - float(bp["start_mono"])) > 5.0:
+                                abort_why = "probe_timeout"
+                            elif cur_clear < max(0.105, float(bp["start_clearance_m"]) - 0.010):
+                                abort_why = "right_wall_clearance_drop"
+                            elif abs(float(fb.q_act[0] - bp["q_start"][0])) > float(bp["max_stroke_rad"]):
+                                abort_why = "stroke_limit_exceeded"
+                            elif float(np.max(np.abs(fb.q_act[1:6] - bp["q_start"][1:6]))) > 0.10:
+                                abort_why = "other_joint_drift"
+                            elif float(np.max(np.abs(fb.dq_act))) > 1.0:
+                                abort_why = "speed_limit_exceeded"
+
+                            if abort_why:
+                                self._q_cmd = fb.q_act.copy()
+                                self._dq_prev_send[:] = 0.0
+                                self._wall_brake_probe = None
+                                self._wall_brake_probe_last_result = {
+                                    "ok": False,
+                                    "active": False,
+                                    "done": True,
+                                    "aborted": True,
+                                    "reason": abort_why,
+                                    "phase": "aborted",
+                                    "direction": int(bp["direction"]),
+                                    "stroke_deg": round(abs(float(fb.q_act[0] - bp["q_start"][0])) * 180.0 / math.pi, 1),
+                                    "min_clearance_mm": round(float(bp["min_clearance_m"]) * 1000.0, 1),
+                                    "signature": self.right_wall.signature,
+                                }
+                                q_send = self._q_cmd.copy()
+                                dq_send[:] = 0.0
+                            elif str(bp["phase"]) == "accel":
+                                t_phase = now_mono - float(bp["phase_start_mono"])
+                                v_cmd = float(bp["direction"]) * min(
+                                    float(bp["v_target"]),
+                                    float(bp["accel_cmd"]) * max(t_phase, float(dt_s)),
+                                )
+                                q_des = bp["q_des"]
+                                q_des[0] = float(
+                                    np.clip(
+                                        q_des[0] + v_cmd * dt_s,
+                                        float(self.shield.q_min[0]) + 0.06,
+                                        float(self.shield.q_max[0]) - 0.06,
+                                    )
+                                )
+                                q_des[1:6] = bp["q_start"][1:6]
+                                q_send = q_des.copy()
+                                dq_send = np.array([v_cmd, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+                                tau_ff = gravity_only.copy()
+                                tau_ff[0] = 0.0
+                                bp["accel_tail"].append((now_mono, float(fb.q_act[0]), float(fb.dq_act[0])))
+                                if len(bp["accel_tail"]) > 4:
+                                    del bp["accel_tail"][:-4]
+                                disp0 = abs(float(fb.q_act[0] - bp["q_start"][0]))
+                                spd0 = abs(float(fb.dq_act[0]))
+                                if (
+                                    (disp0 >= float(bp["accel_stroke_rad"]) and spd0 >= 0.20)
+                                    or (t_phase >= 0.55 and spd0 >= 0.20)
+                                    or t_phase >= 0.90
+                                ):
+                                    bp["phase"] = "brake"
+                                    bp["brake_cmd_mono"] = now_mono
+                                    bp["q_brake_anchor"] = fb.q_act.copy()
+                                    bp["stopped_ticks"] = 0
+                                self._q_cmd = q_send.copy()
+                            else:
+                                kp = np.array([60.0, 60.0, 60.0, 25.0, 20.0, 15.0], dtype=np.float64)
+                                kd = np.array([18.0, 18.0, 18.0, 5.0, 5.0, 5.0], dtype=np.float64)
+                                q_send = bp["q_brake_anchor"].copy()
+                                dq_send = np.zeros(6, dtype=np.float64)
+                                tau_ff = gravity_only.copy()
+                                tau_ff[0] = 0.0
+                                t_rel = now_mono - float(bp["brake_cmd_mono"])
+                                bp["brake_trace"].append((t_rel, float(fb.q_act[0]), float(fb.dq_act[0])))
+                                last_q0 = bp.get("last_q0", float(fb.q_act[0]))
+                                bp["last_q0"] = float(fb.q_act[0])
+                                dq0_stopped = (
+                                    abs(float(self._dq_lpf[0])) <= 0.04 and abs(float(fb.q_act[0]) - last_q0) <= 0.0015
+                                    if self._has_motion_window()
+                                    else abs(float(fb.dq_act[0])) <= 0.03
+                                )
+                                if dq0_stopped:
+                                    bp["stopped_ticks"] = int(bp["stopped_ticks"]) + 1
+                                else:
+                                    bp["stopped_ticks"] = 0
+                                self._q_cmd = q_send.copy()
+                                if int(bp["stopped_ticks"]) >= 6 or t_rel >= 1.5:
+                                    self._finalize_wall_brake_probe(bp, fb, kp, kd)
+                                    q_send = self._q_cmd.copy()
                 else:
                     q_send = self._q_cmd.copy()
                     dq_send[:] = 0.0
@@ -2745,7 +3510,33 @@ class ReBotRTDaemon:
                         q_send = q_next_p1
                         dq_send = dq_next_p1
 
-                        if shm_cmd.tactile_guard_enabled or tactile_active:
+                        target_grip = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                        if self.tactile_guard.require_verified:
+                            if target_grip < grip_before - 0.01:
+                                if shm_cmd.tactile_guard_enabled and v13.ready(tactile_frame):
+                                    tier_req = (
+                                        shm_cmd.tactile_force_tier
+                                        if shm_cmd.tactile_force_tier in v13.LEVELS
+                                        else "L4_standard"
+                                    )
+                                    self.tactile_guard.set_tier(tier_req)
+                                    spec_v = v13.LEVELS[tier_req]
+                                    in_free_air = (
+                                        max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) < spec_v["touch"] * 0.75
+                                        and tactile_frame.peak_cell_adc < spec_v["touch"] * 0.60
+                                        and not tactile_frame.slip_detected
+                                    )
+                                    dec = self.tactile_guard.step(tactile_frame, grip_before)
+                                    if in_free_air and dec.reason in ("closing_to_target", "duplicate"):
+                                        fast_step = max(self.tactile_guard.closed_deg, grip_before - 3.5)
+                                        self._gripper_cmd_deg = max(target_grip, fast_step)
+                                    else:
+                                        self._gripper_cmd_deg = max(
+                                            target_grip, self.ee_adapter.clamp_command(dec.gripper_deg_cmd)
+                                        )
+                            else:
+                                self._gripper_cmd_deg = target_grip
+                        elif shm_cmd.tactile_guard_enabled or tactile_active:
                             if shm_cmd.tactile_force_tier:
                                 try:
                                     self.tactile_guard.set_tier(shm_cmd.tactile_force_tier)
@@ -2755,7 +3546,7 @@ class ReBotRTDaemon:
                                 dec = self.tactile_guard.step(tactile_frame, self._gripper_cmd_deg)
                                 self._gripper_cmd_deg = self.ee_adapter.clamp_command(dec.gripper_deg_cmd)
                         else:
-                            self._gripper_cmd_deg = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                            self._gripper_cmd_deg = target_grip
             elif (
                 mode in (ControlMode.TRAJ_TRACK, ControlMode.POLICY_STREAM)
                 and cmd_valid
@@ -2787,6 +3578,13 @@ class ReBotRTDaemon:
                     jacobian_cmd=J_cmd,
                     exempt_grasp_center_m=shm_cmd.exempt_grasp_center_m,
                 )
+                traj_spd_cap = 1.5
+                if (
+                    isinstance(self.backend, RealB601RSBackend)
+                    and self.robot_cfg.calibration_status.gravity_stale
+                    and self._lease.holder in ("teleop_jog", "move_ready", "teleop_ready")
+                ):
+                    traj_spd_cap = 0.30
                 sh_res = self.shield.filter(
                     ctrl_cmd,
                     self._q_cmd,
@@ -2794,7 +3592,7 @@ class ReBotRTDaemon:
                     supervisor_latched=verdict.latched,
                     supervisor_reason=verdict.reason,
                     thermal_speed_scale=verdict.thermal_speed_scale,
-                    max_joint_speed_cap=min(shm_cmd.max_speed_rad_s, 1.5),
+                    max_joint_speed_cap=min(shm_cmd.max_speed_rad_s, traj_spd_cap),
                 )
                 if sh_res.trigger_return_home:
                     self._ddq_des_filt[:] = 0.0
@@ -2811,7 +3609,7 @@ class ReBotRTDaemon:
                             float(self._q_cmd[i]),
                             float(sh_res.dq_ff_safe[i]),
                             float(self._dq_prev_send[i]),
-                            max_speed=min(float(shm_cmd.max_speed_rad_s), 1.5),
+                            max_speed=min(float(shm_cmd.max_speed_rad_s), traj_spd_cap),
                             period=dt_s,
                             elapsed=elapsed,
                             vel_ff_enable=self.robot_cfg.mit_v15.vel_ff_enable,
@@ -2855,6 +3653,26 @@ class ReBotRTDaemon:
 
             # Send MIT frame ONLY if motors are still enabled (SAFE_HOMING may have just disabled them!)
             if self.backend.enabled:
+                with self._state_lock:
+                    if (
+                        enabled
+                        and not estop
+                        and not verdict.latched
+                        and mode in (ControlMode.FREE_TEACH, ControlMode.HOLD_GRAVITY)
+                    ):
+                        tgt_g = self._gripper_direct_target_deg
+                        if tgt_g is not None:
+                            diff_g = tgt_g - self._gripper_cmd_deg
+                            max_step_g = self._gripper_direct_rate_deg_s * dt_s
+                            if abs(diff_g) <= max_step_g:
+                                self._gripper_cmd_deg = self.ee_adapter.clamp_command(tgt_g)
+                                self._gripper_direct_target_deg = None
+                            else:
+                                self._gripper_cmd_deg = self.ee_adapter.clamp_command(
+                                    self._gripper_cmd_deg + math.copysign(max_step_g, diff_g)
+                                )
+                    elif self._gripper_direct_target_deg is not None:
+                        self._gripper_direct_target_deg = None
                 gripper_mit: tuple[float, float, float, float, float] | None = None
                 with self._state_lock:
                     if (
@@ -2882,8 +3700,26 @@ class ReBotRTDaemon:
                         and (gripper_mit is None or np.isfinite(gripper_mit).all())):
                     fault = "nonfinite_mit"
                 if self.tactile_guard.require_verified and not self._estop_latched:
-                    closing = cmd_valid and shm_cmd.tactile_guard_enabled
-                    if mode == ControlMode.TELEOP_STREAM:
+                    if mode == ControlMode.VISUAL_SERVO:
+                        target_grip_v13 = (
+                            self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                            if (cmd_valid and shm_cmd is not None)
+                            else grip_before
+                        )
+                        closing = bool(
+                            cmd_valid
+                            and shm_cmd is not None
+                            and shm_cmd.tactile_guard_enabled
+                            and target_grip_v13 < grip_before - 0.01
+                        )
+                    elif mode == ControlMode.SAFE_HOMING:
+                        closing = bool(
+                            not self._home_gripper_blocked
+                            and self._gripper_cmd_deg < grip_before - 0.01
+                        )
+                    else:
+                        closing = bool(cmd_valid and shm_cmd is not None and shm_cmd.tactile_guard_enabled)
+                    if mode in (ControlMode.TELEOP_STREAM, ControlMode.SAFE_HOMING):
                         tier = self._v13_held or "L4_standard"
                     elif shm_cmd is not None and shm_cmd.tactile_force_tier in v13.LEVELS:
                         tier = self._v13_held or shm_cmd.tactile_force_tier
@@ -2896,10 +3732,51 @@ class ReBotRTDaemon:
                         self._v13_held = ""
                     elif self._v13_held:
                         if not v13.safe_contact(tactile_frame, tier):
-                            fault = fault or "v13_contact_lost"
+                            if mode == ControlMode.VISUAL_SERVO:
+                                self._v13_held = ""
+                            else:
+                                fault = fault or "v13_contact_lost"
                         self._gripper_cmd_deg = grip_before
                     elif closing:
-                        if (not v13.ready(tactile_frame) or tactile_frame.slip_detected
+                        if mode == ControlMode.SAFE_HOMING:
+                            if not v13.ready(tactile_frame):
+                                self._gripper_cmd_deg = grip_before
+                                self._home_gripper_blocked = True
+                            else:
+                                asym = (
+                                    min(tactile_frame.left_force_adc, tactile_frame.right_force_adc) <= 0
+                                    and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) >= spec["touch"]
+                                )
+                                if (
+                                    tactile_frame.slip_detected
+                                    or tactile_frame.peak_cell_adc >= spec["effective"][1]
+                                    or tactile_frame.total_force_adc >= spec["effective"][2]
+                                    or asym
+                                    or tactile_frame.total_force_adc >= .85 * spec["effective"][0]
+                                ):
+                                    self._gripper_cmd_deg = grip_before
+                                    self._home_gripper_blocked = True
+                        elif mode == ControlMode.VISUAL_SERVO:
+                            if not v13.ready(tactile_frame):
+                                self._gripper_cmd_deg = grip_before
+                            else:
+                                asym = (
+                                    min(tactile_frame.left_force_adc, tactile_frame.right_force_adc) <= 0
+                                    and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) >= spec["touch"]
+                                )
+                                if (
+                                    tactile_frame.slip_detected
+                                    or tactile_frame.peak_cell_adc >= spec["effective"][1]
+                                    or tactile_frame.total_force_adc >= spec["effective"][2]
+                                    or shm_cmd.tactile_force_tier not in v13.LEVELS
+                                    or asym
+                                ):
+                                    self._gripper_cmd_deg = grip_before
+                                elif tactile_frame.total_force_adc >= .85 * spec["effective"][0]:
+                                    if v13.safe_contact(tactile_frame, tier):
+                                        self._v13_held = tier
+                                    self._gripper_cmd_deg = grip_before
+                        elif (not v13.ready(tactile_frame) or tactile_frame.slip_detected
                                 or tactile_frame.peak_cell_adc >= spec["effective"][1]
                                 or tactile_frame.total_force_adc >= spec["effective"][2]
                                 or shm_cmd.tactile_force_tier not in v13.LEVELS):
@@ -2919,8 +3796,20 @@ class ReBotRTDaemon:
                         m7 = self.robot_cfg.motors[6]
                         kp7 = m7.kp * spec["kp"]
                         max_delta = math.degrees(spec["torque"] / max(kp7, .001))
-                        self._gripper_cmd_deg = max(self._gripper_cmd_deg, fb.gripper_deg-max_delta)
-                        gripper_mit = (math.radians(self._gripper_cmd_deg), 0., kp7, m7.kd, 0.)
+                        unclamped_close = self._gripper_cmd_deg < grip_before - 0.01
+                        self._gripper_cmd_deg = max(self._gripper_cmd_deg, fb.gripper_deg - max_delta)
+                        free_air_fast = bool(
+                            closing
+                            and not self._v13_held
+                            and mode in (ControlMode.VISUAL_SERVO, ControlMode.SAFE_HOMING)
+                            and v13.ready(tactile_frame)
+                            and not tactile_frame.slip_detected
+                            and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) < spec["touch"] * 0.75
+                            and tactile_frame.peak_cell_adc < spec["touch"] * 0.60
+                            and unclamped_close
+                        )
+                        kd7 = min(float(m7.kd), 0.35) if free_air_fast else float(m7.kd)
+                        gripper_mit = (math.radians(self._gripper_cmd_deg), 0., kp7, kd7, 0.)
                 trigger = fault if not self._estop_latched else ""
                 if verdict.latched and not self._motion_fault_recorded:
                     trigger = verdict.reason
@@ -2955,7 +3844,8 @@ class ReBotRTDaemon:
                 with self._state_lock:
                     if (self._guarded and not self._estop_latched and not self._lease.lease_id
                             and self._mode == ControlMode.HOLD_GRAVITY and self._trim_probe is None
-                            and np.max(np.abs(fb.dq_act)) <= .03 and not fault):
+                            and self._wall_brake_probe is None
+                            and self._is_motionless(fb) and not fault):
                         self._set_scope(MotionSafetyScope.NORMAL)
                 kd_eff = np.minimum(
                     np.maximum(kd, 0.0),
@@ -2976,6 +3866,19 @@ class ReBotRTDaemon:
                     ok = self.backend.send_mit(q_send, dq_send, kp, kd, tau_ff, self._gripper_cmd_deg)
                 if ok:
                     self.can_monitor.record_success()
+                elif self._motion_scope == MotionSafetyScope.CALIBRATION or self._calibration_home_inhibit:
+                    # A failed write cannot safely be followed by a homing command.
+                    self.can_monitor.record_failure()
+                    if not self._estop_latched:
+                        self._wall_fault_details = {
+                            "reason": "calibration_can_write_failed",
+                            "current_clearance_m": self._wall_status[0],
+                            "predicted_clearance_m": self._wall_status[2],
+                            "limiting_link": self._wall_status[1],
+                            "q_actual_rad": fb.q_act.tolist(), "q_target_rad": q_send.tolist(),
+                            "velocity_rad_s": fb.dq_act.tolist(), "desired_velocity_rad_s": dq_send.tolist(),
+                        }
+                        self.trigger_estop("calibration_can_write_failed")
                 elif self._lease.holder == "digital_twin_v15":
                     self.can_monitor.record_failure()
                     self.trigger_estop("v15:can_write_failed")
@@ -3202,6 +4105,8 @@ class ReBotRTDaemon:
         try:
             if op == "status":
                 return {"ok": True, "status": self.get_safety_status().model_dump(mode="json")}
+            if op == "get_calibration_runtime":
+                return self.get_calibration_runtime()
             if op == "enable":
                 st = self.enable_motors()
                 return {"ok": True, "status": st.model_dump(mode="json")}
@@ -3218,7 +4123,8 @@ class ReBotRTDaemon:
                 st = self.clear_estop()
                 return {"ok": True, "status": st.model_dump(mode="json")}
             if op == "acquire_lease":
-                lease = self.acquire_lease(str(req["holder"]), ControlMode(int(req["mode"])), req.get("scope"))
+                lease = self.acquire_lease(str(req["holder"]), ControlMode(int(req["mode"])), req.get("scope"),
+                                           req.get("expected_safety_epoch"))
                 return {"ok": True, "lease": lease.model_dump(mode="json")}
             if op == "release_lease":
                 st = self.release_lease(req.get("lease_id"))
@@ -3242,6 +4148,7 @@ class ReBotRTDaemon:
                     max_dev_rad=float(req.get("max_dev_rad", 0.09)),
                     kp_probe=req.get("kp_probe"),
                     kd_probe=req.get("kd_probe"),
+                    expected_safety_epoch=req.get("expected_safety_epoch"),
                 )
             if op == "get_gravity_trim_probe":
                 return self.get_gravity_trim_probe()
@@ -3294,6 +4201,8 @@ class ReBotRTDaemon:
                 return self.gripper_force_status()
             if op == "gripper_force_release":
                 return self.gripper_force_release()
+            if op == "set_gripper_target":
+                return self.set_gripper_target(float(req["target_deg"]))
             if op == "release_bus":
                 st = self.release_bus(operation=req.get("operation", ""), setup=bool(req.get("setup")))
                 return {"ok": True, "status": st.model_dump(mode="json")}
@@ -3302,6 +4211,18 @@ class ReBotRTDaemon:
                 return {"ok": True, "status": st.model_dump(mode="json")}
             if op == "motor_telemetry":
                 return self.get_motor_telemetry_snapshot()
+            if op == "commission_right_wall":
+                st = self.commission_right_wall(req["record"])
+                return {"ok": True, "status": st.model_dump(mode="json")}
+            if op == "start_right_wall_brake_probe":
+                return self.start_right_wall_brake_probe(
+                    stroke_rad=float(req.get("stroke_rad", 0.24)),
+                    speed_rad_s=float(req.get("speed_rad_s", 0.45)),
+                )
+            if op == "get_right_wall_brake_probe":
+                return self.get_right_wall_brake_probe()
+            if op == "stop_right_wall_brake_probe":
+                return self.stop_right_wall_brake_probe(str(req.get("reason", "stopped_by_caller")))
             if op == "assembly_update":
                 profile = HardwareProfile.model_validate(req["profile"]) if req.get("profile") else None
                 return self.assembly_update(req["action"], profile)
@@ -3324,6 +4245,8 @@ class ReBotRTDaemon:
                     gravity_static_base_offset_nm=req.get("gravity_static_base_offset_nm"),
                     gravity_static_base_hash=req.get("gravity_static_base_hash"),
                     gravity_stale=req.get("gravity_stale"),
+                    gravity_verified_digest=req.get("gravity_verified_digest"),
+                    expected_safety_epoch=req.get("expected_safety_epoch"),
                 )
             if op == "set_dynamics_model":
                 dyn_kwargs = {k: v for k, v in req.items() if k != "op"}
@@ -3468,11 +4391,19 @@ class ReBotRTDaemon:
                 fb = self.backend.read_feedback()
                 if float(np.max(np.abs(fb.q_act))) > 0.08 or abs(float(fb.gripper_deg)) > 8.0:
                     if not self._estop_latched:
-                        self.request_safe_home(disable_on_done=True)
-                        deadline = time.monotonic() + self._home_duration_s + 1.5
-                        while time.monotonic() < deadline and self.backend.enabled:
-                            time.sleep(0.02)
-                    # If still enabled (e.g. E-Stop latched while elevated), let backend.disable() viscous-brake gently
+                        try:
+                            self.request_safe_home(disable_on_done=True)
+                            deadline = time.monotonic() + self._home_duration_s + 1.5
+                            while time.monotonic() < deadline and self.backend.enabled:
+                                time.sleep(0.02)
+                        except Exception as exc:
+                            log_hub_event(
+                                "rt_daemon",
+                                "shutdown_safe_home_fallback",
+                                level="WARNING",
+                                summary=f"Shutdown safe_home unavailable ({exc}); falling back to viscous disable",
+                            )
+                    # If still enabled (e.g. E-Stop latched or safe_home unavailable), let backend.disable() viscous-brake gently
                     if self.backend.enabled:
                         self.backend.disable()
                 else:

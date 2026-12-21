@@ -285,11 +285,8 @@ class SEN0705TactileDriver(BaseTactileDriver):
 
     @property
     def is_healthy(self) -> bool:
-        return (
-            self._any_serial_open()
-            and self._consecutive_failures < self._max_consecutive_failures
-            and (self._has_ever_read or self._consecutive_failures == 0)
-        )
+        limit = self._max_consecutive_failures if self._has_ever_read else min(4, self._max_consecutive_failures)
+        return self._any_serial_open() and self._consecutive_failures < limit
 
     def _read_exact(self, ser: Any, nbytes: int) -> bytes:
         buf = bytearray()
@@ -457,9 +454,16 @@ class SEN0705TactileDriver(BaseTactileDriver):
         if getattr(self, "require_v13", False):
             from rebot_contracts.v13 import SERIALS
             ports = {i["realpath"]: i["serial"] for i in inspect_tactile_serial_ports()}
-            if (not dual or not lp or not rp or lp != self.left_port or rp != self.right_port
-                    or tuple(ports.get(str(Path(p).resolve())) for p in (lp, rp)) != SERIALS):
-                raise RuntimeError("V13 左右 CH343P 序列号不匹配，禁止自动分配")
+            if not dual or not lp or not rp or not Path(lp).exists() or not Path(rp).exists():
+                raise OSError("V13 触觉串口离线/重枚举中，等待 USB 恢复")
+            resolved_l, resolved_r = str(Path(lp).resolve()), str(Path(rp).resolve())
+            if resolved_l not in ports or resolved_r not in ports:
+                raise OSError("V13 触觉串口离线/重枚举中，等待 USB 恢复")
+            actual_serials = (ports.get(resolved_l), ports.get(resolved_r))
+            if lp != self.left_port or rp != self.right_port or actual_serials != SERIALS:
+                raise RuntimeError(
+                    f"V13 左右 CH343P 序列号不匹配，禁止自动分配 (实际={actual_serials}, 期望={SERIALS})"
+                )
         self._dual_port_mode = dual
 
         if dual:

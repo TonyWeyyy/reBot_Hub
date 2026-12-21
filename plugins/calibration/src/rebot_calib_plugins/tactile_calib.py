@@ -29,6 +29,8 @@ def calibrate_tactile_thresholds(
     robot_id: str = "b601_rs_primary",
     save_dir: str | Path | None = None,
     use_v13: bool = False,
+    raw_baseline_left_4x8: np.ndarray | None = None,
+    raw_baseline_right_4x8: np.ndarray | None = None,
 ) -> TactileCalibResult:
     """Compute per-taxel zero baseline & noise-scaled L1-L6 force thresholds."""
     l_s = np.asarray(idle_left_samples, dtype=np.float64)
@@ -67,6 +69,14 @@ def calibrate_tactile_thresholds(
     if use_v13:
         from rebot_contracts.v13 import DIGEST, SERIALS, GAINS
         payload.update(model="V13.1", report_sha256=DIGEST, serials=list(SERIALS), gains=list(GAINS))
+    for key, arr in (
+        ("raw_baseline_left_4x8", raw_baseline_left_4x8),
+        ("raw_baseline_right_4x8", raw_baseline_right_4x8),
+    ):
+        if arr is not None:
+            raw = np.asarray(arr, dtype=np.float64)
+            if raw.shape == (4, 8) and np.isfinite(raw).all():
+                payload[key] = raw.round(3).tolist()
     snap.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     (d / "tactile_l1_l6_latest.yaml").write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     return TactileCalibResult(base_l.tolist(), base_r.tolist(), noise, tiers, snap)
@@ -126,9 +136,12 @@ def run_tactile_check(ctx, step="tare"):
             raise ValueError("电机状态已改变，核验中止")
         if step == "tare":
             folder = get_assets_root() / "calibrations" / (robot.robot_id + ("_mock" if mock else "_candidate" if strict else ""))
+            driver = getattr(sd, "tactile_driver", None)
             sd._tare_result = calibrate_tactile_thresholds(
                 np.asarray([f.left_4x8 for f in frames]), np.asarray([f.right_4x8 for f in frames]),
-                robot_id=robot.robot_id, save_dir=folder, use_v13=use_v13)
+                robot_id=robot.robot_id, save_dir=folder, use_v13=use_v13,
+                raw_baseline_left_4x8=getattr(driver, "_baseline_l", None),
+                raw_baseline_right_4x8=getattr(driver, "_baseline_r", None))
         res = sd._tare_result
         next_step = {"tare":"left", "left":"right","right":"done"}[step] if strict else "done"
         sd._pair_stage = next_step

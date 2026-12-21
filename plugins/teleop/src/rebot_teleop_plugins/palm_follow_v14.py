@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -52,6 +54,7 @@ from .v14_core import (
     V14Config,
     load_v14_config,
     pinch_distance_px,
+    pinch_ratio_and_px,
     pixel_to_3d,
     validate_v14_config,
 )
@@ -90,10 +93,12 @@ def _load_v14_cfg_for_profile(profile: HardwareProfile) -> V14Config:
         cfg = V14Config()
 
     # Align workspace box & limits with B601-RS assembled URDF (+X forward, +/-Y lateral)
+    # Clamp right boundary (-Y) inside the physical RightWall (-0.340 m) with 40 mm reserve.
+    from rebot_contracts.workspace import RIGHT_LIMIT
     sh = profile.primary_robot().safety_shield
     ws_min = (
         min(-0.10, float(sh.workspace_min_m[0])),
-        float(sh.workspace_min_m[1]),
+        max(float(sh.workspace_min_m[1]), -(RIGHT_LIMIT - 0.04)),
         max(0.03, float(sh.workspace_min_m[2])),
     )
     ws_max = (
@@ -104,9 +109,9 @@ def _load_v14_cfg_for_profile(profile: HardwareProfile) -> V14Config:
     max_r = min(0.42, max(0.20, float(sh.workspace_max_radius_m)))
     safety = replace(
         cfg.safety,
-        max_vel=min(0.80, max(0.65, float(sh.max_tcp_vel_m_s))),
-        max_vel_joints=(2.20, 1.80, 1.80, 2.50, 2.50, 2.20),
-        max_vel_joint_dock=1.60,
+        max_vel=min(0.85, max(0.75, float(sh.max_tcp_vel_m_s))),
+        max_vel_joints=(2.50, 2.00, 2.00, 2.50, 2.50, 2.40),
+        max_vel_joint_dock=2.00,
         manipulability_threshold=float(sh.manipulability_threshold),
         min_manip_speed_scale=float(sh.min_manip_speed_scale),
         workspace_min=ws_min,
@@ -124,7 +129,10 @@ def _physical_wrist_transform(profile, cam_id, backend):
     record = bound_handeye(profile, cam) if cam else None
     if not record or backend._dyn is None:
         raise ValueError("请先核验当前腕部相机、装配及独立手眼标定")
-    transform = np.asarray(record["t_cam2tcp_4x4"], dtype=float)
+    transform = np.asarray(record["t_cam2tcp_4x4"], dtype=float).copy()
+    comp = getattr(profile, "hand_eye_compensation_m", None)
+    if isinstance(comp, (list, tuple)) and len(comp) == 3:
+        transform[:3, 3] += np.asarray(comp, dtype=float)
     if backend.tcp_frame == "gripper_end":
         return transform
     if backend.tcp_frame != "link6":
@@ -200,13 +208,15 @@ class PinchGripperMapper:
     def __init__(self, *, closed_deg: float | None = None, open_deg: float | None = None) -> None:
         self.enabled = True
         self.hold_while_moving = True
-        self.move_speed_threshold = 0.05
+        self.move_speed_threshold = 0.45
+        self.closed_ratio = 0.25
+        self.open_ratio = 0.92
         self.closed_px = 20.0
         self.open_px = 200.0
         self.closed_deg = 5.2
         self.open_deg = 285.2
         self.deadband_deg = 2.0
-        self._oe = OneEuroFilter(min_cutoff=2.0, beta=0.01, d_cutoff=1.0)
+        self._oe = OneEuroFilter(min_cutoff=3.0, beta=0.02, d_cutoff=1.5)
         self._last_deg: float | None = None
         self.frozen_by_motion = False
 
@@ -222,7 +232,7 @@ class PinchGripperMapper:
                 self.open_px = float(pinch.get("open_px", self.open_px))
                 self.deadband_deg = float(pinch.get("deadband_deg", self.deadband_deg))
                 self.hold_while_moving = bool(grip.get("hold_while_moving", True))
-                self.move_speed_threshold = float(grip.get("move_speed_threshold", 0.05))
+                self.move_speed_threshold = max(0.45, float(grip.get("move_speed_threshold", 0.45)))
                 self.closed_deg = float(grip.get("closed_deg", self.closed_deg))
                 self.open_deg = float(grip.get("open_deg", self.open_deg))
             except Exception:
@@ -235,15 +245,28 @@ class PinchGripperMapper:
         self._last_deg = float(current_deg)
         self._oe.reset()
 
-    def update(self, pinch_px: float | None, timestamp_s: float, arm_joint_speed: float) -> float | None:
-        if not self.enabled or pinch_px is None:
+    def update(
+        self,
+        pinch_px: float | None,
+        timestamp_s: float,
+        arm_joint_speed: float,
+        *,
+        pinch_ratio: float | None = None,
+    ) -> float | None:
+        if not self.enabled or (pinch_ratio is None and pinch_px is None):
             return None
         if self.hold_while_moving and arm_joint_speed > self.move_speed_threshold:
             self.frozen_by_motion = True
             return None
         self.frozen_by_motion = False
-        span_px = max(1.0, self.open_px - self.closed_px)
-        ratio = float(np.clip((pinch_px - self.closed_px) / span_px, 0.0, 1.0))
+        if pinch_ratio is not None and math.isfinite(float(pinch_ratio)):
+            span_r = max(0.05, self.open_ratio - self.closed_ratio)
+            ratio = float(np.clip((float(pinch_ratio) - self.closed_ratio) / span_r, 0.0, 1.0))
+        else:
+            if pinch_px is None or not math.isfinite(float(pinch_px)):
+                return None
+            span_px = max(1.0, self.open_px - self.closed_px)
+            ratio = float(np.clip((float(pinch_px) - self.closed_px) / span_px, 0.0, 1.0))
         raw_deg = self.closed_deg + ratio * (self.open_deg - self.closed_deg)
         filt_deg = float(self._oe(raw_deg, timestamp_s))
         if self._last_deg is not None and abs(filt_deg - self._last_deg) < self.deadband_deg:
@@ -481,6 +504,8 @@ class _HubV14RobotBackend:
                 dq_des_rad_s=dq_send,
                 gripper_deg=g_cmd,
                 max_speed_rad_s=self.max_joint_speed_cap,
+                tactile_guard_enabled=True,
+                tactile_force_tier="L4_standard",
                 armed=True,
             )
         )
@@ -621,6 +646,27 @@ class PalmFollowV14Service:
         self._vis_overlay: dict[str, Any] | None = None
         self._last_vis_q_virtual: list[float] | None = None
 
+        # Dedicated isolated subprocess state (zero-compromise native camera + 60fps OpenCV window)
+        self._dedicated_window: bool = False
+        self._camera_resolution: str = ""
+        self._exposure_mode: str = ""
+        self._worker_color_fps: float = 0.0
+        self._worker_depth_fps: float = 0.0
+        self._worker_gripper_deg: float = 285.2
+        self._worker_proc: subprocess.Popen[str] | None = None
+        self._worker_mon_thread: threading.Thread | None = None
+        self._worker_reaper_thread: threading.Thread | None = None
+        self._worker_lease_id: str | None = None
+        self._worker_cam_id: str | None = None
+        self._worker_last_hb_seq: int = 0
+        self._worker_stdin_lock = threading.Lock()
+        self._worker_cmd_override: list[str] | None = None
+
+    @property
+    def dedicated_window_active(self) -> bool:
+        with self._lock:
+            return bool(self._active and self._dedicated_window)
+
     def set_before_start_hook(self, hook: Callable[[], None]) -> None:
         self._on_before_start = hook
 
@@ -680,6 +726,492 @@ class PalmFollowV14Service:
         except Exception:
             pass
 
+    def _should_use_dedicated_worker(self, cam_id: str, virtual_preview: bool) -> Any:
+        """Return matching CameraConfig when dedicated native-camera subprocess should be used."""
+        if virtual_preview:
+            return None
+        if getattr(self.bridge, "mock_sensors", False):
+            return None
+        if os.environ.get("REBOT_PALM_DEDICATED_WORKER", "1") == "0":
+            return None
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return None
+        if not (
+            hasattr(self.bridge, "release_camera_exclusive")
+            and hasattr(self.bridge, "restore_camera_exclusive")
+        ):
+            return None
+        cam_cfg = next((c for c in self.profile.cameras if c.cam_id == cam_id), None)
+        if cam_cfg is None or cam_cfg.driver not in ("orbbec_gemini2", "orbbec_gemini305"):
+            return None
+        return cam_cfg
+
+    def _send_worker_cmd(self, payload: dict[str, Any]) -> bool:
+        with self._lock:
+            proc = self._worker_proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return False
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._worker_stdin_lock:
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+                return True
+            except Exception:
+                return False
+
+    def _terminate_and_restore_worker(
+        self,
+        proc: subprocess.Popen[str] | None,
+        mon_thread: threading.Thread | None,
+        cam_id: str | None,
+        *,
+        wait_timeout_s: float = 2.5,
+    ) -> None:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.wait(timeout=max(0.2, float(wait_timeout_s)))
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+        if mon_thread is not None and mon_thread.is_alive() and threading.current_thread() is not mon_thread:
+            mon_thread.join(timeout=1.5)
+        if cam_id and hasattr(self.bridge, "restore_camera_exclusive"):
+            try:
+                self.bridge.restore_camera_exclusive(cam_id)
+            except Exception as exc:
+                log_hub_event("palm_v14", "camera_restore_error", level="WARNING", summary=f"Failed to restore {cam_id}: {exc}")
+
+    def _start_dedicated_worker(
+        self,
+        *,
+        cam_cfg: Any,
+        resolved_cam: str,
+        T_tcp_cam: np.ndarray,
+        backend: _HubV14RobotBackend,
+        distance_m: float,
+        enable_gripper: bool,
+        start_following: bool,
+        moved_home: bool,
+        session_stop: threading.Event,
+    ) -> dict[str, Any]:
+        # Wait for any prior reaper thread to finish restoring the camera USB handle
+        with self._lock:
+            prior_reaper = self._worker_reaper_thread
+        if prior_reaper is not None and prior_reaper.is_alive() and threading.current_thread() is not prior_reaper:
+            prior_reaper.join(timeout=4.0)
+
+        try:
+            released_cfg = self.bridge.release_camera_exclusive(resolved_cam, timeout_s=3.0)
+        except Exception as exc:
+            summary = f"无法独占释放相机 {resolved_cam}：{exc}"
+            log_hub_event("palm_v14", "exclusive_release_failed", level="WARNING", summary=summary)
+            return {"ok": False, "error": "camera_release_failed", "summary": summary, "state": self.status_dict()}
+
+        use_cfg = released_cfg if released_cfg is not None else cam_cfg
+        cmd = list(self._worker_cmd_override) if self._worker_cmd_override else [sys.executable, "-m", "rebot_teleop_plugins.palm_worker"]
+        env = os.environ.copy()
+        robot = self.profile.primary_robot()
+        profile_path = getattr(self.bridge, "profile_path", None)
+        startup = {
+            "profile_path": str(profile_path) if profile_path else "",
+            "robot_id": self.bridge.robot_id,
+            "shm_prefix": getattr(self.bridge, "shm_prefix", "rebot_shm"),
+            "backend_name": getattr(self.bridge, "backend_name", "real"),
+            "cam_cfg": {
+                "cam_id": use_cfg.cam_id,
+                "driver": use_cfg.driver,
+                "serial": use_cfg.serial,
+                "width": int(use_cfg.width),
+                "height": int(use_cfg.height),
+                "fps": int(use_cfg.fps),
+            },
+            "fps": 60,
+            "color_exposure_ms": 6.0,
+            "T_tcp_camera": np.asarray(T_tcp_cam, dtype=np.float64).reshape(4, 4).tolist(),
+            "distance_m": float(distance_m),
+            "enable_gripper": bool(enable_gripper),
+            "start_following": bool(start_following),
+            "speed_level": self._speed_level,
+            "home_joints": [float(x) for x in backend.home_joints[:6]],
+            "gripper_closed_deg": float(backend.gripper_closed_deg),
+            "gripper_open_deg": float(backend.gripper_open_deg),
+            "urdf_path": str(robot.assets.urdf or ""),
+            "joint_offset_rad": [float(x) for x in (robot.joint_offset_rad or [0.0] * 6)],
+            "tcp_frame": backend.tcp_frame,
+            "headless": False,
+        }
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        except Exception as exc:
+            self.bridge.restore_camera_exclusive(resolved_cam)
+            summary = f"无法启动独立手掌追踪窗口进程：{exc}"
+            log_hub_event("palm_v14", "worker_spawn_failed", level="ERROR", summary=summary)
+            return {"ok": False, "error": "worker_spawn_failed", "summary": summary, "state": self.status_dict()}
+
+        ready_evt = threading.Event()
+        ready_info: dict[str, Any] = {}
+        init_err: list[str] = []
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for line in proc.stderr:
+                msg = line.strip()
+                if msg:
+                    log_hub_event("palm_v14", "worker_stderr", level="WARNING", summary=msg[:240])
+
+        threading.Thread(target=_drain_stderr, name="rebot-v14-worker-stderr", daemon=True).start()
+
+        with self._lock:
+            self._stop_evt = session_stop
+            self._worker_proc = proc
+            self._worker_cam_id = resolved_cam
+            self._worker_lease_id = None
+            self._worker_last_hb_seq = 0
+            self._dedicated_window = True
+            self._camera_resolution = ""
+            self._exposure_mode = ""
+            self._worker_color_fps = 0.0
+            self._worker_depth_fps = 0.0
+            self._worker_gripper_deg = float(backend.get_gripper_deg())
+            self._backend = None
+            self._pipeline = None
+            self._detector = None
+            self._mj_pub = None
+            self._active = True
+            self._following = bool(start_following)
+            self._virtual_preview = False
+            self._cam_id = resolved_cam
+            self._enable_gripper = bool(enable_gripper)
+            self._distance_m = float(distance_m)
+            self._detector_backend = "initializing"
+            self._last_error = ""
+            self._frames_processed = 0
+            self._servo_ticks = 0
+            self._vision_fps = 0.0
+            self._servo_hz = 0.0
+            self._det_avg_ms = 0.0
+            self._obs_age_ms_avg = 0.0
+            self._shield_flags = "ok"
+            self._visible = False
+            self._frozen = False
+            self._palm_world_xyz = None
+            with self._vis_lock:
+                self._vis_overlay = None
+
+        def _monitor_loop() -> None:
+            last_overlay_ts = 0.0
+            overlay_cleared = True
+            try:
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line)
+                        except Exception:
+                            continue
+                        ev = str(msg.get("event") or "")
+                        if ev == "ready":
+                            ready_info.update(msg)
+                            with self._lock:
+                                self._detector_backend = str(msg.get("detector_backend") or "mediapipe")
+                                self._camera_resolution = str(msg.get("camera_resolution") or "")
+                                self._exposure_mode = str(msg.get("exposure_mode") or "")
+                            ready_evt.set()
+                        elif ev == "error":
+                            err_s = str(msg.get("error") or "worker_error")
+                            init_err.append(err_s)
+                            with self._lock:
+                                self._last_error = err_s
+                            ready_evt.set()
+                        elif ev == "following_changed":
+                            val = bool(msg.get("following"))
+                            with self._lock:
+                                self._following = val
+                            log_hub_event(
+                                "palm_v14",
+                                "resumed" if val else "paused",
+                                level="INFO",
+                                summary=("Resumed palm_follow_v14 tracking" if val else "Paused palm_follow_v14 tracking (HOLD)"),
+                            )
+                        elif ev == "perf_summary":
+                            log_hub_event(
+                                "palm_v14",
+                                "perf_summary",
+                                level="INFO",
+                                summary=(
+                                    f"v14 {msg.get('fsm_mode', 'IDLE')}: vis={msg.get('vision_fps', 0):.1f}fps, "
+                                    f"servo={msg.get('servo_hz', 0):.1f}Hz, det={msg.get('det_avg_ms', 0):.1f}ms, "
+                                    f"obs_age={msg.get('obs_age_ms_avg', 0):.1f}ms, "
+                                    f"dq_peak={msg.get('joint_speed_peak', 0):.2f} rad/s, "
+                                    f"track_err_max={msg.get('track_err_max_deg', 0):.2f} deg, "
+                                    f"shield={msg.get('shield_flags', 'ok')}"
+                                ),
+                                data={k: v for k, v in msg.items() if k != "event"},
+                            )
+                        elif ev == "hard_wall_return_home":
+                            log_hub_event("palm_v14", "hard_wall_return_home", level="WARNING", summary="v14 hard wall reached -> holding")
+                            with self._lock:
+                                self._following = False
+                        elif ev == "telemetry":
+                            with self._lock:
+                                if not (self._stop_evt is session_stop):
+                                    continue
+                                self._following = bool(msg.get("following", self._following))
+                                fsm_str = str(msg.get("fsm_mode") or "IDLE")
+                                try:
+                                    self._fsm_mode = FSMMode(fsm_str)
+                                except Exception:
+                                    pass
+                                self._visible = bool(msg.get("visible", False))
+                                self._frozen = bool(msg.get("frozen", False))
+                                self._target_depth_m = float(msg.get("target_depth_m") or 0.0)
+                                self._error_norm_m = float(msg.get("error_norm_m") or 0.0)
+                                pw = msg.get("palm_world_xyz")
+                                self._palm_world_xyz = list(pw) if isinstance(pw, list) and len(pw) == 3 else None
+                                self._tcp_xyz = list(msg["tcp_xyz"]) if isinstance(msg.get("tcp_xyz"), list) else None
+                                self._camera_ray_end_xyz = list(msg["camera_ray_end_xyz"]) if isinstance(msg.get("camera_ray_end_xyz"), list) else None
+                                self._worker_gripper_deg = float(msg.get("gripper_deg", self._worker_gripper_deg))
+                                self._pinch_frozen = bool(msg.get("pinch_frozen", False))
+                                self._joint_speed = float(msg.get("joint_speed_max") or 0.0)
+                                self._frames_processed = int(msg.get("frames_processed") or 0)
+                                self._servo_ticks = int(msg.get("servo_ticks") or 0)
+                                self._vision_fps = float(msg.get("vision_fps") or 0.0)
+                                self._last_vision_sample = time.monotonic()
+                                self._worker_color_fps = float(msg.get("color_fps") or 0.0)
+                                self._worker_depth_fps = float(msg.get("depth_fps") or 0.0)
+                                self._servo_hz = float(msg.get("servo_hz") or 0.0)
+                                self._det_avg_ms = float(msg.get("det_avg_ms") or 0.0)
+                                self._obs_age_ms_avg = float(msg.get("obs_age_ms_avg") or 0.0)
+                                self._shield_flags = str(msg.get("shield_flags") or "ok")
+                                if msg.get("last_error"):
+                                    self._last_error = str(msg["last_error"])
+                                hb_val = int(msg.get("hb_seq") or 0)
+                                if hb_val > self._worker_last_hb_seq:
+                                    self._worker_last_hb_seq = hb_val
+                                lid = self._worker_lease_id
+                                pw_copy = list(self._palm_world_xyz) if self._palm_world_xyz else None
+                                is_vis = self._visible
+                            if lid and hasattr(self.bridge, "leases"):
+                                try:
+                                    self.bridge.leases.heartbeat(lid)
+                                except Exception:
+                                    pass
+                            now_t = time.monotonic()
+                            if is_vis and pw_copy is not None:
+                                if (now_t - last_overlay_ts) >= 0.10:
+                                    last_overlay_ts = now_t
+                                    overlay_cleared = False
+                                    others = [o for o in self.belief.detected_objects if o.label != "human_palm"]
+                                    palm_obj = DetectedObject(
+                                        obj_id=99,
+                                        label="human_palm",
+                                        color_tag="palm",
+                                        confidence=0.95,
+                                        position_base_m=(pw_copy[0], pw_copy[1], pw_copy[2]),
+                                        size_3d_m=(0.09, 0.09, 0.04),
+                                        fragility_hint="L1_ultra_fragile",
+                                        freshness_s=0.0,
+                                    )
+                                    self.belief.update_detections(others + [palm_obj])
+                            elif not overlay_cleared:
+                                self._clear_palm_overlay()
+                                overlay_cleared = True
+                        elif ev == "stopped":
+                            hb_val = int(msg.get("hb_seq") or 0)
+                            with self._lock:
+                                if hb_val > self._worker_last_hb_seq:
+                                    self._worker_last_hb_seq = hb_val
+                                if msg.get("last_error"):
+                                    self._last_error = str(msg["last_error"])
+                                self._frames_processed = int(msg.get("frames_processed", self._frames_processed))
+                                self._servo_ticks = int(msg.get("servo_ticks", self._servo_ticks))
+                                self._vision_fps = float(msg.get("vision_fps", self._vision_fps))
+                                self._servo_hz = float(msg.get("servo_hz", self._servo_hz))
+                                self._det_avg_ms = float(msg.get("det_avg_ms", self._det_avg_ms))
+            finally:
+                ready_evt.set()
+                with self._lock:
+                    is_current = self._stop_evt is session_stop
+                    lid = self._worker_lease_id if is_current else None
+                    last_hb = self._worker_last_hb_seq
+                    if is_current:
+                        self._worker_lease_id = None
+                        self._worker_proc = None
+                        self._worker_mon_thread = None
+                        self._worker_cam_id = None
+                        self._active = False
+                        self._following = False
+                        self._dedicated_window = False
+                        self._visible = False
+                        self._frozen = False
+                        self._fsm_mode = FSMMode.IDLE
+                        self._palm_world_xyz = None
+                if last_hb > 0 and hasattr(self.bridge, "bump_hb_seq"):
+                    try:
+                        self.bridge.bump_hb_seq(last_hb + 1)
+                    except Exception:
+                        pass
+                if lid:
+                    try:
+                        self.bridge.release_motion_lease(lid)
+                    except Exception:
+                        pass
+                if is_current:
+                    self._clear_palm_overlay()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=0.8)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
+                    try:
+                        self.bridge.restore_camera_exclusive(resolved_cam)
+                    except Exception as exc:
+                        log_hub_event("palm_v14", "camera_restore_error", level="WARNING", summary=f"Failed to restore {resolved_cam}: {exc}")
+                    log_hub_event(
+                        "palm_v14",
+                        "stopped",
+                        level="INFO",
+                        summary=(
+                            f"Stopped dedicated palm_follow_v14 (frames={self._frames_processed}, "
+                            f"servo_ticks={self._servo_ticks}, vis={self._vision_fps:.1f}fps, "
+                            f"servo={self._servo_hz:.1f}Hz, det={self._det_avg_ms:.2f}ms, backend={self._detector_backend})"
+                        ),
+                        data={
+                            "dedicated_window": True,
+                            "frames_processed": self._frames_processed,
+                            "servo_ticks": self._servo_ticks,
+                            "vision_fps": round(self._vision_fps, 1),
+                            "servo_hz": round(self._servo_hz, 1),
+                            "det_avg_ms": round(self._det_avg_ms, 2),
+                            "detector_backend": self._detector_backend,
+                        },
+                    )
+
+        mon_thread = threading.Thread(target=_monitor_loop, name="rebot-v14-worker-mon", daemon=True)
+        with self._lock:
+            self._worker_mon_thread = mon_thread
+        mon_thread.start()
+
+        with self._worker_stdin_lock:
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(startup, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+            except Exception as exc:
+                self._terminate_and_restore_worker(proc, mon_thread, resolved_cam, wait_timeout_s=0.5)
+                return {"ok": False, "error": "worker_stdin_failed", "summary": f"发送启动参数失败：{exc}", "state": self.status_dict()}
+
+        if not ready_evt.wait(timeout=10.0) or not ready_info or init_err:
+            reason = init_err[0] if init_err else ("worker_start_timeout" if not ready_info else "worker_exited_early")
+            self._send_worker_cmd({"cmd": "stop"})
+            self._terminate_and_restore_worker(proc, mon_thread, resolved_cam, wait_timeout_s=1.5)
+            with self._lock:
+                self._active = False
+                self._following = False
+                self._dedicated_window = False
+                self._worker_proc = None
+                self._worker_mon_thread = None
+                self._worker_cam_id = None
+            summary = f"独立手掌追踪窗口启动失败：{reason}"
+            log_hub_event("palm_v14", "start_failed", level="WARNING", summary=summary)
+            return {"ok": False, "error": reason, "summary": summary, "state": self.status_dict()}
+
+        # Acquire L0 VISUAL_SERVO lease ONLY AFTER camera warmup & MediaPipe ready!
+        try:
+            lease = self.bridge.acquire_motion_lease("palm_follow_v14", ControlMode.VISUAL_SERVO)
+            hb_start = self.bridge.bump_hb_seq(100) if hasattr(self.bridge, "bump_hb_seq") else 100
+        except Exception as exc:
+            self._send_worker_cmd({"cmd": "stop"})
+            self._terminate_and_restore_worker(proc, mon_thread, resolved_cam, wait_timeout_s=1.5)
+            return {"ok": False, "error": "lease_acquire_failed", "summary": f"获取运动租约失败：{exc}", "state": self.status_dict()}
+
+        with self._lock:
+            self._worker_lease_id = lease.lease_id
+            self._worker_last_hb_seq = hb_start
+
+        if not self._send_worker_cmd({"cmd": "set_lease", "lease_id": lease.lease_id, "hb_seq": hb_start}):
+            try:
+                self.bridge.release_motion_lease(lease.lease_id)
+            except Exception:
+                pass
+            self._terminate_and_restore_worker(proc, mon_thread, resolved_cam, wait_timeout_s=1.5)
+            return {"ok": False, "error": "worker_lease_send_failed", "summary": "无法向独立窗口进程下发运动租约", "state": self.status_dict()}
+
+        res_str = str(ready_info.get("camera_resolution") or "")
+        exp_str = str(ready_info.get("exposure_mode") or "")
+        follow_hint = (
+            "已开启跟随。"
+            if start_following
+            else "机械臂已就位 HOME 并进入待命态，请在独立视觉窗口或 Hub 中按空格键 (Space) 开始追踪（再按 Space 暂停，Q/Esc 退出并悬停）。"
+        )
+        summary = (
+            f"已启动 palm_follow_v14 独立 60fps 专用视觉窗口（{res_str}，曝光={exp_str}，"
+            f"期望距离={distance_m:.2f}m，夹爪捏合={'ON' if enable_gripper else 'OFF'}）。{follow_hint}"
+        )
+        log_hub_event(
+            "palm_v14",
+            "started",
+            level="INFO",
+            summary=summary,
+            data={
+                "cam_id": resolved_cam,
+                "dedicated_window": True,
+                "camera_resolution": res_str,
+                "exposure_mode": exp_str,
+                "moved_home": moved_home,
+                "following": start_following,
+            },
+        )
+        return {"ok": True, "summary": summary, "moved_home": moved_home, "state": self.status_dict()}
+
     def start(
         self,
         *,
@@ -698,8 +1230,10 @@ class PalmFollowV14Service:
                 pass
         self.stop()
 
+        sf_gravity_stale = False
         if not virtual_preview and getattr(self.bridge, "backend_name", "") == "real":
             sf = self.bridge.get_safety_status()
+            sf_gravity_stale = bool(getattr(sf, "gravity_stale", False))
             if sf.estop_latched or sf.m6_fault_latched:
                 return {
                     "ok": False,
@@ -742,7 +1276,17 @@ class PalmFollowV14Service:
                 if frm is None or frm[1] is None:
                     raise ValueError("腕部 RGB-D 相机尚无有效深度帧")
             except (ValueError, RuntimeError, KeyError) as exc:
-                return dict(ok=False, error="wrist_camera_unverified", summary=str(exc), state=self.status_dict())
+                msg = str(exc)
+                if sf_gravity_stale:
+                    msg += "；此外当前装配重力补偿待复核（gravity_stale=True），请先完成受保护的重力验证后再执行实机手掌追踪"
+                return dict(ok=False, error="wrist_camera_unverified", summary=msg, state=self.status_dict())
+            if sf_gravity_stale:
+                return dict(
+                    ok=False,
+                    error="gravity_unverified",
+                    summary="当前装配重力补偿待复核（gravity_stale=True），L0 禁止启动实机手掌追踪；请先完成受保护的重力补偿验证（可先使用 3D 虚拟预演）。",
+                    state=self.status_dict(),
+                )
         else:
             T_tcp_cam = _load_t_tcp_camera(resolved_cam, backend.tcp_frame, dyn=backend._dyn)
 
@@ -766,10 +1310,24 @@ class PalmFollowV14Service:
                     return dict(ok=False, error="home_failed", summary=f"追踪预备位未到达，停止启动 {exc}",
                                 state=self.status_dict())
 
+        initial_following = bool(start_following) if start_following is not None else bool(virtual_preview)
+        dedicated_cam_cfg = self._should_use_dedicated_worker(resolved_cam, bool(virtual_preview))
+        if dedicated_cam_cfg is not None:
+            return self._start_dedicated_worker(
+                cam_cfg=dedicated_cam_cfg,
+                resolved_cam=resolved_cam,
+                T_tcp_cam=T_tcp_cam,
+                backend=backend,
+                distance_m=dist_clamped,
+                enable_gripper=bool(enable_gripper),
+                start_following=initial_following,
+                moved_home=moved_home,
+                session_stop=session_stop,
+            )
+
         pipeline = ServoV14Pipeline(cfg=cfg, backend=backend, T_tcp_camera=T_tcp_cam)
         q_anchor = backend.sync_q_cmd_from_act()
         pipeline.lock_current_orientation(q_anchor)
-        initial_following = bool(start_following) if start_following is not None else bool(virtual_preview)
 
         mj_pub = MuJoCoTwinPublisher(max_hz=100.0, enabled=bool(udp_sync)) if udp_sync else None
 
@@ -865,12 +1423,16 @@ class PalmFollowV14Service:
             self._speed_level = level
             if not self._active:
                 self._speed_scale = self.SPEEDS[level]
+            is_dedicated = self._active and self._dedicated_window
+        if is_dedicated:
+            self._send_worker_cmd({"cmd": "set_speed", "level": level})
 
     def set_following(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
             prev = self._following
             self._following = bool(enabled)
-            if self._backend is not None:
+            is_dedicated = self._active and self._dedicated_window
+            if not is_dedicated and self._backend is not None:
                 if self._following:
                     q_now = self._backend.sync_q_cmd_from_act()
                     if self._pipeline is not None:
@@ -878,6 +1440,8 @@ class PalmFollowV14Service:
                         self._pipeline.lock_current_orientation(q_now)
                 else:
                     self._backend.hold()
+        if is_dedicated:
+            self._send_worker_cmd({"cmd": "set_following", "following": bool(enabled)})
         if prev != self._following:
             log_hub_event(
                 "palm_v14",
@@ -904,6 +1468,17 @@ class PalmFollowV14Service:
             self._palm_world_xyz = None
             with self._vis_lock:
                 self._vis_overlay = None
+            is_dedicated = self._dedicated_window
+            w_proc = self._worker_proc
+            w_mon = self._worker_mon_thread
+            w_lease = self._worker_lease_id
+            w_cam = self._worker_cam_id
+            w_hb = self._worker_last_hb_seq
+            self._dedicated_window = False
+            self._worker_proc = None
+            self._worker_mon_thread = None
+            self._worker_lease_id = None
+            self._worker_cam_id = None
             vt = self._vision_thread
             st = self._servo_thread
             backend = self._backend
@@ -915,6 +1490,36 @@ class PalmFollowV14Service:
             self._mj_pub = None
             if vt is not None and vt.is_alive():
                 self._closing_vision_thread = vt
+        if w_hb > 0 and hasattr(self.bridge, "bump_hb_seq"):
+            try:
+                self.bridge.bump_hb_seq(w_hb + 1)
+            except Exception:
+                pass
+        if w_lease:
+            try:
+                self.bridge.release_motion_lease(w_lease)
+            except Exception:
+                pass
+        if w_proc is not None or is_dedicated:
+            if w_proc is not None and w_proc.stdin is not None and w_proc.poll() is None:
+                cmd_name = "estop" if "estop" in reason else "stop"
+                line = json.dumps({"cmd": cmd_name}, ensure_ascii=False) + "\n"
+                with self._worker_stdin_lock:
+                    try:
+                        w_proc.stdin.write(line)
+                        w_proc.stdin.flush()
+                    except Exception:
+                        pass
+            reaper = threading.Thread(
+                target=self._terminate_and_restore_worker,
+                args=(w_proc, w_mon, w_cam),
+                kwargs={"wait_timeout_s": 2.5},
+                name="rebot-v14-worker-reaper",
+                daemon=True,
+            )
+            with self._lock:
+                self._worker_reaper_thread = reaper
+            reaper.start()
         cur = threading.current_thread()
         if st is not None and st.is_alive() and cur is not st:
             st.join(timeout=0.15)
@@ -940,6 +1545,7 @@ class PalmFollowV14Service:
                 ),
                 data={
                     "reason": reason,
+                    "dedicated_window": is_dedicated,
                     "frames_processed": self._frames_processed,
                     "servo_ticks": self._servo_ticks,
                     "vision_fps": round(self._vision_fps, 1),
@@ -958,7 +1564,40 @@ class PalmFollowV14Service:
             self._stop_evt.set()
             vt = self._vision_thread or self._closing_vision_thread
             st = self._servo_thread
+            is_dedicated = self._dedicated_window
+            w_proc = self._worker_proc
+            w_mon = self._worker_mon_thread
+            w_lease = self._worker_lease_id
+            w_cam = self._worker_cam_id
+            w_hb = self._worker_last_hb_seq
+            prior_reaper = self._worker_reaper_thread
+            self._dedicated_window = False
+            self._worker_proc = None
+            self._worker_mon_thread = None
+            self._worker_lease_id = None
+            self._worker_cam_id = None
             self._following = False
+        if w_hb > 0 and hasattr(self.bridge, "bump_hb_seq"):
+            try:
+                self.bridge.bump_hb_seq(w_hb + 1)
+            except Exception:
+                pass
+        if w_lease:
+            try:
+                self.bridge.release_motion_lease(w_lease)
+            except Exception:
+                pass
+        if w_proc is not None or is_dedicated:
+            if w_proc is not None and w_proc.stdin is not None and w_proc.poll() is None:
+                with self._worker_stdin_lock:
+                    try:
+                        w_proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                        w_proc.stdin.flush()
+                    except Exception:
+                        pass
+            self._terminate_and_restore_worker(w_proc, w_mon, w_cam, wait_timeout_s=3.0)
+        elif prior_reaper is not None and prior_reaper.is_alive() and threading.current_thread() is not prior_reaper:
+            prior_reaper.join(timeout=4.0)
         cur = threading.current_thread()
         if vt is not None and vt.is_alive() and cur is not vt:
             vt.join(timeout=2.0)
@@ -1048,11 +1687,13 @@ class PalmFollowV14Service:
         seq = 0
         lost_streak = 0
         last_cam_seq = -1
+        prev_following = bool(self._following)
         vis_fps_t0 = time.monotonic()
         vis_fps_frames = 0
         det_ms_sum = 0.0
         dt_vis = 1.0 / max(30.0, float(cfg.camera.fps))
         peek_fn = getattr(self.bridge, "read_camera_meta", None)
+        wait_fn = getattr(self.bridge, "wait_for_camera_frame", None)
         try:
             while not stop_evt.is_set():
                 t0 = time.perf_counter()
@@ -1060,11 +1701,15 @@ class PalmFollowV14Service:
                     stop_evt.wait(timeout=0.05)
                     continue
 
-                if callable(peek_fn):
+                if callable(wait_fn) and last_cam_seq >= 0:
+                    w_seq = wait_fn(self._cam_id, last_cam_seq, timeout_s=0.015)
+                    if w_seq > 0 and w_seq == last_cam_seq:
+                        continue
+                elif callable(peek_fn):
                     meta_peek = peek_fn(self._cam_id)
                     peek_seq = int(getattr(meta_peek, "seq", 0) or 0) if meta_peek is not None else 0
                     if peek_seq > 0 and peek_seq == last_cam_seq:
-                        stop_evt.wait(timeout=0.002)
+                        stop_evt.wait(timeout=0.001)
                         continue
 
                 frm = self.bridge.read_camera(self._cam_id)
@@ -1074,7 +1719,7 @@ class PalmFollowV14Service:
                 rgb, depth_m, meta = frm
                 frm_seq = int(getattr(meta, "seq", 0) or 0)
                 if frm_seq > 0 and frm_seq == last_cam_seq:
-                    stop_evt.wait(timeout=0.002)
+                    stop_evt.wait(timeout=0.001)
                     continue
                 if frm_seq > 0:
                     last_cam_seq = frm_seq
@@ -1089,12 +1734,13 @@ class PalmFollowV14Service:
                     cap_t = cap_ns * 1e-9
                 else:
                     cap_t = host_t
-                meas_t, hw_used = ts_cal.update(cap_t if cap_ns > 0 else None, host_t)
+                meas_t = max(host_t - 0.05, min(host_t, cap_t))
+                hw_used = False
 
                 t_det0 = time.perf_counter()
                 u_det, v_det, landmarks = detector.detect_rgb(rgb)
                 det_ms = (time.perf_counter() - t_det0) * 1000.0
-                proc_s = time.perf_counter() - t0
+                proc_s = max(0.0, time.perf_counter() - t_det0)
                 self._frames_processed += 1
                 vis_fps_frames += 1
                 det_ms_sum += det_ms
@@ -1112,13 +1758,24 @@ class PalmFollowV14Service:
                 out_u, out_v, src = lk_bridge.update_rgb(rgb, det_uv)
                 track = tracker.update((out_u, out_v) if out_u is not None else None)
 
+                cur_following = bool(self._following)
+                if cur_following and not prev_following and backend is not None:
+                    gripper_mapper.seed(backend.get_gripper_deg())
+                prev_following = cur_following
+
                 pinch_p1 = None
                 pinch_p2 = None
                 pinch_px_val = None
+                pinch_ratio_val = None
                 if landmarks is not None:
-                    pinch_px_val, pinch_p1, pinch_p2 = pinch_distance_px(landmarks, rgb.shape)
-                    if self._enable_gripper and self._following and backend is not None and src == "det":
-                        g_deg = gripper_mapper.update(pinch_px_val, host_t, self._joint_speed)
+                    pinch_ratio_val, pinch_px_val, pinch_p1, pinch_p2 = pinch_ratio_and_px(landmarks, rgb.shape)
+                    if self._enable_gripper and cur_following and backend is not None and src == "det":
+                        g_deg = gripper_mapper.update(
+                            pinch_px_val,
+                            host_t,
+                            self._joint_speed,
+                            pinch_ratio=pinch_ratio_val,
+                        )
                         self._pinch_frozen = gripper_mapper.frozen_by_motion
                         if g_deg is not None:
                             backend.set_gripper_deg(g_deg)
@@ -1198,6 +1855,7 @@ class PalmFollowV14Service:
                     "xyz_cam": p_cam_vis,
                     "pinch_pts": (pinch_p1, pinch_p2) if (pinch_p1 is not None and pinch_p2 is not None) else None,
                     "pinch_px": float(pinch_px_val) if pinch_px_val is not None else None,
+                    "pinch_ratio": float(pinch_ratio_val) if pinch_ratio_val is not None else None,
                     "pinch_frozen": bool(self._pinch_frozen),
                     "fsm_mode": self._fsm_mode.value,
                     "following": bool(self._following),
@@ -1331,9 +1989,15 @@ class PalmFollowV14Service:
                 elif perf_ticks >= 25 and self._servo_hz <= 0.0:
                     self._servo_hz = perf_ticks / max(1e-3, t0 - perf_t0)
 
-                tcp_p, tcp_r = backend.fk_only(telem.q_act)
-                cam_r = tcp_r @ pipeline.estimator.R_tcp_cam
-                cam_p = tcp_p + tcp_r @ pipeline.estimator.t_tcp_cam
+                est = pipeline._last_estimate
+                if est is not None:
+                    cam_p = est.cam_pos_act
+                    cam_r = est.cam_rot_act
+                    tcp_p = cam_p - (cam_r @ pipeline.estimator.R_tcp_cam.T) @ pipeline.estimator.t_tcp_cam
+                else:
+                    tcp_p, tcp_r = backend.fk_only(telem.q_act)
+                    cam_r = tcp_r @ pipeline.estimator.R_tcp_cam
+                    cam_p = tcp_p + tcp_r @ pipeline.estimator.t_tcp_cam
                 ray_end = cam_p + cam_r[:, 2] * self._distance_m
                 self._tcp_xyz = [round(float(x), 4) for x in tcp_p]
                 self._camera_ray_end_xyz = [round(float(x), 4) for x in ray_end]
@@ -1366,6 +2030,7 @@ class PalmFollowV14Service:
                     log_hub_event("palm_v14", "hard_wall_return_home", level="WARNING", summary="v14 hard wall reached -> moving slowly HOME")
                     self._following = False
                     backend.hold()
+                    backend.release_lease()
                     backend.move_to_joints(backend.home_joints, speed_deg_s=15.0, wait=True, cancel_event=stop_evt)
                     pipeline.reset(keep_pose_history=False)
                     pipeline.lock_current_orientation(backend.home_joints)
@@ -1423,7 +2088,7 @@ class PalmFollowV14Service:
 
     def get_vis_overlay(self, cam_id: str | None = None) -> dict[str, Any] | None:
         """Return latest lightweight 2D/3D hand landmark overlay for video stream rendering."""
-        if not self._active:
+        if not self._active or self._dedicated_window:
             return None
         with self._vis_lock:
             ov = self._vis_overlay
@@ -1475,17 +2140,29 @@ class PalmFollowV14Service:
                 if (backend is not None and self._virtual_preview)
                 else None
             )
-            g_deg = round(float(backend.get_gripper_deg()), 2) if backend is not None else 285.2
-            sensors = getattr(self.bridge, "sensor_daemon", None)
-            rates = dict(getattr(sensors, "capture_stats", {}).get(self._cam_id, {}))
-            if time.monotonic() - rates.pop("sample_time", 0) > 2:
-                drv = getattr(sensors, "_cam_drivers", {}).get(self._cam_id)
+            g_deg = (
+                round(float(self._worker_gripper_deg), 2)
+                if self._dedicated_window
+                else (round(float(backend.get_gripper_deg()), 2) if backend is not None else 285.2)
+            )
+            if self._dedicated_window:
                 rates = {
-                    "color_fps": 0,
-                    "depth_fps": 0,
-                    "palm_fast": bool(getattr(drv, "palm_fast", False)) if drv is not None else False,
-                    "camera_fallback": str(getattr(drv, "fallback_reason", "") or "") if drv is not None else "",
+                    "color_fps": round(self._worker_color_fps, 1),
+                    "depth_fps": round(self._worker_depth_fps, 1),
+                    "palm_fast": True,
+                    "camera_fallback": "",
                 }
+            else:
+                sensors = getattr(self.bridge, "sensor_daemon", None)
+                rates = dict(getattr(sensors, "capture_stats", {}).get(self._cam_id, {}))
+                if time.monotonic() - rates.pop("sample_time", 0) > 2:
+                    drv = getattr(sensors, "_cam_drivers", {}).get(self._cam_id)
+                    rates = {
+                        "color_fps": 0,
+                        "depth_fps": 0,
+                        "palm_fast": bool(getattr(drv, "palm_fast", False)) if drv is not None else False,
+                        "camera_fallback": str(getattr(drv, "fallback_reason", "") or "") if drv is not None else "",
+                    }
             mode_tag = "idle"
             if self._active:
                 mode_tag = "virtual_preview" if self._virtual_preview else getattr(self.bridge, "backend_name", "sim")
@@ -1493,9 +2170,12 @@ class PalmFollowV14Service:
                 "active": self._active,
                 "following": self._following,
                 "virtual_preview": self._virtual_preview,
+                "dedicated_window": self._dedicated_window,
+                "camera_resolution": self._camera_resolution,
+                "exposure_mode": self._exposure_mode,
                 "mode_tag": mode_tag,
                 **rates,
-                "preview_fps": getattr(self.bridge, "palm_preview_fps", 0.) if time.monotonic() - getattr(self.bridge, "palm_preview_at", 0.) < 2 else 0.,
+                "preview_fps": 0.0 if self._dedicated_window else (getattr(self.bridge, "palm_preview_fps", 0.) if time.monotonic() - getattr(self.bridge, "palm_preview_at", 0.) < 2 else 0.),
                 "speed_level": self._speed_level,
                 "speed_cap_rad_s": round(2.50 * self._speed_scale, 3),
                 "fsm_mode": self._fsm_mode.value,
@@ -1519,6 +2199,7 @@ class PalmFollowV14Service:
                 "vision_fps": round(self._vision_fps, 1) if self._active and time.monotonic() - self._last_vision_sample < 2 else 0.,
                 "servo_hz": round(self._servo_hz, 1) if self._active else 0.,
                 "det_avg_ms": round(self._det_avg_ms, 2),
+                "obs_age_ms_avg": round(self._obs_age_ms_avg, 1),
                 "shield_flags": self._shield_flags,
                 "last_error": self._last_error,
             }

@@ -950,6 +950,9 @@ def test_26_pose_fk_safety_and_excitation_span(preset: str, min_j5_span: float) 
     )
 
     keyframes, diag = build_gravity_excitation_keyframes(dyn, num_poses=26, safety_cfg=rob.safety_shield)
+    from rebot_contracts.workspace import RightWall
+    travel = [v[k] for v in diag["visits"] for k in ("pre_q","target_q","post_q") if v.get(k)]
+    RightWall.from_robot(rob).require_path(rob.home_joints_rad, [*travel, rob.home_joints_rad])
     assert len(keyframes) >= 26
     assert diag["fk_segment_checks_passed"] is True
     assert diag["min_manipulability"] >= 0.0018
@@ -969,7 +972,7 @@ def test_26_pose_fk_safety_and_excitation_span(preset: str, min_j5_span: float) 
     assert spans[1] >= 12.0
     assert spans[2] >= 3.5
     assert spans[3] >= 2.0
-    # The 95 g Case v3 has a lower wrist moment than the 320 g V1.
+    # The 78 g Case v3 assembly has a lower wrist moment than the 138 g V1 assembly.
     # Recompute a feasible span from two independently FK-checked wrist poses.
     reference = [np.array(q) for q in (
         [0.0, 1.34, 1.05, -1.22, 1.15, 0.30],

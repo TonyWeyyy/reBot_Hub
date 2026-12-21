@@ -175,6 +175,7 @@ def test_real_gravity_commit_requires_hover_and_persistence(profile, tmp_path, m
     from rebot_calib_plugins import plugin_entry as entry
     from rebot_core import PluginResult
     from rebot_contracts import ExecutionMode
+    from rebot_contracts.gravity_commissioning import GRAVITY_RUNTIME_FIELDS
 
     robot = profile.primary_robot()
     original = robot.mit_v15.model_copy(deep=True)
@@ -189,6 +190,12 @@ def test_real_gravity_commit_requires_hover_and_persistence(profile, tmp_path, m
     monkeypatch.setattr(entry, "get_assets_root", lambda: tmp_path)
     monkeypatch.setattr(entry, "save_profile_snapshot", Mock())
     monkeypatch.setattr(entry, "_measured", Mock())
+    monkeypatch.setattr(entry, "gravity_release", lambda *args: (True, ""))
+    def save_validated(fit, directory):
+        out = directory / candidate.name
+        out.write_bytes(candidate.read_bytes())
+        return out
+    monkeypatch.setattr(entry, "save_deferred_dynamics_snapshot", save_validated)
     wall = SimpleNamespace(signature="workcell", check_acceptance=lambda robot: True)
     monkeypatch.setattr(entry.RightWall, "from_robot", lambda robot: wall)
     poses = [[0.,.5,.5,.2,0.,0.]] * 3
@@ -201,15 +208,23 @@ def test_real_gravity_commit_requires_hover_and_persistence(profile, tmp_path, m
     hover = Mock(return_value=PluginResult(ok=hover_ok, summary="hover"))
     monkeypatch.setattr(entry, "_collect_gravity", collect)
     monkeypatch.setattr(entry, "_run_gravity_comp_test_plugin", hover)
-    bridge = SimpleNamespace(backend_name="real", set_gravity_scale=Mock(return_value={"ok":True}))
+    config = original.model_dump(mode="json")
+    runtime = dict(ok=True, gravity={k: config[k] for k in GRAVITY_RUNTIME_FIELDS},
+                   gravity_stale=True, gravity_verified_digest="", kp=[50.] * 6,
+                   kd_near=[2.] * 6, kd_far=[2.] * 6)
+    bridge = SimpleNamespace(backend_name="real", set_gravity_scale=Mock(return_value={"ok":True}),
+                             get_calibration_runtime=lambda: runtime,
+                             get_safety_status=lambda: SimpleNamespace(estop_latched=False, m6_fault_latched=False))
     ctx = SimpleNamespace(profile=profile, execution_mode=ExecutionMode.REAL_AUTO, bridge=bridge,
-                          persist_profile=Mock(return_value=save_ok), cancel_event=threading.Event())
+                          persist_profile=Mock(return_value=save_ok), cancel_event=threading.Event(),
+                          prepared_gravity_plan={"plan": {"validation_legs": []}},
+                          gravity_fit_artifact=__import__("types").SimpleNamespace(deferred_static_result=None))
     if not save_ok:
         with pytest.raises(RuntimeError, match="未保存"):
             entry._run_auto_gravity_friction_plugin(ctx,{})
     else:
         assert entry._run_auto_gravity_friction_plugin(ctx,{}).ok is hover_ok
-    hover.assert_called_once_with(ctx, {"test_poses_rad": poses})
+    hover.assert_called_once_with(ctx, {"test_poses_rad": poses, "_planned_legs": []})
     if hover_ok and save_ok:
         assert latest.read_text() == "validated"
         assert robot.calibration_status.gravity_verified_digest
@@ -300,3 +315,119 @@ def test_cbf_qp_no_osqp_deprecation_warning():
         res = filt.filter_velocity(np.array([0.8, 0.0, 0.0, 0.0, 0.0, 0.0]), np.array([0.15, 0.0, 0.2]), J, obs)
         assert res.solver_status in ("osqp_projected", "fallback_projected", "nominal_safe")
     assert not [w for w in caught if issubclass(w.category, PendingDeprecationWarning)]
+
+
+def test_rs_stationary_velocity_noise_clear_estop_and_safe_home_gravity_stale(profile, tmp_path, monkeypatch):
+    """Real RS encoders emit 0.05-0.21 rad/s zero-mean jitter while physically stationary."""
+    from unittest.mock import Mock
+    from fastapi.testclient import TestClient
+    from rebot_contracts.workspace import gravity_digest
+    from rebot_gateway import ReBotGatewayContext, create_gateway_app
+    from rebot_rt_daemon.backends import RealB601RSBackend
+    from rebot_rt_daemon.backends.base import BackendFeedback
+
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
+    ctx = ReBotGatewayContext(
+        get_hub_root() / "configs/profiles/b601_rs_workstation.yaml",
+        backend="mock",
+        socket_path=tmp_path / "gw.sock",
+        recordings_dir=tmp_path / "rec",
+        datasets_root=tmp_path / "ds",
+        rl_checkpoints_root=tmp_path / "rl",
+        generated_plugins_dir=tmp_path / "gen",
+    )
+    backend = Mock(spec=RealB601RSBackend)
+    q_fixed = np.array([0.0, 0.48, 0.58, 0.05, -0.10, 0.0], dtype=np.float64)
+    dq_cur = np.zeros(6, dtype=np.float64)
+    can_ok = [True]
+    backend.enabled = True
+    backend.bus_connected = True
+    backend.can_feedback_fresh = True
+    backend.feedback_ids = tuple(range(1, 8))
+    backend.can_ifindex = 42
+    backend.last_reply_mono = None
+    backend.last_reply_time = None
+    backend.send_mit = Mock(return_value=True)
+    backend.clear_faults = Mock()
+    def read_feedback():
+        backend.feedback_sample_time = time.monotonic()
+        return BackendFeedback(
+            q_act=q_fixed.copy(), dq_act=dq_cur.copy(), tau_act=np.zeros(6),
+            t_mos_c=np.full(7, 30.0), gripper_deg=180.0, gripper_vel_rad_s=0.0,
+            gripper_torque_nm=0.0, can_ok=can_ok[0],
+        )
+    backend.read_feedback = read_feedback
+    rt = ReBotRTDaemon(
+        ctx.profile,
+        backend_override="mock",
+        backend_instance=backend,
+        socket_path=tmp_path / "rt_noise.sock",
+        enable_keyboard_evdev=False,
+    )
+    rt.robot_cfg.calibration_status.gravity_stale = True
+    rt.robot_cfg.calibration_status.gravity_verified_digest = ""
+    ctx.bridge.backend_name = "real"
+    ctx.bridge._rpc_client = __import__("types").SimpleNamespace(call=rt._handle_rpc)
+    client = TestClient(create_gateway_app(ctx), base_url="http://127.0.0.1:8080", client=("127.0.0.1", 32000))
+    try:
+        # 1. Stationary RS noise across 25 ticks (real >=0.05s window matching 200 Hz control loop)
+        import time as _time
+        rng = np.random.default_rng(7)
+        for _ in range(25):
+            dq_cur[:] = rng.uniform(-0.18, 0.18, size=6)
+            rt._control_step(0.005)
+            _time.sleep(0.004)
+        rt.trigger_estop("test_noise_estop")
+        with pytest.raises(RuntimeError, match="200 ms"):
+            rt.clear_estop()
+        for _ in range(60):
+            dq_cur[:] = rng.uniform(-0.18, 0.18, size=6)
+            rt._control_step(0.005)
+            _time.sleep(0.004)
+        assert not rt.clear_estop().estop_latched
+
+        # 2. Genuine high speed still rejected -> HTTP 409 (not 500) and does NOT clear teleop E-Stop lock
+        rt.trigger_estop("test_motion_estop")
+        ctx.teleop_devices.on_estop()
+        clear_spy = Mock(wraps=ctx.teleop_devices.clear_estop_lock)
+        monkeypatch.setattr(ctx.teleop_devices, "clear_estop_lock", clear_spy)
+        dq_cur[:] = np.array([1.5, 0.0, 0.0, 0.0, 0.0, 0.0])
+        r_fail = client.post("/api/robot/clear_estop")
+        assert r_fail.status_code == 409
+        assert rt.get_safety_status().estop_latched
+        clear_spy.assert_not_called()
+
+        # Clear once calm again
+        dq_cur[:] = np.array([0.05, -0.06, 0.04, -0.05, 0.02, -0.03])
+        for _ in range(60):
+            rt._control_step(0.005)
+            _time.sleep(0.004)
+        r_ok = client.post("/api/robot/clear_estop")
+        assert r_ok.status_code == 200 and not r_ok.json()["safety"]["estop_latched"]
+        clear_spy.assert_called_once()
+
+        # 3. safe_home works under gravity_stale=True when CAN is healthy (no E-Stop latch, capped <=0.30)
+        can_ok[0] = True
+        r_home = client.post("/api/robot/safe_home")
+        assert r_home.status_code == 200
+        assert not r_home.json()["safety"]["estop_latched"]
+        assert r_home.json()["safety"]["active_mode"] == int(ControlMode.SAFE_HOMING)
+
+        # 4. safe_home with bad CAN raises 409 (never 200 ok=True)
+        can_ok[0] = False
+        r_bad = client.post("/api/robot/safe_home")
+        assert r_bad.status_code == 409
+        can_ok[0] = True
+
+        # 5. Split-process gravity_verified_digest RPC sync works and still rejects mismatches
+        scale = [0.0, 0.72, 0.85, 0.82, 0.0, 0.0]
+        with pytest.raises(RuntimeError, match="摘要校验"):
+            rt.set_gravity_scale(scale, gravity_stale=False, gravity_verified_digest="deadbeef")
+        cand = rt.robot_cfg.mit_v15.model_copy(deep=True)
+        cand.gravity_ff_scale = list(scale)
+        good_digest = gravity_digest(rt.right_wall.signature, cand)
+        upd = rt.set_gravity_scale(scale, gravity_stale=False, gravity_verified_digest=good_digest)
+        assert upd["ok"] is True and upd["gravity_stale"] is False
+        assert rt.robot_cfg.calibration_status.gravity_verified_digest == good_digest
+    finally:
+        rt.stop()

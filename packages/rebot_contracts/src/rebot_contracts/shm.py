@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import struct
 import time
-from multiprocessing import shared_memory
+from multiprocessing import resource_tracker, shared_memory
 from typing import Any
 
 import numpy as np
@@ -81,7 +81,13 @@ def _open_or_create_shm(name: str, size: int, create: bool) -> shared_memory.Sha
         shm = shared_memory.SharedMemory(name=clean_name, create=True, size=size)
         shm.buf[:size] = bytes(size)
         return shm
-    return shared_memory.SharedMemory(name=clean_name, create=False)
+    shm = shared_memory.SharedMemory(name=clean_name, create=False)
+    # Non-creator processes must NOT unlink the owner's SHM segment on exit via Python's resource_tracker.
+    try:
+        resource_tracker.unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    return shm
 
 
 class _BaseShmChannel:
@@ -436,9 +442,9 @@ class ShmCameraRingBuffer(_BaseShmChannel):
         )
         rgb_off = off + _CAM_SLOT_HDR_SIZE
         depth_off = rgb_off + self._rgb_nbytes
-        buf[rgb_off:depth_off] = np.ascontiguousarray(rgb).tobytes()
+        buf[rgb_off:depth_off] = memoryview(np.ascontiguousarray(rgb)).cast("B")
         if depth_m is not None:
-            buf[depth_off : depth_off + self._depth_nbytes] = np.ascontiguousarray(depth_m).tobytes()
+            buf[depth_off : depth_off + self._depth_nbytes] = memoryview(np.ascontiguousarray(depth_m)).cast("B")
 
         # Finalize seqlock and publish latest slot index
         struct.pack_into("<Q", buf, off, ver + 2)
@@ -498,7 +504,7 @@ class ShmCameraRingBuffer(_BaseShmChannel):
         return None
 
     def read_latest(
-        self, max_retries: int = 8, max_age_s: float | None = None
+        self, max_retries: int = 8, max_age_s: float | None = None, *, include_depth: bool = True
     ) -> tuple[np.ndarray, np.ndarray | None, CameraFrameMeta] | None:
         try:
             buf = self._shm.buf
@@ -515,9 +521,17 @@ class ShmCameraRingBuffer(_BaseShmChannel):
                 hdr = struct.unpack_from(_CAM_SLOT_HDR_FMT, buf, off)
                 rgb_off = off + _CAM_SLOT_HDR_SIZE
                 depth_off = rgb_off + self._rgb_nbytes
-                rgb_bytes = bytes(buf[rgb_off:depth_off])
                 has_depth = bool(hdr[27])
-                depth_bytes = bytes(buf[depth_off : depth_off + self._depth_nbytes]) if has_depth else None
+                rgb = np.frombuffer(buf, dtype=np.uint8, count=self._rgb_nbytes, offset=rgb_off).reshape(
+                    (self.height, self.width, 3)
+                ).copy()
+                depth = (
+                    np.frombuffer(buf, dtype=np.float32, count=self.width * self.height, offset=depth_off).reshape(
+                        (self.height, self.width)
+                    ).copy()
+                    if (has_depth and include_depth)
+                    else None
+                )
                 v2 = struct.unpack_from("<Q", buf, off)[0]
                 if v1 == v2:
                     meta = self._unpack_meta(hdr)
@@ -530,12 +544,6 @@ class ShmCameraRingBuffer(_BaseShmChannel):
                         age_s = (time.monotonic_ns() - meta.monotonic_ns) * 1e-9
                         if age_s > max_age_s:
                             return None
-                    rgb = np.frombuffer(rgb_bytes, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
-                    depth = (
-                        np.frombuffer(depth_bytes, dtype=np.float32).reshape((self.height, self.width)).copy()
-                        if depth_bytes is not None
-                        else None
-                    )
                     return rgb, depth, meta
         except (TypeError, BufferError):
             return None

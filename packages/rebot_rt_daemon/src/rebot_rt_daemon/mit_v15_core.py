@@ -111,7 +111,7 @@ def compute_p1_mit_step(
 
     # Direction conflict or stale arrival guard
     if (abs(err_total) > 0.0035 and dq_clamped * err_total < 0.0) or (
-        elapsed > 1.5 * foh_upper_dt_s and abs(err_total) < 0.0035
+        elapsed > 1.5 * foh_upper_dt_s and abs(err_total) < 1e-4
     ):
         dq_raw = 0.0
     else:

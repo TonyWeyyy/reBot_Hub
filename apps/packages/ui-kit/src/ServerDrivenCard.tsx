@@ -19,6 +19,7 @@ import {
 import type {
   DetectedObject,
   ExecutionMode,
+  FreeTeachStatus,
   GraspActionMode,
   GraspAlgorithm,
   GravityCompTestStatus,
@@ -34,6 +35,7 @@ export interface CardLiveTelemetry {
   jointsDeg?: number[];
   totalForceAdc?: number;
   freeTeachActive?: boolean;
+  freeTeach?: FreeTeachStatus;
   motorsEnabled?: boolean;
   executionMode?: ExecutionMode;
   isRealBackend?: boolean;
@@ -87,6 +89,12 @@ interface ServerDrivenCardProps {
   onHandEyeDeleteOutlier?: (sampleIdx: number, card: UICardSchema) => void;
   onHandEyeForceSave?: (card: UICardSchema) => void;
   onVisionGraspConfigChange?: (patch: VisionGraspConfigPatch, card: UICardSchema) => void;
+  onTeachSavePath?: (
+    name: string,
+    overwrite: boolean,
+    card: UICardSchema
+  ) => Promise<{ ok: boolean; error?: string; message?: string } | void>;
+  onTeachReplayPath?: (pathName: string, mode: "dry" | "run", speedScale: number, card: UICardSchema) => void;
 }
 
 const RISK_STYLE: Record<string, string> = {
@@ -105,6 +113,7 @@ const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" |
   resume_all: { label: "全部继续", kind: "primary" },
   edit_in_graph: { label: "在任务图编辑", kind: "ghost" },
   open_calibration: { label: "前往标定中心", kind: "primary" },
+  open_wall_acceptance: { label: "前往右侧边界现场验收", kind: "primary" },
   home_enter_free_teach: { label: "进入自由拖动", kind: "ghost" },
   home_save_current: { label: "保存当前为 HOME", kind: "primary" },
   home_exit_free_teach: { label: "退出自由拖动", kind: "ghost" },
@@ -146,7 +155,17 @@ const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" |
   grasp_execute_full: { label: "一键闭环（默认位姿→识别→抓取）", kind: "primary" },
   grasp_execute_now: { label: "立即抓取选中目标", kind: "ghost" },
   grasp_switch_real_auto: { label: "切至真机 Auto", kind: "primary" },
+  teach_session_toggle: { label: "开始拖动 / 暂停锁死 (Space)", kind: "primary" },
+  teach_session_gripper: { label: "开合夹爪 (G)", kind: "ghost" },
+  teach_session_finish: { label: "结束并命名 (Enter)", kind: "primary" },
+  teach_session_discard: { label: "放弃本次示教", kind: "danger" },
+  teach_replay_dry: { label: "3D 影子预演", kind: "ghost" },
+  teach_replay_run: { label: "批准并运行", kind: "primary" },
+  teach_replay_pause: { label: "暂停 / 继续 (Space)", kind: "ghost" },
+  teach_replay_stop: { label: "中止回放 (Esc)", kind: "danger" },
   safe_home_now: { label: "L0 安全归零 HOME", kind: "ghost" },
+  retry: { label: "重试失败节点", kind: "primary" },
+  replan: { label: "重新规划", kind: "ghost" },
   cancel: { label: "取消", kind: "danger" },
   reject: { label: "拒绝", kind: "danger" },
 };
@@ -193,10 +212,12 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
   onHandEyeDeleteOutlier,
   onHandEyeForceSave,
   onVisionGraspConfigChange,
+  onTeachSavePath,
+  onTeachReplayPath,
 }) => {
   const nodesField = card.fields.find((f) => f.name === "nodes")?.value;
   const stepList = Array.isArray(nodesField) ? nodesField.map(String) : [];
-  const otherFields = card.fields.filter((f) => f.name !== "nodes");
+  const otherFields = card.fields.filter((f) => f.name !== "nodes" && f.name !== "revision" && !(card.card_id.startsWith("teach_session_") && ["当前状态", "全局键盘"].includes(f.name)));
 
   const isGripperWizard =
     card.card_type === "CalibrationWizardCard" &&
@@ -216,6 +237,36 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
     (card.card_id.startsWith("wizard_grav_") || card.actions.some((a) => a.startsWith("grav_")));
   const isVisualGraspWizard =
     card.card_type === "VisualGraspCard" || card.card_id.startsWith("wizard_grasp_");
+  const isTeachSessionCard =
+    card.card_type === "TeachPathCard" && card.card_id.startsWith("teach_session_");
+  const isTeachReplayCard =
+    card.card_type === "TeachPathCard" && card.card_id.startsWith("teach_replay_");
+  const ftLive = liveTelemetry?.freeTeach;
+  const currentTeachSession = !ftLive?.legacy_mode && card.card_id === `teach_session_${ftLive?.session_id}`;
+  const ftState = isTeachSessionCard && !currentTeachSession ? "idle" : ftLive?.state || "idle";
+  const canRunReplay = card.actions.includes("teach_replay_run") &&
+    (!liveTelemetry?.isRealBackend || ["REAL_STEP", "REAL_AUTO"].includes(liveTelemetry.executionMode || "")) &&
+    card.fields.find((field) => field.name === "执行模式")?.value === liveTelemetry?.executionMode;
+  const teachPathNameField = String(
+    card.fields.find((f) => f.name === "path_name")?.value ??
+      card.title.replace(/^回放示教路径\s*·\s*/, "") ??
+      ""
+  ).trim();
+  const [teachNameDraft, setTeachNameDraft] = useState("");
+  const [teachDuplicateName, setTeachDuplicateName] = useState<string | null>(null);
+  const [teachSaveBusy, setTeachSaveBusy] = useState(false);
+  const [teachSaveMsg, setTeachSaveMsg] = useState<string>("");
+  const [teachSpeedScale, setTeachSpeedScale] = useState<number>(() => {
+    const raw = Number(card.fields.find((f) => f.name === "速度倍率")?.value ?? 1.0);
+    return Number.isFinite(raw) && raw > 0 ? raw : 1.0;
+  });
+  const teachNameInputRef = useRef<HTMLInputElement | null>(null);
+  React.useEffect(() => {
+    if (isTeachSessionCard && ftState === "naming") {
+      const timer = setTimeout(() => teachNameInputRef.current?.focus(), 60);
+      return () => clearTimeout(timer);
+    }
+  }, [isTeachSessionCard, ftState]);
   const isPalmCard = card.fields.some(
     (f) => (f.name === "skill" || f.name === "controller") && String(f.value).includes("palm")
   );
@@ -305,6 +356,9 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
   };
 
   const visibleActions = React.useMemo(() => {
+    if (isTeachSessionCard || isTeachReplayCard) {
+      return [];
+    }
     let list = showGripperControls && onGripperJogDelta
       ? card.actions.filter((act) => act !== "gripper_jog_close" && act !== "gripper_jog_open")
       : card.actions;
@@ -326,7 +380,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
       }
     }
     return list;
-  }, [card.actions, showGripperControls, onGripperJogDelta, isHandeyeWizard, heWorkflowMode, heDragActive]);
+  }, [card.actions, showGripperControls, onGripperJogDelta, isHandeyeWizard, heWorkflowMode, heDragActive, isTeachSessionCard, isTeachReplayCard]);
 
   return (
     <div className={`rb-sdui-card ${isVisualGraspWizard ? "rb-vg-card" : ""} ${isBusy || vgActiveBusy ? "is-busy" : ""}`}>
@@ -1316,6 +1370,263 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
         </div>
       )}
 
+      {isTeachSessionCard && currentTeachSession && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            padding: "8px 10px",
+            borderRadius: 8,
+            border: "1px solid var(--border)",
+            background: "var(--surface-2, rgba(255,255,255,0.03))",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <span className={`rb-pill rb-mono ${ftState === "recording" ? "rb-pill-ok" : ftState === "paused" || ftState === "naming" ? "rb-pill-warn" : ""}`}>
+              {ftState === "armed"
+                ? "🔒 已锁死待命 · 按 Space 开始拖动"
+                : ftState === "recording"
+                ? "🟢 拖动录制中 · Space 暂停锁死 · G 夹爪 · Enter 结束"
+                : ftState === "paused"
+                ? "🟡 已暂停锁死 · Space 继续 · G 原地开合夹爪 · Enter 结束"
+                : ftState === "naming"
+                ? "✏️ 示教已结束（已锁死）· 请输入路径名称"
+                : ftLive?.last_saved_path_name
+                ? `✅ 已保存：${ftLive.last_saved_path_name}`
+                : "待机"}
+            </span>
+            <span className="rb-pill rb-mono" title={ftLive?.evdev_error || ""}>
+              {ftLive?.evdev_active ? "全局键盘 ON" : "界面热键"}
+            </span>
+          </div>
+
+          <div className="rb-mono" style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 11, opacity: 0.9 }}>
+            <span>帧数: {ftLive?.frames_recorded ?? 0}</span>
+            <span>有效时长: {(ftLive?.duration_s ?? 0).toFixed(1)}s</span>
+            <span>分段: {ftLive?.segment_count ?? 0}</span>
+            <span>
+              夹爪: {ftLive?.gripper_open ? "张开" : "闭合"} ({(ftLive?.gripper_deg ?? 0).toFixed(0)}°) · 动作 {ftLive?.gripper_events ?? 0} 次
+            </span>
+          </div>
+
+          {ftLive?.input_error && <div role="alert">{ftLive.input_error}</div>}
+          {ftLive?.guard_reason && (
+            <div className="rb-sdui-inline-status is-warn">
+              <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+              <span>实时控制提示：{ftLive.guard_reason}</span>
+            </div>
+          )}
+
+          {ftState === "naming" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  ref={teachNameInputRef}
+                  type="text"
+                  className="rb-input rb-mono"
+                  style={{ flex: 1, minWidth: 180 }}
+                  placeholder="输入路径名称（支持中文/英文，如 倒水路径）"
+                  value={teachNameDraft}
+                  onChange={(e) => {
+                    setTeachNameDraft(e.target.value);
+                    setTeachDuplicateName(null);
+                    setTeachSaveMsg("");
+                  }}
+                  onKeyDown={(e) => {
+                    if (!e.nativeEvent.isComposing && !e.repeat && e.key === "Enter" && teachNameDraft.trim() && !teachSaveBusy && onTeachSavePath) {
+                      e.preventDefault();
+                      setTeachSaveBusy(true);
+                      void onTeachSavePath(teachNameDraft.trim(), false, card)
+                        .then((res) => {
+                          if (res && !res.ok && res.error === "name_exists") {
+                            setTeachDuplicateName(teachNameDraft.trim());
+                            setTeachSaveMsg(`路径「${teachNameDraft.trim()}」已存在，请覆盖或更换名称。`);
+                          } else if (res && res.ok) {
+                            setTeachDuplicateName(null);
+                            setTeachSaveMsg(res.message || "已保存示教路径。");
+                            setTeachNameDraft("");
+                          }
+                        })
+                        .finally(() => setTeachSaveBusy(false));
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="rb-btn rb-btn-primary"
+                  disabled={!teachNameDraft.trim() || teachSaveBusy}
+                  onClick={() => {
+                    if (!onTeachSavePath) return;
+                    setTeachSaveBusy(true);
+                    void onTeachSavePath(teachNameDraft.trim(), false, card)
+                      .then((res) => {
+                        if (res && !res.ok && res.error === "name_exists") {
+                          setTeachDuplicateName(teachNameDraft.trim());
+                          setTeachSaveMsg(`路径「${teachNameDraft.trim()}」已存在，请覆盖或更换名称。`);
+                        } else if (res && res.ok) {
+                          setTeachDuplicateName(null);
+                          setTeachSaveMsg(res.message || "已保存示教路径。");
+                          setTeachNameDraft("");
+                        }
+                      })
+                      .finally(() => setTeachSaveBusy(false));
+                  }}
+                >
+                  <Check size={11} />
+                  保存路径
+                </button>
+                {teachDuplicateName && (
+                  <button
+                    type="button"
+                    className="rb-btn rb-btn-danger"
+                    disabled={teachSaveBusy}
+                    onClick={() => {
+                      if (!onTeachSavePath) return;
+                      setTeachSaveBusy(true);
+                      void onTeachSavePath(teachDuplicateName, true, card)
+                        .then((res) => {
+                          if (res && res.ok) {
+                            setTeachDuplicateName(null);
+                            setTeachSaveMsg(res.message || "已覆盖保存。");
+                            setTeachNameDraft("");
+                          }
+                        })
+                        .finally(() => setTeachSaveBusy(false));
+                    }}
+                  >
+                    覆盖保存
+                  </button>
+                )}
+                <button type="button" className="rb-btn" onClick={() => onAction("teach_session_discard", card)}>
+                  <X size={11} />
+                  放弃
+                </button>
+              </div>
+              {teachSaveMsg && <span style={{ fontSize: 11, opacity: 0.85 }}>{teachSaveMsg}</span>}
+              {ftLive?.paths_dir && (
+                <span className="rb-mono rb-muted" style={{ fontSize: 10 }}>
+                  保存目录: {ftLive.paths_dir}
+                </span>
+              )}
+            </div>
+          ) : (ftState === "armed" || ftState === "recording" || ftState === "paused") ? (
+            <div className="rb-sdui-actions" style={{ marginTop: 2 }}>
+              <button type="button" className="rb-btn rb-btn-primary" onClick={() => onAction("teach_session_toggle", card)}>
+                <Hand size={11} />
+                {ftState === "armed" ? "开始拖动 (Space)" : ftState === "recording" ? "暂停锁死 (Space)" : "继续拖动 (Space)"}
+              </button>
+              <button type="button" className="rb-btn" onClick={() => onAction("teach_session_gripper", card)}>
+                {ftLive?.gripper_open ? "闭合夹爪 (G)" : "张开夹爪 (G)"}
+              </button>
+              <button type="button" className="rb-btn rb-btn-primary" onClick={() => onAction("teach_session_finish", card)}>
+                <Check size={11} />
+                结束并命名 (Enter)
+              </button>
+              <button type="button" className="rb-btn rb-btn-danger" onClick={() => onAction("teach_session_discard", card)}>
+                <X size={11} />
+                放弃
+              </button>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {isTeachReplayCard && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            padding: "8px 10px",
+            borderRadius: 8,
+            border: "1px solid var(--border)",
+            background: "var(--surface-2, rgba(255,255,255,0.03))",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span className="rb-muted" style={{ fontSize: 11 }}>速度倍率:</span>
+            {([0.5, 0.75, 1.0, 1.2] as const).map((sp) => (
+              <button
+                key={sp}
+                type="button"
+                className={`rb-mini-btn rb-mono ${Math.abs(teachSpeedScale - sp) < 0.01 ? "is-active" : ""}`}
+                onClick={() => setTeachSpeedScale(sp)}
+              >
+                {sp}x
+              </button>
+            ))}
+          </div>
+
+          {ftLive?.replay_path_name === teachPathNameField && ftLive.replay_error && (
+            <div role="alert">{ftLive.replay_error === "cancelled" ? "回放已中止" : `回放失败：${ftLive.replay_error}`}</div>
+          )}
+          {ftLive && (ftLive.replaying || ftLive.replay_paused) && ftLive.replay_path_name === teachPathNameField ? (
+            <>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div style={{ flex: 1, height: 6, borderRadius: 4, background: "rgba(128,128,128,0.25)", overflow: "hidden" }}>
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.round((ftLive.replay_progress ?? 0) * 100))}%`,
+                      height: "100%",
+                      background: ftLive.replay_paused ? "var(--warn, #f59e0b)" : "var(--accent, #3b82f6)",
+                      transition: "width 120ms linear",
+                    }}
+                  />
+                </div>
+                <span className="rb-mono" style={{ fontSize: 11 }}>
+                  {Math.round((ftLive.replay_progress ?? 0) * 100)}% ({ftLive.replay_step ?? 0}/{ftLive.replay_total ?? 0})
+                </span>
+              </div>
+              <div className="rb-sdui-actions" style={{ marginTop: 2 }}>
+                <button type="button" className="rb-btn" onClick={() => onAction("teach_replay_pause", card)}>
+                  {ftLive.replay_paused ? "继续回放 (Space)" : "暂停回放 (Space)"}
+                </button>
+                <button type="button" className="rb-btn rb-btn-danger" onClick={() => onAction("teach_replay_stop", card)}>
+                  <X size={11} />
+                  中止 (Esc)
+                </button>
+              </div>
+            </>
+          ) : !card.actions.length ? (
+            <span className="rb-muted">本次审批已结束</span>
+          ) : (
+            <div className="rb-sdui-actions" style={{ marginTop: 2 }}>
+              <button
+                type="button"
+                className="rb-btn"
+                onClick={() =>
+                  onTeachReplayPath
+                    ? onTeachReplayPath(teachPathNameField, "dry", teachSpeedScale, card)
+                    : onAction("teach_replay_dry", card)
+                }
+              >
+                <Play size={11} />
+                3D 影子预演
+              </button>
+              <button
+                type="button"
+                className="rb-btn rb-btn-primary"
+                disabled={!canRunReplay}
+                title={canRunReplay ? "" : "请在可执行模式下重新申请回放"}
+                onClick={() =>
+                  onTeachReplayPath
+                    ? onTeachReplayPath(teachPathNameField, "run", teachSpeedScale, card)
+                    : onAction("teach_replay_run", card)
+                }
+              >
+                <Play size={11} />
+                批准并运行
+              </button>
+              <button type="button" className="rb-btn rb-btn-danger" onClick={() => onAction("cancel", card)}>
+                <X size={11} />
+                取消
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {visibleActions.length > 0 && (
         <div className="rb-sdui-actions">
           {visibleActions.map((act) => {
@@ -1356,7 +1667,8 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
               ((act === "grav_save_scale" || act === "grav_reset_scale") &&
                 gravLive !== undefined &&
                 !Boolean(gravLive.has_unsaved_changes)) ||
-              (act === "handeye_start_auto" && heAutoRunning) ||
+              (act === "handeye_start_auto" && (heAutoRunning || Boolean(liveTelemetry?.isRealBackend && heLive?.gravity_stale))) ||
+              (act === "handeye_enter_free_teach" && Boolean(liveTelemetry?.isRealBackend && heLive?.gravity_stale)) ||
               (act === "handeye_solve" && Boolean(heLive) && (heLive?.sample_count ?? 0) < 4) ||
               (act === "handeye_clear_samples" && Boolean(heLive) && (heLive?.sample_count ?? 0) === 0) ||
               (vgDragActive &&

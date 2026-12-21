@@ -37,7 +37,7 @@ def test_build_and_parity_gemini2_rigid_profile(tmp_path: Path) -> None:
     prof = load_profile(hub / "configs" / "profiles" / "b601_rs_gemini2_rigid_tactile.yaml")
     res = build_and_sync_profile(prof, output_base_dir=tmp_path / "compiled", snapshot_dir=tmp_path / "snaps")
     assert res.parity.passed, f"Parity failed: {res.parity}"
-    assert abs(res.assembled.total_payload_mass_kg - 0.320) < 1e-4
+    assert abs(res.assembled.total_payload_mass_kg - 0.13767) < 1e-4
 
 
 def test_custom_cad_mm_auto_scale_and_assembly_parity(tmp_path: Path) -> None:
@@ -65,7 +65,7 @@ def test_custom_cad_mm_auto_scale_and_assembly_parity(tmp_path: Path) -> None:
     )
     res = build_and_sync_profile(prof, output_base_dir=tmp_path / "compiled", snapshot_dir=tmp_path / "snaps")
     assert res.parity.passed, f"Custom CAD assembly parity failed: {res.parity}"
-    assert abs(res.assembled.total_payload_mass_kg - (0.095 + 0.12)) < 1e-4
+    assert abs(res.assembled.total_payload_mass_kg - (0.07804 + 0.12)) < 1e-4
 
 
 def _make_sample_step_file(step_path: Path) -> None:

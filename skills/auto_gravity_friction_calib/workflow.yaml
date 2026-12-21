@@ -18,5 +18,5 @@ nodes:
     plugin: "calibration.auto_gravity_friction"
     params:
       max_speed_rad_s: 0.28
-      num_poses: 16
+      num_poses: 40
       bidirectional: true

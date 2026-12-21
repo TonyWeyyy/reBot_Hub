@@ -65,6 +65,8 @@ class HybridTaskGraphEngine:
         self.vision_config_store = vision_config_store
 
         self._lock = threading.RLock()
+        self.motion_lock = threading.RLock()
+        self.real_motion_interlock: Callable[[], None] | None = None
         self._graph: HybridTaskGraphSpec | None = None
         self._run_id: str = ""
         self._status: str = "idle"  # idle | running | paused | succeeded | failed | cancelled
@@ -141,6 +143,10 @@ class HybridTaskGraphEngine:
     def update_graph(self, graph: HybridTaskGraphSpec) -> dict[str, Any]:
         """Update editable graph definition (params, breakpoints, streaming filters, node topology)."""
         with self._lock:
+            if (self._status in ("running", "paused") and getattr(self.bridge, "backend_name", None) == "real"
+                    and any(n.plugin == "calibration.auto_gravity_friction"
+                            for g in (self._graph, graph) if g for n in g.nodes)):
+                raise ValueError("重力标定运行期间不可修改任务图，请结束后重新预检")
             self._graph = graph.model_copy(deep=True)
             for node in self._graph.nodes:
                 self._node_states.setdefault(node.id, NodeRunState(node_id=node.id))
@@ -151,11 +157,63 @@ class HybridTaskGraphEngine:
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         return HybridTaskGraphSpec.model_validate(raw)
 
+    def check_wall_preflight(self, graph, execution_mode=None):
+        """Reject before replacing a running graph or releasing any interactive control."""
+        from rebot_contracts.workspace import MotionSafetyScope, graph_scope
+        mode = execution_mode or graph.execution_mode
+        if (getattr(self.bridge, "backend_name", None) == "real" and mode not in
+                (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP, ExecutionMode.REAL_DRY_RUN)
+                and any(n.plugin == "calibration.auto_gravity_friction" for n in graph.nodes)):
+            raise ValueError("真机重力标定仅支持真机执行或 Dry-Run")
+        if getattr(self.bridge, "backend_name", None) != "real" or mode not in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
+            return
+        if graph_scope(n.plugin for n in graph.nodes) == MotionSafetyScope.NORMAL:
+            return
+        if all(n.plugin == "calibration.dynamic_sdp_sysid" and
+               n.params.get("phase", "preflight") == "preflight" for n in graph.nodes):
+            return
+        status = self.bridge.get_safety_status()
+        if not status.rt_connected:
+            raise ValueError("实时服务离线，无法核对右侧边界验收")
+        if not status.right_wall_verified:
+            reason = status.right_wall_reason or "右侧 340 mm 边界待验收"
+            message = f"right_wall: {reason}。请在「电机与总线 → 右侧边界现场验收」核对实测记录。可先使用 Dry-Run 预演"
+            log_hub_event("task_graph", "wall_preflight_blocked", level="WARNING", summary=message,
+                          data={"graph_id": graph.graph_id, "signature": status.right_wall_signature})
+            raise ValueError(message)
+        gravity_nodes = [n for n in graph.nodes if n.plugin == "calibration.auto_gravity_friction"]
+        if gravity_nodes:
+            from rebot_contracts.gravity_commissioning import gravity_release
+            nodes = graph.nodes
+            if (len(gravity_nodes) != 1 or len(nodes) not in (1, 2) or nodes[-1] is not gravity_nodes[0]
+                    or any(n.kind != "action" or n.on_failure or n.on_success for n in nodes)
+                    or (len(nodes) == 2 and (nodes[0].plugin != "teleop.move_ready"
+                        or nodes[0].next not in (None, "", nodes[1].id)
+                        or any(k in nodes[0].params for k in
+                               ("q_target_rad", "use_vision_obs_pose", "gripper_deg", "close_gripper",
+                                "gripper_action", "steps"))))
+                    or nodes[-1].next):
+                raise ValueError("真机重力标定仅支持单独标定或默认就绪位后标定的任务图")
+            allowed, reason = gravity_release(self.profile.primary_robot(), status.right_wall_signature,
+                                              gravity_nodes[0].params)
+            if not allowed:
+                raise ValueError(reason)
+
     def start_async(self, graph: HybridTaskGraphSpec, *, start_node_id: str | None = None) -> str:
         """Start graph execution on a background thread; returns run_id."""
+        self.check_wall_preflight(graph)
+        if (getattr(self.bridge, "backend_name", None) == "real" and graph.execution_mode in
+                (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP) and start_node_id
+                and any(n.plugin == "calibration.auto_gravity_friction" for n in graph.nodes)
+                and start_node_id != graph.nodes[0].id):
+            raise ValueError("真机重力标定必须从预检后的首节点开始")
         old_thread: threading.Thread | None = None
         with self._lock:
             if self._worker_thread is not None and self._worker_thread.is_alive():
+                if (getattr(self.bridge, "backend_name", None) == "real"
+                        and any(n.plugin == "calibration.auto_gravity_friction"
+                                for g in (self._graph, graph) if g for n in g.nodes)):
+                    raise ValueError("重力标定或回滚尚未结束，请等待任务完全停止")
                 old_thread = self._worker_thread
                 self._cancel_evt.set()
                 self._gate_action = "cancel"
@@ -164,7 +222,15 @@ class HybridTaskGraphEngine:
         if old_thread is not None:
             old_thread.join(timeout=2.5)
 
-        with self._lock:
+        with self.motion_lock, self._lock:
+            if (getattr(self.bridge, "backend_name", None) == "real"
+                    and graph.execution_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP)):
+                if self.real_motion_interlock is not None:
+                    self.real_motion_interlock()
+                if (self._status in ("running", "paused") and
+                        any(n.plugin == "calibration.auto_gravity_friction"
+                            for g in (self._graph, graph) if g for n in g.nodes)):
+                    raise ValueError("重力标定或其他任务尚未结束")
             self._graph = graph.model_copy(deep=True)
             self._run_id = f"run_{uuid.uuid4().hex[:10]}"
             self._status = "running"
@@ -269,8 +335,23 @@ class HybridTaskGraphEngine:
                 resolved[k] = v
         return resolved
 
+    def _invalidate_gravity_on_fault(self, expected_epoch=None):
+        if (getattr(self.bridge, "backend_name", None) != "real" or not self._graph
+                or self._graph.execution_mode not in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP)):
+            return
+        nodes = [n for n in self._graph.nodes if n.plugin == "calibration.auto_gravity_friction"]
+        if not nodes:
+            return
+        safety = self.bridge.get_safety_status()
+        if (safety.estop_latched or safety.m6_fault_latched or
+                (expected_epoch is not None and safety.safety_fault_epoch != expected_epoch)):
+            from rebot_contracts.gravity_commissioning import invalidate_gravity_release
+            invalidate_gravity_release(self.profile.primary_robot(), safety.right_wall_signature,
+                                       None, safety.estop_source or safety.m6_reason or "safety_epoch_changed")
+
     def _run_loop(self, start_node_id: str | None) -> None:
         assert self._graph is not None
+        gravity_epoch = None
         try:
             with self._lock:
                 order = [n.id for n in self._graph.nodes]
@@ -283,6 +364,30 @@ class HybridTaskGraphEngine:
             cur_id: str | None = start_node_id or order[0]
             loop_counts: dict[str, int] = {}
             step_mode = self._graph.execution_mode == ExecutionMode.REAL_STEP
+            prepared_gravity = None
+            gravity_nodes = [n for n in self._graph.nodes if n.plugin == "calibration.auto_gravity_friction"]
+            if (gravity_nodes and getattr(self.bridge, "backend_name", None) == "real"
+                    and self._graph.execution_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP)):
+                gravity_epoch = self.bridge.get_safety_status().safety_fault_epoch
+                plugin = self.registry.get("calibration.auto_gravity_friction")
+                if not plugin or not getattr(plugin, "prepare", None):
+                    raise ValueError("重力标定预检不可用")
+                pre_ctx = PluginExecutionContext(bridge=self.bridge, belief=self.belief, profile=self.profile,
+                    vram=self.vram, execution_mode=self._graph.execution_mode, cancel_event=self._cancel_evt,
+                    log_fn=self._log)
+                self._log("info", "正在预检完整重力标定路径，尚未发送运动命令")
+                gravity_params = dict(gravity_nodes[0].params)
+                cap = self._graph.global_safety.get("max_speed_rad_s")
+                if cap is not None:
+                    gravity_params["max_speed_rad_s"] = min(float(gravity_params.get("max_speed_rad_s", .28)),
+                                                           max(.05, min(1., float(cap))))
+                ready_speed = (float(self._graph.nodes[0].params.get("max_speed_rad_s", .28))
+                               if len(self._graph.nodes) == 2 else .28)
+                prepared_gravity = plugin.prepare(pre_ctx, gravity_params,
+                    move_ready=len(self._graph.nodes) == 2,
+                    ready_speed=min(ready_speed, max(.05, min(1., float(cap)))) if cap is not None else ready_speed)
+                if prepared_gravity["fault_epoch"] != gravity_epoch:
+                    raise ValueError("预检期间保护状态已变化，请重新验收")
 
             while cur_id is not None and not self._cancel_evt.is_set():
                 # Refresh node map and order in case operator edited topology/params live
@@ -296,6 +401,7 @@ class HybridTaskGraphEngine:
                 # Fail fast if L0 hardware E-Stop or M6 fault latched
                 safety = self.belief.safety
                 if safety.estop_latched or safety.m6_fault_latched:
+                    self._invalidate_gravity_on_fault(gravity_epoch)
                     err_reason = f"L0 safety latched (estop={safety.estop_latched}, m6={safety.m6_fault_latched})"
                     with self._lock:
                         ns_f = self._node_states.setdefault(node.id, NodeRunState(node_id=node.id))
@@ -402,6 +508,8 @@ class HybridTaskGraphEngine:
                     global_max_spd = self._graph.global_safety.get("max_speed_rad_s")
                     if global_max_spd is not None:
                         cap = max(0.05, min(1.0, float(global_max_spd)))
+                        if node.plugin == "calibration.auto_gravity_friction" and getattr(self.bridge, "backend_name", None) == "real":
+                            params.setdefault("max_speed_rad_s", .28)
                         if "max_speed_rad_s" in params:
                             params["max_speed_rad_s"] = min(float(params["max_speed_rad_s"]), cap)
                         else:
@@ -417,6 +525,15 @@ class HybridTaskGraphEngine:
                         log_fn=self._log,
                         persist_profile_fn=self._persist_profile_fn,
                         vision_config_store=self.vision_config_store,
+                        prepared_gravity_plan=prepared_gravity,
+                        calibration_ready=(
+                            len(self._graph.nodes) == 2 and node is self._graph.nodes[0]
+                            and node.kind == self._graph.nodes[1].kind == "action"
+                            and node.plugin == "teleop.move_ready"
+                            and node.next in (None, "", self._graph.nodes[1].id)
+                            and self._graph.nodes[1].plugin in ("calibration.auto_gravity_friction", "calibration.gravity_comp_test")
+                            and not node.on_failure and not node.on_success
+                        ),
                     )
                     from rebot_contracts.workspace import graph_scope, task_scope
                     token = task_scope.set(graph_scope(n.plugin for n in self._graph.nodes))
@@ -442,8 +559,12 @@ class HybridTaskGraphEngine:
                                 title=f"节点执行失败: {node.id}",
                                 summary=res.summary,
                                 risk_tier=RiskTier.L2_REAL_MOTION,
-                                fields=[{"name": "error", "value": ns.error}],
-                                actions=["replan", "retry", "cancel"],
+                                fields=[{"name": "error", "value": ns.error}] + (
+                                    [{"name": "safety", "value": res.data["safety"]},
+                                     {"name": "visit", "value": res.data.get("visit")}]
+                                    if "safety" in res.data else []),
+                                actions=(["cancel"] if node.plugin == "calibration.auto_gravity_friction"
+                                         else ["replan", "retry", "cancel"]),
                             )
                     self._log(
                         "info" if res.ok else "error",
@@ -453,7 +574,9 @@ class HybridTaskGraphEngine:
                     if res.ok:
                         next_id = node.on_success or node.next
                     else:
-                        if node.on_failure:
+                        if gravity_nodes:
+                            self._invalidate_gravity_on_fault(gravity_epoch)
+                        if node.on_failure and res.error not in ("safety_aborted", "estop_or_m6_latched"):
                             next_id = node.on_failure
                         else:
                             with self._lock:
@@ -482,6 +605,11 @@ class HybridTaskGraphEngine:
             )
             self._emit("graph_finished")
         except Exception as exc:
+            try:
+                self._invalidate_gravity_on_fault(gravity_epoch)
+            except Exception as invalidation_error:
+                log_hub_event("task_graph", "gravity_invalidation_failed", level="ERROR",
+                              summary=str(invalidation_error), exc=invalidation_error)
             with self._lock:
                 self._status = "failed"
                 if self._current_node_id and self._current_node_id in self._node_states:

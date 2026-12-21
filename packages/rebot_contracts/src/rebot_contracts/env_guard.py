@@ -110,3 +110,50 @@ def load_yaml_expanded(path: str | Path, extra_vars: dict[str, str] | None = Non
 def resolve_asset_path(raw_path: str | Path) -> Path:
     """Expand variables and resolve an asset path."""
     return Path(expand_vars(str(raw_path))).expanduser().resolve()
+
+
+DEFAULT_TEACH_CONFIG: dict[str, Any] = {
+    "paths_dir": "${REBOT_ASSETS_ROOT:-/home/tony/wey/rebot_assets}/teach_paths",
+    "enable_evdev": True,
+    "default_fps": 20.0,
+    "toggle_key": "KEY_SPACE",
+    "finish_key": "KEY_ENTER",
+    "gripper_key": "KEY_G",
+    "gripper_dwell_s": 0.6,
+    "sync_canonical_store": True,
+}
+
+
+def load_teach_config() -> dict[str, Any]:
+    """Load and expand the ``teach`` section from ``configs/hub.yaml`` with safe defaults."""
+    cfg = dict(DEFAULT_TEACH_CONFIG)
+    cfg_path = get_hub_root() / "configs" / "hub.yaml"
+    if cfg_path.is_file():
+        try:
+            raw = load_yaml_expanded(cfg_path)
+            section = raw.get("teach")
+            if isinstance(section, dict):
+                cfg.update(section)
+        except Exception:
+            pass
+    cfg["paths_dir"] = expand_vars(str(cfg.get("paths_dir") or DEFAULT_TEACH_CONFIG["paths_dir"]))
+    cfg["enable_evdev"] = bool(cfg.get("enable_evdev", True))
+    try:
+        cfg["default_fps"] = max(5.0, min(50.0, float(cfg.get("default_fps", 20.0))))
+    except Exception:
+        cfg["default_fps"] = 20.0
+    try:
+        cfg["gripper_dwell_s"] = max(0.2, min(2.0, float(cfg.get("gripper_dwell_s", 0.6))))
+    except Exception:
+        cfg["gripper_dwell_s"] = 0.6
+    cfg["sync_canonical_store"] = bool(cfg.get("sync_canonical_store", True))
+    return cfg
+
+
+def get_teach_paths_dir() -> Path:
+    """Return the configured fixed directory for named drag-teaching paths."""
+    cfg = load_teach_config()
+    raw_dir = cfg.get("paths_dir")
+    if raw_dir:
+        return Path(str(raw_dir)).expanduser().resolve()
+    return (get_assets_root() / "teach_paths").resolve()

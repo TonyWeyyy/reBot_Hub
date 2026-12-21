@@ -5,20 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from uuid import uuid4
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, replace
-from scipy.spatial.transform import Rotation
-from .fingers import install_v13, MESH_ROOT
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-
-import numpy as np
+from uuid import uuid4
 
 from rebot_contracts import AssemblySpec, get_assets_root
 
+from . import wrist
+from .fingers import MESH_ROOT, install_v13
 from .mesh_converter import convert_cad_to_stl
-from .registry import ComponentSpec, get_component
+from .registry import CAD, ComponentSpec, get_component
 
 
 def atomic_write(path: Path, data: bytes, validate=None) -> None:
@@ -63,10 +60,10 @@ def _add_fixed_attachment(root: ET.Element, spec: ComponentSpec, mesh_stl: Path 
         "inertia",
         {
             "ixx": f"{ixx:.8e}",
-            "ixy": "0",
-            "ixz": "0",
+            "ixy": f"{spec.products[0]:.10e}",
+            "ixz": f"{spec.products[1]:.10e}",
             "iyy": f"{iyy:.8e}",
-            "iyz": "0",
+            "iyz": f"{spec.products[2]:.10e}",
             "izz": f"{izz:.8e}",
         },
     )
@@ -85,6 +82,7 @@ def _add_fixed_attachment(root: ET.Element, spec: ComponentSpec, mesh_stl: Path 
         if box_el is not None and box_el.get("size"):
             ET.SubElement(ET.SubElement(collision, "geometry"), "box", size=box_el.get("size"))
         elif mesh_stl is not None:
+            mesh_stl = CAD / (spec.mesh_name + "_hull.stl")
             ET.SubElement(ET.SubElement(collision, "geometry"), "mesh", {"filename": str(mesh_stl.resolve())})
     mat = ET.SubElement(vis, "material", {"name": f"mat_{spec.component_id}"})
     ET.SubElement(mat, "color", {"rgba": " ".join(f"{c:.3f}" for c in spec.rgba)})
@@ -147,14 +145,7 @@ def assemble_urdf(
             or wrist_spec.category != "wrist_mount" or
             (tactile_spec and tactile_spec.component_id != "none" and tactile_spec.category != "tactile_pads")):
         raise ValueError("Invalid hardware component category")
-    if wrist_spec.component_id != "none":
-        eff_wrist_mass = assembly.wrist_mass_kg if assembly.wrist_mass_kg is not None else wrist_spec.mass_kg
-        wrist_spec = replace(wrist_spec,
-            mount_xyz_m=assembly.wrist_xyz_m or wrist_spec.mount_xyz_m,
-            mount_rpy_rad=assembly.wrist_rpy_rad or wrist_spec.mount_rpy_rad,
-            mass_kg=eff_wrist_mass,
-            diag_inertia=tuple(i * eff_wrist_mass / wrist_spec.mass_kg
-                               for i in wrist_spec.diag_inertia))
+    wrist_parts = wrist.components(assembly)
     is_v13 = ee_spec.component_id == "tactile_gripper_v13"
     if ee_spec.urdf_template_key == "urdf_soft_gemini305":
         template_urdf = assets_root / "robot_assets" / "urdf" / "ReBot_Arm_RS_soft_gemini305.urdf"
@@ -164,10 +155,17 @@ def assemble_urdf(
         raise FileNotFoundError(f"Base URDF template missing: {template_urdf}")
 
     # Version the compiler and its model inputs so replacement CAD cannot reuse stale calibration.
-    digest = hashlib.sha256(b"b601-assembly-v8")
-    digest.update(json.dumps(assembly.model_dump(mode="json"), sort_keys=True, allow_nan=False).encode())
-    digest.update(repr((ee_spec, wrist_spec, tactile_spec)).encode())
+    digest = hashlib.sha256(b"b601-assembly-v9")
+    canonical = assembly.model_dump(mode="json")
+    canonical["camera_model"] = wrist.resolve_camera(assembly)
+    digest.update(json.dumps(canonical, sort_keys=True, allow_nan=False).encode())
+    digest.update(repr((ee_spec, wrist_parts, tactile_spec)).encode())
     sources = [template_urdf, assets_root / "robot_assets/mjcf/rs_arm_base.xml"]
+    if wrist_parts:
+        stem = wrist_parts[0].mesh_name
+        sources.extend(CAD / (stem + ext) for ext in (".json", ".stl", "_hull.stl"))
+        if hashlib.sha256((CAD/(stem+".stl")).read_bytes()).hexdigest() != wrist.MOUNTS[assembly.wrist_mount].cad["stl_sha256"]:
+            raise ValueError("支架网格与 CAD 参数不一致")
     if is_v13:
         sources.extend(sorted(MESH_ROOT.glob("*.stl")))
     sources.extend(Path(a["mesh_path"]) for a in assembly.custom_attachments if a.get("mesh_path"))
@@ -187,15 +185,14 @@ def assemble_urdf(
     if is_v13:
         install_v13(root, assembly.v13_finger_mass_kg, assembly.tactile_pads == "sen0705_tactile_pads")
         tactile_spec = None
-    mesh_files = _rewrite_mesh_paths_absolute(root, template_urdf)
 
     attached: list[ComponentSpec] = []
     affected: set[str] = set(ee_spec.affects_calibrations)
 
-    if wrist_spec.component_id != "none" and wrist_spec.mass_kg > 0.0:
-        _add_fixed_attachment(root, wrist_spec)
-        attached.append(wrist_spec)
-        affected.update(wrist_spec.affects_calibrations)
+    for part in wrist_parts:
+        _add_fixed_attachment(root, part, CAD/(part.mesh_name+".stl") if part.mesh_name else None)
+        attached.append(part)
+        affected.update(part.affects_calibrations)
 
     if tactile_spec is not None and tactile_spec.component_id != "none" and tactile_spec.mass_kg > 0.0:
         _add_fixed_attachment(root, tactile_spec)
@@ -223,7 +220,6 @@ def assemble_urdf(
             diag_inertia = analysis.estimated_inertia_diag
             com = analysis.center_of_mass_m
             extents = analysis.extents_m
-            mesh_files.append(str(visual_stl))
 
         c_spec = ComponentSpec(
             component_id=cid,
@@ -243,14 +239,8 @@ def assemble_urdf(
         affected.update(c_spec.affects_calibrations)
 
     # Compute composite wrist payload mass & CoM in link6 frame
-    total_mass = 0.0
-    weighted_com = np.zeros(3, dtype=np.float64)
-    for comp in attached:
-        if comp.parent_link == "link6" and comp.mass_kg > 0.0:
-            pos = np.asarray(comp.mount_xyz_m, dtype=np.float64) + Rotation.from_euler("xyz", comp.mount_rpy_rad).apply(comp.com_xyz_m)
-            weighted_com += comp.mass_kg * pos
-            total_mass += comp.mass_kg
-    payload_com = tuple((weighted_com / total_mass).tolist()) if total_mass > 1e-6 else (0.0, 0.0, 0.0)
+    total_mass, payload_com, tensor = wrist.composite(attached)
+    mesh_files = _rewrite_mesh_paths_absolute(root, template_urdf)
 
     ET.indent(tree, space="  ")
     urdf_out = out_dir / "robot_assembled.urdf"
@@ -261,7 +251,9 @@ def assemble_urdf(
         json.dumps(
             {
                 "assembly_hash": assembly_hash,
-                "assembly": assembly.model_dump(mode="json"),
+                "assembly": canonical,
+                "wrist": wrist.summary(assembly),
+                "payload_inertia_kg_m2": tensor,
                 "urdf_path": str(urdf_out),
                 "mesh_files": mesh_files,
                 "components": [ee_spec.component_id] + [c.component_id for c in attached],

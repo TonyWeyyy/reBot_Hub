@@ -88,7 +88,7 @@ class PalmDetector:
     CPU XNNPACK ~10ms 降至 GPU ~3~5ms。
     """
 
-    def __init__(self, backend="auto", roi_enable=False, roi_scale=0.68):
+    def __init__(self, backend="auto", roi_enable=False, roi_scale=0.68, max_infer_width: int | None = 480):
         """初始化 MediaPipe HandLandmarker 推理器。
 
         Args:
@@ -96,6 +96,9 @@ class PalmDetector:
                 选择 ``"gpu"`` 且初始化失败时直接抛出异常；``"auto"`` 则自动回退至 CPU。
             roi_enable (bool): 是否启用迟滞 ROI 裁剪加速，默认 False。
             roi_scale (float): ROI 窗口边长占整图宽高的比例（无量纲），默认 0.68。
+            max_infer_width (int | None): 送入 MediaPipe 推理的最大图像宽度（px），
+                ``0`` 或 ``None`` 表示禁用降采样（GPU 下与原项目一致使用原生分辨率；
+                若回退 CPU 则自动默认 640px 上限以保证实时性）。
 
         Raises:
             FileNotFoundError: ``config/hand_landmarker.task`` 模型文件不存在时抛出。
@@ -123,6 +126,10 @@ class PalmDetector:
                 mp_python.BaseOptions.Delegate.CPU)
         self.roi_enable = bool(roi_enable)
         self.roi_scale = float(roi_scale)
+        if max_infer_width is None or int(max_infer_width) <= 0:
+            self.max_infer_width: int = 0 if self.backend == "gpu" else 640
+        else:
+            self.max_infer_width = max(160, int(max_infer_width))
         self._roi_box = None   # 当前迟滞 ROI 框 (x0, y0, x1, y1) 像素坐标，None 表示下次跑全图
         print(f"[检测器] 推理后端: {self.backend.upper()}"
               + (f"  ROI加速: ON (scale={self.roi_scale:.2f})"
@@ -177,6 +184,15 @@ class PalmDetector:
             x0, y0, x1, y1 = self._roi_box
             if 0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h:
                 patch = color_img[y0:y1, x0:x1]
+                pw = x1 - x0
+                ph = y1 - y0
+                if self.backend != "gpu" and self.max_infer_width > 0 and pw > self.max_infer_width:
+                    scale_r = self.max_infer_width / float(pw)
+                    patch = cv2.resize(
+                        patch,
+                        (self.max_infer_width, max(1, int(round(ph * scale_r)))),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
                 roi_rgb = np.ascontiguousarray(
                     patch if is_rgb else cv2.cvtColor(patch, cv2.COLOR_BGR2RGB),
                     dtype=np.uint8,
@@ -195,8 +211,16 @@ class PalmDetector:
                     return u, v, landmarks
             self._roi_box = None
 
+        full_img = color_img
+        if self.max_infer_width > 0 and w > self.max_infer_width:
+            scale_f = self.max_infer_width / float(w)
+            full_img = cv2.resize(
+                color_img,
+                (self.max_infer_width, max(1, int(round(h * scale_f)))),
+                interpolation=cv2.INTER_LINEAR,
+            )
         rgb = np.ascontiguousarray(
-            color_img if is_rgb else cv2.cvtColor(color_img, cv2.COLOR_BGR2RGB),
+            full_img if is_rgb else cv2.cvtColor(full_img, cv2.COLOR_BGR2RGB),
             dtype=np.uint8,
         )
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -332,13 +356,18 @@ class LKPalmBridge:
         self.max_frames = int(max_frames)
         self.box_half = int(box_half)
         self.max_step_px = float(max_step_px)
-        self._prev_gray = None    # 上一帧 uint8 灰度图
+        self._prev_gray = None    # 上一帧 uint8 灰度图（懒转换）
+        self._prev_img = None     # 上一帧原始 RGB/BGR 图（用于掉检帧懒转灰度）
+        self._prev_is_rgb = True
+        self._pending_seed_uv = None
         self._pts = None          # 上一帧 3×3 点阵 (N, 1, 2) float32
         self._tracked = 0         # 已连续桥接帧数
 
     def reset(self):
         """清空历史灰度图、跟踪点阵与连续桥接计数（丢手重置或模式切换时调用）。"""
         self._prev_gray = None
+        self._prev_img = None
+        self._pending_seed_uv = None
         self._pts = None
         self._tracked = 0
 
@@ -372,15 +401,28 @@ class LKPalmBridge:
     def _update_impl(self, color_img, det_uv, *, is_rgb: bool = False):
         if not self.enable:
             return (*det_uv, 'det') if det_uv is not None else (None, None, None)
-        gray = cv2.cvtColor(color_img, cv2.COLOR_RGB2GRAY if is_rgb else cv2.COLOR_BGR2GRAY)
-        out_u, out_v, src = None, None, None
         if det_uv is not None:
-            # 保险 1：实检成功立刻重新播种并清零桥接计数，杜绝长期漂移
-            self._seed(gray, det_uv)      # 真实掌心重置点阵
-            out_u, out_v, src = float(det_uv[0]), float(det_uv[1]), 'det'
+            # 保险 1：实检成功立刻记录原始帧与播种坐标并清零桥接计数；跳过无谓的每帧灰度转换
+            self._prev_img = color_img
+            self._prev_is_rgb = is_rgb
+            self._prev_gray = None
+            self._pts = None
+            self._pending_seed_uv = det_uv
             self._tracked = 0
-        elif self._pts is not None and self._tracked < self.max_frames \
+            return float(det_uv[0]), float(det_uv[1]), 'det'
+        out_u, out_v, src = None, None, None
+        gray = None
+        if self._prev_gray is None and self._prev_img is not None:
+            self._prev_gray = cv2.cvtColor(
+                self._prev_img,
+                cv2.COLOR_RGB2GRAY if self._prev_is_rgb else cv2.COLOR_BGR2GRAY,
+            )
+            if self._pending_seed_uv is not None:
+                self._seed(self._prev_gray, self._pending_seed_uv)
+                self._pending_seed_uv = None
+        if self._pts is not None and self._tracked < self.max_frames \
                 and self._prev_gray is not None:
+            gray = cv2.cvtColor(color_img, cv2.COLOR_RGB2GRAY if is_rgb else cv2.COLOR_BGR2GRAY)
             # 保险 2：仅在连续桥接未达上限且存在历史帧与点阵时运行 4 层金字塔 LK 光流
             pts2, st, _ = cv2.calcOpticalFlowPyrLK(
                 self._prev_gray, gray, self._pts, None,
@@ -404,6 +446,9 @@ class LKPalmBridge:
             self._tracked = 0
         if src is None:
             self._pts = None              # 桥接失败：等下次检测重新播种
+            self._pending_seed_uv = None
+        self._prev_img = color_img
+        self._prev_is_rgb = is_rgb
         self._prev_gray = gray
         return out_u, out_v, src
 
@@ -520,6 +565,34 @@ def pixel_to_3d(u, v, depth_m, fx, fy, cx, cy):
     Y = (v - cy) * depth_m / fy
     Z = depth_m
     return X, Y, Z
+
+
+def pinch_ratio_and_px(landmarks, img_shape):
+    """计算与手距相机远近无关的归一化捏合比 (thumb-index / palm_scale) 与像素距离。
+
+    ``palm_scale`` 优先取腕点(0)—中指根部(9)距离，退化时回退食指根(5)—小指根(17)距离。
+    """
+    h, w = img_shape[:2]
+    x1 = landmarks[PINCH_TIP_IDS[0]].x * w
+    y1 = landmarks[PINCH_TIP_IDS[0]].y * h
+    x2 = landmarks[PINCH_TIP_IDS[1]].x * w
+    y2 = landmarks[PINCH_TIP_IDS[1]].y * h
+    dist_px = float(np.hypot(x2 - x1, y2 - y1))
+    palm_scale = float(
+        np.hypot(
+            (landmarks[9].x - landmarks[0].x) * w,
+            (landmarks[9].y - landmarks[0].y) * h,
+        )
+    )
+    if palm_scale < 8.0 and len(landmarks) > 17:
+        palm_scale = float(
+            np.hypot(
+                (landmarks[5].x - landmarks[17].x) * w,
+                (landmarks[5].y - landmarks[17].y) * h,
+            )
+        )
+    ratio = dist_px / max(8.0, palm_scale)
+    return float(ratio), dist_px, (int(x1), int(y1)), (int(x2), int(y2))
 
 
 def pinch_distance_px(landmarks, img_shape):

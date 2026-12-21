@@ -40,6 +40,11 @@ class PluginExecutionContext:
     log_fn: Callable[[str, str], None] = field(default=lambda lvl, msg: None)
     persist_profile_fn: Callable[[], bool] | None = None
     vision_config_store: Any = None
+    calibration_ready: bool = False
+    prepared_gravity_plan: Any = None
+    gravity_fit_artifact: Any = None
+    gravity_visit_index: int | str = 0
+    gravity_runtime_snapshot: Any = None
 
     def log(self, level: str, message: str) -> None:
         self.log_fn(level, message)
@@ -105,6 +110,7 @@ class CallablePlugin(BasePlugin):
     ) -> None:
         self.manifest = manifest
         self._fn = fn
+        self.prepare = None
 
     def execute(self, ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
         return self._fn(ctx, params)
@@ -277,6 +283,10 @@ class PluginRegistry:
             or (
                 plugin_id == "teleop.digital_twin_v15"
                 and str(call_params.get("action", "open")).strip().lower() in ("open", "disarm", "stop", "close", "sync")
+            )
+            or (
+                plugin_id == "teach.drag_session"
+                and str(call_params.get("action", "open")).strip().lower() in ("finish", "discard")
             )
             or (
                 plugin_id == "visual_servo.palm_follow_v14"

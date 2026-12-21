@@ -476,7 +476,7 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<HubStateSnapshot | null>(null);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>("SIM_RUN");
   const [profiles, setProfiles] = useState<
-    Array<{ profile_id: string; description: string; assembly: Record<string, string>; active: boolean }>
+    Array<{ profile_id: string; description: string; assembly: Record<string, string>; wrist?: {camera: string; mount: string} | null; active: boolean }>
   >([]);
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
@@ -507,6 +507,7 @@ export const App: React.FC = () => {
       max_fk_pos_err_m: number;
       max_fk_rot_err_rad: number;
       max_gravity_err_nm: number;
+      max_inertia_err_kg_m2?: number;
       configs_tested: number;
     };
     recommended_calibrations: string[];
@@ -563,10 +564,12 @@ export const App: React.FC = () => {
   });
   const confirmResolverRef = useRef<((ok: boolean) => void) | null>(null);
   const [profileRev, setProfileRev] = useState<number>(0);
+  const [dynStepByHash, setDynStepByHash] = useState<Record<string, 0 | 1 | 2>>({});
   const prevConnectedRef = useRef<boolean>(false);
   const palmStateRef = useRef<HubStateSnapshot["palm_follow"] | undefined>(undefined);
   const twinStateRef = useRef<HubStateSnapshot["twin_teleop"] | undefined>(undefined);
   const tcpPivotStateRef = useRef<HubStateSnapshot["tcp_pivot"] | undefined>(undefined);
+  const teachStateRef = useRef<HubStateSnapshot["free_teach"] | undefined>(undefined);
   const modalOpenRef = useRef<boolean>(false);
   const gravityCompActiveRef = useRef<boolean>(false);
   const latestGravityCardRef = useRef<UICardSchema | null>(null);
@@ -579,6 +582,7 @@ export const App: React.FC = () => {
   palmStateRef.current = snapshot?.palm_follow;
   twinStateRef.current = snapshot?.twin_teleop;
   tcpPivotStateRef.current = snapshot?.tcp_pivot;
+  teachStateRef.current = snapshot?.free_teach;
   modalOpenRef.current = Boolean(confirmState.open || modelMenuOpen);
   handeyeSessionRef.current = snapshot?.handeye_session;
   handeyeDragActiveRef.current = Boolean(snapshot?.handeye_session?.drag_active);
@@ -646,9 +650,14 @@ export const App: React.FC = () => {
   );
 
   const execRobotCommand = useCallback(
-    async (label: string, op: "enable" | "disable" | "safe_home" | "estop" | "clear_estop") => {
+    async (
+      label: string,
+      op: "enable" | "disable" | "safe_home" | "estop" | "clear_estop",
+      opts?: { disable_on_done?: boolean }
+    ) => {
       let res: unknown = null;
       if (op === "disable") {
+        setUiError("");
         try {
           res = await client.robotCommand("disable");
         } catch (err) {
@@ -658,7 +667,7 @@ export const App: React.FC = () => {
               title: "确认执行防摔阻尼失能",
               badge: "48V REAL · VISCOUS DISABLE",
               tone: "danger",
-              description: "机械臂当前处于抬起位置且存在急停/重力参数未验证锁定，无法自动安全归零。",
+              description: "机械臂当前处于抬起位置，系统禁止自动归零。请现场人员先可靠托住机械臂。",
               checklist: [
                 "已由现场人员可靠托住机械臂各连杆",
                 "周围无人员及障碍物",
@@ -674,7 +683,7 @@ export const App: React.FC = () => {
           }
         }
       } else {
-        res = await runSafe(label, () => client.robotCommand(op));
+        res = await runSafe(label, () => client.robotCommand(op, opts));
       }
       const safety = (res as { safety?: HubStateSnapshot["safety"] } | null)?.safety;
       if (safety) {
@@ -748,6 +757,10 @@ export const App: React.FC = () => {
           snap.detected_objects?.length,
           snap.security?.auth_enforced,
           snap.free_teach?.active,
+          snap.free_teach?.state,
+          snap.free_teach?.frames_recorded,
+          snap.free_teach?.gripper_events,
+          snap.free_teach?.replay_step,
           snap.palm_follow?.active,
           snap.palm_follow?.following,
           snap.twin_teleop?.active,
@@ -929,6 +942,65 @@ export const App: React.FC = () => {
               }));
             }
           });
+      } else if (
+        teachStateRef.current?.state === "armed" ||
+        (teachStateRef.current?.state === "recording" && !teachStateRef.current?.legacy_mode) ||
+        teachStateRef.current?.state === "paused" ||
+        teachStateRef.current?.state === "replaying" ||
+        teachStateRef.current?.state === "replay_paused"
+      ) {
+        const target = (ev.target as HTMLElement | null) || (document.activeElement as HTMLElement | null);
+        const tag = target?.tagName?.toUpperCase() || "";
+        const inputType = tag === "INPUT" ? ((target as HTMLInputElement).type || "text").toLowerCase() : "";
+        const isEditable =
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(target?.isContentEditable) ||
+          (tag === "INPUT" && !["range", "checkbox", "radio", "button", "submit", "reset"].includes(inputType));
+        if (!isEditable && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+          const tState = teachStateRef.current?.state;
+          const isSpace = ev.code === "Space" || ev.key === " ";
+          const isEnter = ev.code === "Enter" || ev.code === "NumpadEnter" || ev.key === "Enter";
+          const isKeyG = ev.code === "KeyG" || ev.key.toLowerCase() === "g";
+          const isEsc = ev.key === "Escape";
+          if (tState === "armed" || tState === "recording" || tState === "paused") {
+            if (isSpace || isEnter || isKeyG) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (ev.repeat) return;
+              const reqPromise = isSpace
+                ? client.toggleTeachSession("web_ui")
+                : isKeyG
+                ? client.toggleTeachGripper("web_ui")
+                : client.finishTeachSession("web_ui");
+              void reqPromise
+                .then((res) => {
+                  if (res?.free_teach) {
+                    teachStateRef.current = res.free_teach;
+                    setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+                  }
+                })
+                .catch((err) => reportError("拖动示教快捷键", err));
+            }
+          } else if (tState === "replaying" || tState === "replay_paused") {
+            if (isSpace || isEsc) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (ev.repeat) return;
+              const reqPromise = isSpace
+                ? client.toggleTeachReplayPause("web_ui")
+                : client.stopTeachReplay("web_ui");
+              void reqPromise
+                .then((res) => {
+                  if (res?.free_teach) {
+                    teachStateRef.current = res.free_teach;
+                    setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+                  }
+                })
+                .catch((err) => reportError("示教回放快捷键", err));
+            }
+          }
+        }
       } else if (
         !palm?.active &&
         !ev.ctrlKey &&
@@ -1202,6 +1274,15 @@ export const App: React.FC = () => {
       if (snapshot?.backend !== "real") return true;
       if (mode === "REAL_DRY_RUN" || mode === "SIM_RUN") return true;
       const nodes = targetGraph?.nodes ?? [];
+      const needsWall = nodes.some(n => n.plugin?.startsWith("grasp.") ||
+        n.plugin === "calibration.auto_gravity_friction" || n.plugin === "calibration.gravity_comp_test" ||
+        (n.plugin === "calibration.dynamic_sdp_sysid" && (n.params?.phase ?? "preflight") !== "preflight"));
+      if (needsWall && !snapshot.safety?.right_wall_verified) {
+        openPanel("motors");
+        setUiError((snapshot.safety?.right_wall_reason || "右侧 340 mm 边界待核验") +
+          "。请核对现场实测记录，或先使用 Dry-Run 预演。");
+        return false;
+      }
       const hasMotion =
         nodes.length === 0 ||
         nodes.some((n) => {
@@ -1219,6 +1300,7 @@ export const App: React.FC = () => {
             p.startsWith("force.") ||
             p.startsWith("vla.") ||
             p.startsWith("rl.") ||
+            (p === "calibration.dynamic_sdp_sysid" && (n.params?.phase ?? "preflight") !== "preflight") ||
             p === "calibration.auto_gravity_friction" ||
             p === "calibration.gravity_comp_test" ||
             p === "calibration.auto_handeye" ||
@@ -1238,7 +1320,8 @@ export const App: React.FC = () => {
       }
       return true;
     },
-    [snapshot?.backend, snapshot?.safety?.estop_latched, snapshot?.safety?.m6_fault_latched, snapshot?.safety?.motors_enabled]
+    [openPanel, snapshot?.backend, snapshot?.safety?.right_wall_verified, snapshot?.safety?.right_wall_reason,
+      snapshot?.safety?.estop_latched, snapshot?.safety?.m6_fault_latched, snapshot?.safety?.motors_enabled]
   );
 
   const sendChat = async (text?: string) => {
@@ -2307,11 +2390,11 @@ export const App: React.FC = () => {
             : action === "approve_run_sim"
             ? "REAL_DRY_RUN"
             : executionMode;
-        if (action === "approve_run_real") {
-          setExecutionMode("REAL_AUTO");
-        }
         if (action !== "approve_run_sim" && !ensureRealMotorsEnabled(matchedGraph, targetMode)) {
           return;
+        }
+        if (action === "approve_run_real") {
+          setExecutionMode("REAL_AUTO");
         }
         graphCardMapRef.current[graphIdField] = card.card_id;
         await client.approveGraph(graphIdField, targetMode);
@@ -2531,13 +2614,19 @@ export const App: React.FC = () => {
         await client.graphControl("cancel");
       } else if (action === "safe_home_now") {
         setCardStatus(card.card_id, { tone: "info", text: "正在平滑安全归位…", busy: true });
-        await execRobotCommand("安全归位", "safe_home");
-        setCardStatus(card.card_id, { tone: "ok", text: "✅ 已发送安全归位指令（J1–J7 平滑归零）", busy: false });
+        const homeRes = await execRobotCommand("安全归位", "safe_home");
+        const homeSafety = (homeRes as { safety?: HubStateSnapshot["safety"] } | null)?.safety;
+        if (homeRes && !homeSafety?.estop_latched) {
+          setCardStatus(card.card_id, { tone: "ok", text: "✅ 已发送安全归位指令（J1–J7 平滑归零）", busy: false });
+        } else {
+          setCardStatus(card.card_id, {
+            tone: "danger",
+            text: `安全归位未启动${homeSafety?.estop_source ? `：${homeSafety.estop_source}` : "（请检查上方错误提示）"}`,
+            busy: false,
+          });
+        }
       } else if (action === "run_gravity_comp_test" || action === "rerun_gravity_calib" || action === "rerun_graph_real") {
         const targetMode: ExecutionMode = snapshot?.backend === "real" ? "REAL_AUTO" : executionMode;
-        if (snapshot?.backend === "real") {
-          setExecutionMode("REAL_AUTO");
-        }
         const robotId = snapshot?.profile_id ? snapshot?.joint_state?.robot_id || "b601_rs_primary" : "b601_rs_primary";
         let targetGraph: HybridTaskGraphSpec | null = null;
         if (action === "run_gravity_comp_test") {
@@ -2608,6 +2697,9 @@ export const App: React.FC = () => {
         if (!ensureRealMotorsEnabled(targetGraph, targetMode)) {
           return;
         }
+        if (snapshot?.backend === "real") {
+          setExecutionMode("REAL_AUTO");
+        }
         const wasInteractiveGrav = Boolean(snapshot?.gravity_comp_test?.active);
         if (wasInteractiveGrav) {
           gravityCompActiveRef.current = false;
@@ -2634,7 +2726,11 @@ export const App: React.FC = () => {
       } else if (action === "resume_all") {
         await client.graphControl("resume");
       } else if (action === "cancel" || action === "reject") {
-        await client.graphControl("cancel");
+        if (card.card_type === "TeachPathCard") {
+          await client.cancelTeachApproval(card.card_id);
+        } else {
+          await client.graphControl("cancel");
+        }
         setMessages((prev) =>
           prev.map((m) =>
             m.card?.card_id === card.card_id && m.card
@@ -2666,6 +2762,8 @@ export const App: React.FC = () => {
             .catch(() => {});
         }
         openPanel("calib");
+      } else if (action === "open_wall_acceptance") {
+        openPanel("motors");
       } else if (action.startsWith("handeye_confirm_cam:")) {
         const camId = action.slice("handeye_confirm_cam:".length);
         setCardStatus(card.card_id, { tone: "info", text: `已确认相机 ${camId}，正在进入安装类型选择…`, busy: true });
@@ -2756,6 +2854,48 @@ export const App: React.FC = () => {
         } catch (err) {
           setCardStatus(card.card_id, { tone: "danger", text: parseApiErrorMessage(err), busy: false });
         }
+      } else if (action === "teach_session_toggle") {
+        const res = await client.toggleTeachSession("web_ui");
+        if (res?.free_teach) {
+          teachStateRef.current = res.free_teach;
+          setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+        }
+      } else if (action === "teach_session_gripper") {
+        const res = await client.toggleTeachGripper("web_ui");
+        if (res?.free_teach) {
+          teachStateRef.current = res.free_teach;
+          setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+        }
+      } else if (action === "teach_session_finish") {
+        const res = await client.finishTeachSession("web_ui");
+        if (res?.free_teach) {
+          teachStateRef.current = res.free_teach;
+          setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+        }
+        if (!res.ok) {
+          setCardStatus(card.card_id, { tone: "warn", text: res.detail || res.error || "尚未录到有效帧", busy: false });
+        }
+      } else if (action === "teach_session_discard") {
+        const res = await client.discardTeachSession();
+        if (res?.free_teach) {
+          teachStateRef.current = res.free_teach;
+          setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+        }
+        setCardStatus(card.card_id, { tone: "info", text: "已放弃本次示教草稿", busy: false });
+      } else if (action === "teach_replay_pause") {
+        const res = await client.toggleTeachReplayPause("web_ui");
+        if (res?.free_teach) {
+          teachStateRef.current = res.free_teach;
+          setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+        }
+      } else if (action === "teach_replay_stop") {
+        const res = await client.stopTeachReplay("web_ui");
+        if (res?.free_teach) {
+          teachStateRef.current = res.free_teach;
+          setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+        }
+        setCardStatus(card.card_id, { tone: res.stopped ? "info" : "warn",
+          text: res.stopped ? "已中止示教路径回放" : "未确认回放已停止，请检查实时状态", busy: false });
       } else if (action === "home_enter_free_teach") {
         setCardStatus(card.card_id, { tone: "info", text: "正在进入 95% 重力补偿自由拖动…", busy: true });
         try {
@@ -3061,8 +3201,8 @@ export const App: React.FC = () => {
             "### 重力补偿手动拖拽测试向导\n" +
             `- **功能简介**：开启纯重力补偿零刚度状态（当前应用系数 J2/J3/J4 = \`${scaleJ234}\`），不录制示教数据，允许你直接用手将 B601-RS 拖放到空间不同位置并松手验证是否稳定悬停、不下坠。\n\n` +
             "**操作步骤**：\n" +
-            "1. **步骤 1（使能与净空）**：确认机械臂周围 **0.6 m** 无障碍，并已在顶部栏开启 **48V 使能**（急停键 `Pause` / `F12` 就绪）。\n" +
-            "2. **步骤 2（开启重力补偿）**：单手轻扶大臂或末端，点击下方 **「开启重力补偿」**（或直接按 **空格键 `Space`**）。若当前在底座折叠零位，请轻抬使小臂离开底座 `>15°` 保护区，即可感到阻尼感流畅浮起。\n" +
+            "1. **步骤 1（使能与净空）**：确认机械臂周围 **0.6 m** 无障碍，并已在左侧安全栏点击 **「使能」**（急停键 `Pause` / `F12` 就绪）。\n" +
+            "2. **步骤 2（开启重力补偿）**：单手轻扶大臂或末端，点击下方 **「开启重力补偿」**（或直接按 **空格键 `Space`**）。\n" +
             "3. **步骤 3（多姿态手移与松手测试）**：用手将机械臂平稳移动至高/中/低及不同伸展位置，每处缓缓松手观察 2–3 秒，结合卡片内「松手漂移监测」确认稳稳悬停、无下坠或上飘。\n" +
             "4. **步骤 4（可选实时微调并保存）**：若某个姿势明显偏沉或偏轻，可在卡片内点击对应轴 **J2 / J3 / J4 的 `+0.02` / `-0.02`** 实时生效感受，满意后点击 **「保存当前系数」** 写入配置。\n" +
             "5. **步骤 5（锁紧与归位）**：测试完成后点击 **「锁定当前位置 (Space)」** 或再按一次 **`Space`**（也可说「退出重力补偿」）原地平滑切回高刚度保位；需要收臂时点击 **「安全归位」**。";
@@ -3083,7 +3223,7 @@ export const App: React.FC = () => {
         if (snapshot?.backend === "real" && !snapshot?.safety?.motors_enabled) {
           setCardStatus(card.card_id, {
             tone: "warn",
-            text: "⚠️ 请先点击顶部栏「48V 使能」确认周围净空后，再开启重力补偿",
+            text: "⚠️ 请先点击左侧安全栏「使能」确认周围净空后，再开启重力补偿",
             busy: false,
           });
           return;
@@ -3094,7 +3234,7 @@ export const App: React.FC = () => {
           setSnapshot((prev) => (prev ? { ...prev, gravity_comp_test: gst } : prev));
           setCardStatus(card.card_id, {
             tone: "ok",
-            text: "🟢 已开启纯重力补偿：请用手移动到不同位置后松手观察（若在折叠零位请轻抬 >15° 脱离保护区，按 Space 原地锁紧）",
+            text: "🟢 已开启纯重力补偿：请用手移动到不同位置后松手观察（按 Space 原地锁紧）",
             busy: false,
           });
         } catch (err) {
@@ -3407,6 +3547,7 @@ export const App: React.FC = () => {
       jointsDeg,
       totalForceAdc: typeof snapshot.tactile?.total_force_adc === "number" ? snapshot.tactile.total_force_adc : undefined,
       freeTeachActive: Boolean(snapshot.free_teach?.active || snapshot.safety?.active_mode === 8),
+      freeTeach: snapshot.free_teach,
       motorsEnabled: Boolean(snapshot.safety?.motors_enabled),
       executionMode,
       isRealBackend: snapshot.backend === "real",
@@ -3971,6 +4112,95 @@ export const App: React.FC = () => {
                                   busy: false,
                                 })
                               );
+                          }}
+                          onTeachSavePath={async (name, overwrite, c) => {
+                            try {
+                              const res = await client.saveTeachPath({ name, overwrite });
+                              if (res?.free_teach) {
+                                teachStateRef.current = res.free_teach;
+                                setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+                              }
+                              if (!res.ok) {
+                                if (res.error === "name_exists") {
+                                  setCardStatus(c.card_id, {
+                                    tone: "warn",
+                                    text: `路径「${name}」已存在，请点击「覆盖保存」或改名`,
+                                    busy: false,
+                                  });
+                                  return { ok: false, error: "name_exists" };
+                                }
+                                setCardStatus(c.card_id, { tone: "danger", text: res.error || "保存失败", busy: false });
+                                return { ok: false, error: res.error };
+                              }
+                              const msg = `✅ 已保存「${res.path?.name || name}」至 ${res.file_path || ""}` +
+                                (res.canonical_warning ? `。数据集同步失败：${res.canonical_warning}` : "");
+                              setCardStatus(c.card_id, { tone: res.canonical_warning ? "warn" : "ok", text: msg, busy: false });
+                              return { ok: true, message: msg };
+                            } catch (err) {
+                              const msg = parseApiErrorMessage(err);
+                              setCardStatus(c.card_id, { tone: "danger", text: msg, busy: false });
+                              return { ok: false, error: msg };
+                            }
+                          }}
+                          onTeachReplayPath={(pathName, mode, speedScale, c) => {
+                            void (async () => {
+                              const isReal = snapshot?.backend === "real";
+                              const targetMode: ExecutionMode = mode === "dry" ? "REAL_DRY_RUN" : executionMode;
+                              if (mode === "run" && isReal && !["REAL_STEP", "REAL_AUTO"].includes(targetMode)) {
+                                setCardStatus(c.card_id, { tone: "warn", text: "当前仅允许预演。请切换执行模式后重新申请回放。", busy: false });
+                                return;
+                              }
+                              if (mode === "run" && isReal) {
+                                const ok = await requestConfirm({
+                                  title: `真机回放示教路径：${pathName}`,
+                                  badge: `48V REAL · ${targetMode}`,
+                                  tone: "danger",
+                                  description: `将以 ${speedScale}x 速度倍率在 48V B601-RS 实机上复现路径「${pathName}」。`,
+                                  checklist: [
+                                    "确认工作区 0.6 m 内净空无障碍物",
+                                    "建议已先执行「3D 影子预演」确认轨迹",
+                                    "运行中按 Space 暂停/继续，Esc 中止，F12 急停",
+                                  ],
+                                  confirmLabel: "确认实机回放",
+                                });
+                                if (!ok) return;
+                              }
+                              try {
+                                const res = await client.replayTeachPath({
+                                  name: pathName,
+                                  card_id: mode === "run" ? c.card_id : undefined,
+                                  revision: String(c.fields.find((f) => f.name === "revision")?.value || ""),
+                                  speed_scale: speedScale,
+                                  execution_mode: targetMode,
+                                  background: mode === "run",
+                                });
+                                if (res?.free_teach) {
+                                  teachStateRef.current = res.free_teach;
+                                  setSnapshot((prev) => (prev ? { ...prev, free_teach: res.free_teach } : prev));
+                                }
+                                if (!res.ok) {
+                                  setCardStatus(c.card_id, {
+                                    tone: "danger",
+                                    text: res.detail || res.error || "无法回放该路径",
+                                    busy: false,
+                                  });
+                                  return;
+                                }
+                                setCardStatus(c.card_id, {
+                                  tone: "ok",
+                                  text:
+                                    mode === "dry"
+                                      ? `已在 3D 数字孪生生成影子轨迹（${res.waypoints_replayed ?? 0} 路点）`
+                                      : `已启动回放「${pathName}」（${speedScale}x，Space 暂停 / Esc 中止）`,
+                                  busy: false,
+                                });
+                                if (mode === "dry") openPanel("twin");
+                                else setMessages((prev) => prev.map((m) => m.card?.card_id === c.card_id
+                                  ? { ...m, card: { ...c, actions: [] } } : m));
+                              } catch (err) {
+                                setCardStatus(c.card_id, { tone: "danger", text: parseApiErrorMessage(err), busy: false });
+                              }
+                            })();
                           }}
                         />
                       )}
@@ -4541,6 +4771,14 @@ export const App: React.FC = () => {
                 <SkillsLibraryView
                   skills={skills}
                   executionMode={executionMode}
+                  client={client}
+                  freeTeach={snapshot?.free_teach ?? null}
+                  isRealBackend={snapshot?.backend === "real"}
+                  onFreeTeachUpdate={(ft) => {
+                    teachStateRef.current = ft;
+                    setSnapshot((prev) => (prev ? { ...prev, free_teach: ft } : prev));
+                  }}
+                  onOpenTwin={() => openPanel("twin")}
                   onConfirm={requestConfirm}
                   onOpenInGraph={(wf) => {
                     setGraph(wf);
@@ -4600,7 +4838,9 @@ export const App: React.FC = () => {
                         : null
                     }
                     cameraPipUrl={
-                      snapshot?.palm_follow?.active
+                      snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window
+                        ? null
+                        : snapshot?.palm_follow?.active
                         ? `${client.baseUrl}/stream/camera/${snapshot.palm_follow.cam_id || "wrist_rgbd"}`
                         : snapshot?.vision_grasp_session?.active ||
                           snapshot?.twin_rehearsal ||
@@ -4669,7 +4909,11 @@ export const App: React.FC = () => {
                         });
                       }
                     }}
-                    displayHz={displayHz}
+                    displayHz={
+                      snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window
+                        ? 10
+                        : displayHz
+                    }
                     height={panelMaximized ? 580 : 480}
                     themePreset={themePreset}
                     overlayActions={
@@ -5087,6 +5331,10 @@ export const App: React.FC = () => {
                         <span className="rb-kpi-label">重力项最大偏差</span>
                         <span className="rb-kpi-val rb-mono">{urdfResult.parity.max_gravity_err_nm.toFixed(6)} Nm</span>
                       </div>
+                      {urdfResult.parity.max_inertia_err_kg_m2 != null && <div className="rb-kpi">
+                        <span className="rb-kpi-label">惯量矩阵最大偏差</span>
+                        <span className="rb-kpi-val rb-mono">{urdfResult.parity.max_inertia_err_kg_m2.toExponential(2)} kg·m²</span>
+                      </div>}
                     </div>
                   )}
 
@@ -5120,6 +5368,7 @@ export const App: React.FC = () => {
                           <tr>
                             <th>Profile ID</th>
                             <th>末端执行器</th>
+                            <th>腕部相机</th>
                             <th>相机支架</th>
                             <th>状态</th>
                             <th>操作</th>
@@ -5130,7 +5379,8 @@ export const App: React.FC = () => {
                             <tr key={p.profile_id}>
                               <td className="rb-mono">{p.profile_id}</td>
                               <td>{({rigid_gripper_official: "硬爪", soft_gripper_tpu: "软爪", tactile_gripper_v13: "自研触觉夹爪"} as Record<string, string>)[p.assembly?.end_effector ?? ""] ?? p.assembly?.end_effector}</td>
-                              <td>{p.assembly?.wrist_mount}</td>
+                              <td>{p.wrist?.camera ?? "无"}</td>
+                              <td>{p.wrist?.mount ?? "无"}</td>
                               <td>{p.active ? <span className="rb-pill rb-pill-ok">ACTIVE</span> : <span className="rb-pill">备选</span>}</td>
                               <td>
                                 <button
@@ -5162,7 +5412,7 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {activePanel === "motors" && <MotorStudioView client={client} real={snapshot?.backend === "real"} safety={snapshot?.safety} />}
+              {activePanel === "motors" && <MotorStudioView client={client} real={snapshot?.backend === "real"} safety={snapshot?.safety} onOpenCalibration={() => openPanel("calib")} />}
 
               {activePanel === "calib" && (
                 <div className="rb-stack">
@@ -5237,6 +5487,15 @@ export const App: React.FC = () => {
                   )}
 
                   <GuidedCalibrationCenter
+                    wallReady={snapshot?.safety?.right_wall_verified}
+                    motorsEnabled={Boolean(snapshot?.safety?.motors_enabled)}
+                    estopLatched={Boolean(snapshot?.safety?.estop_latched)}
+                    m6Latched={Boolean(snapshot?.safety?.m6_fault_latched)}
+                    onSafeHomeDisable={() => void execRobotCommand("安全归位并失能", "safe_home", { disable_on_done: true })}
+                    onClearEstop={() => void execRobotCommand("复位急停 / 清除故障", "clear_estop")}
+                    onOpenWall={() => openPanel("motors")}
+                    onOpenTwin={() => openPanel("twin")}
+                    key={snapshot?.assembly_hash}
                     client={client}
                     executionMode={executionMode}
                     backend={snapshot?.backend || "mujoco"}
@@ -5251,8 +5510,13 @@ export const App: React.FC = () => {
                     onHandEyeSessionUpdate={(next) =>
                       setSnapshot((prev) => (prev ? { ...prev, handeye_session: next } : prev))
                     }
+                    dynStep={dynStepByHash[snapshot?.assembly_hash || "default"] ?? 0}
+                    onDynStepChange={(step) => {
+                      const key = snapshot?.assembly_hash || "default";
+                      setDynStepByHash((prev) => (prev[key] === step ? prev : { ...prev, [key]: step }));
+                    }}
                     onRunAutoGraph={async (g) => {
-                      if (!ensureRealMotorsEnabled(g, g.execution_mode)) return;
+                      if (!ensureRealMotorsEnabled(g, g.execution_mode)) throw new Error("真机预检未通过，任务未启动");
                       setGraph(g);
                       await client.runGraph(g);
                       openPanel("graph");
@@ -5418,7 +5682,11 @@ export const App: React.FC = () => {
                           snapshot={snapshot}
                           replayJointsRad={replayJoints}
                           replayGripperDeg={replayGripperDeg}
-                          displayHz={displayHz}
+                          displayHz={
+                      snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window
+                        ? 10
+                        : displayHz
+                    }
                           height={360}
                           themePreset={themePreset}
                         />

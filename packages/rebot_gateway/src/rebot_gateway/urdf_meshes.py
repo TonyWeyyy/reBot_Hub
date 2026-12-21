@@ -78,7 +78,7 @@ def _parse_single_urdf(profile: HardwareProfile, urdf_path: Path) -> tuple[dict[
             if not mesh_path.is_file() or mesh_path.suffix.lower() != ".stl":
                 continue
 
-            digest = hashlib.sha1(str(mesh_path).encode("utf-8")).hexdigest()[:10]
+            digest = hashlib.sha1((profile.primary_robot().assets.compiled_hash + str(mesh_path)).encode("utf-8")).hexdigest()[:10]
             mesh_id = f"{digest}_{mesh_path.name}"
             allowlist[mesh_id] = mesh_path
             if mesh_path not in seen_paths:
@@ -143,7 +143,10 @@ def _parse_single_urdf(profile: HardwareProfile, urdf_path: Path) -> tuple[dict[
     roots = sorted(parent_links - child_links)
     root_link = "base_link" if "base_link" in roots else (roots[0] if roots else "base_link")
 
+    from rebot_urdf_studio.wrist import summary
+    wrist = summary(profile.assembly)
     manifest = {
+        "wrist_com_m": wrist["com_m"] if wrist else None,
         "ok": len(allowlist) > 0,
         "urdf_path": str(urdf_path),
         "profile_id": profile.profile_id,

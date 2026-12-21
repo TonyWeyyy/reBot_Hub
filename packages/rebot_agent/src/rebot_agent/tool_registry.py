@@ -87,6 +87,25 @@ def _normalize_class_names_for_yoloe(items: Any) -> list[str]:
     return out
 
 
+def check_graph_right_wall_block(orchestrator: Any, graph: HybridTaskGraphSpec) -> tuple[bool, str]:
+    """Return (blocked, reason) when real hardware lacks right-wall acceptance for a protected graph."""
+    if getattr(orchestrator.bridge, "backend_name", "") != "real":
+        return False, ""
+    from rebot_contracts.workspace import MotionSafetyScope, graph_scope
+
+    if graph_scope(n.plugin for n in graph.nodes) == MotionSafetyScope.NORMAL:
+        return False, ""
+    if graph.nodes and all(
+        n.plugin == "calibration.dynamic_sdp_sysid" and n.params.get("phase", "preflight") == "preflight"
+        for n in graph.nodes
+    ):
+        return False, ""
+    sf = orchestrator.bridge.get_safety_status()
+    if not getattr(sf, "right_wall_verified", False):
+        return True, str(getattr(sf, "right_wall_reason", "") or "当前工作站没有右侧 340 mm 现场验收记录")
+    return False, ""
+
+
 @dataclass
 class ToolExecutionResult:
     ok: bool
@@ -201,6 +220,11 @@ class EmbodiedToolRegistry:
             "max_mos_temp_c": round(float(max(t_mos)), 1) if t_mos else 0.0,
             "tcp_pos_m": [round(float(x), 4) for x in js.tcp_pos_m],
             "gripper_deg": round(float(js.gripper_deg), 2),
+            "right_wall_verified": bool(sf.right_wall_verified),
+            "right_wall_reason": str(sf.right_wall_reason or ""),
+            "right_wall_signature": str(sf.right_wall_signature or ""),
+            "right_wall_measurements": sf.right_wall_measurements,
+            "gravity_stale": bool(sf.gravity_stale),
             "tactile": {
                 "sensor_ok": bool(tac.sensor_ok),
                 "total_force_adc": round(float(tac.total_force_adc), 2),
@@ -209,10 +233,15 @@ class EmbodiedToolRegistry:
                 "peak_cell_adc": round(float(tac.peak_cell_adc), 2),
             },
         }
+        wall_note = (
+            f", 右侧边界={'已验收' if sf.right_wall_verified else '待现场验收'}"
+            if orch.bridge.backend_name == "real"
+            else ""
+        )
         return ToolExecutionResult(
             ok=True,
             data=data,
-            summary=f"模式={sf.active_mode.name}, 使能={sf.motors_enabled}, 夹爪={js.gripper_deg:.1f}°, 最高MOS={data['max_mos_temp_c']}°C",
+            summary=f"模式={sf.active_mode.name}, 使能={sf.motors_enabled}, 夹爪={js.gripper_deg:.1f}°, 最高MOS={data['max_mos_temp_c']}°C{wall_note}",
         )
 
     def _inspect_calibration_and_dynamics(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
@@ -221,6 +250,7 @@ class EmbodiedToolRegistry:
         mit = robot.mit_v15
         cs = robot.calibration_status
         ee = robot.end_effector
+        sf = orch.bridge.get_safety_status()
 
         dyn_path = get_assets_root() / "calibrations" / robot.robot_id / "dynamics_latest.yaml"
         dyn_latest: dict[str, Any] | None = None
@@ -261,6 +291,11 @@ class EmbodiedToolRegistry:
             )
         if cs.gravity_stale:
             anomalies.append("calibration_status.gravity_stale=True，重力与摩擦辨识已标记为过期，建议重跑动力学辨识。")
+        if orch.bridge.backend_name == "real" and not sf.right_wall_verified:
+            anomalies.append(
+                f"右侧 340 mm 边界尚未完成现场验收（{sf.right_wall_reason or '缺少现场验收记录'}），"
+                "真机重力/动力学标定与视觉抓取受 L0 门禁限制；请先在「电机与总线 → 右侧边界现场验收」录入实测并保存。"
+            )
         if dyn_latest is None:
             anomalies.append(f"尚未生成持久化动力学辨识文件 ({dyn_path})。")
         elif isinstance(dyn_latest.get("gravity_scale"), list) and len(dyn_latest["gravity_scale"]) >= 4:
@@ -299,6 +334,9 @@ class EmbodiedToolRegistry:
             "dynamics_latest_path": str(dyn_path),
             "dynamics_latest": dyn_latest,
             "handeye_summary": handeye_summary,
+            "right_wall_verified": bool(sf.right_wall_verified),
+            "right_wall_reason": str(sf.right_wall_reason or ""),
+            "right_wall_signature": str(sf.right_wall_signature or ""),
             "anomalies": anomalies,
         }
         return ToolExecutionResult(
@@ -717,20 +755,46 @@ class EmbodiedToolRegistry:
                 valid_cnt = (comp.get("aruco_detected_counts_by_cam") or {}).get(he_cam, 0)
                 drag_on = False
 
+            from rebot_contracts.camera_binding import bound_handeye
+
             shared_existing = load_shared_handeye(mode=he_mode, cam_id=he_cam)
             shared_dir = str(get_shared_handeye_dir())
+            is_real_hw = getattr(orch.bridge, "backend_name", "") == "real"
+            cam_cfg = next((c for c in orch.profile.cameras if c.cam_id == he_cam and c.role == he_mode), None)
+            is_assembly_bound = bool(cam_cfg is not None and bound_handeye(orch.profile, cam_cfg) is not None)
+            sf = orch.bridge.get_safety_status()
+            grav_stale = bool(
+                is_real_hw
+                and (
+                    bool(getattr(sf, "gravity_stale", False))
+                    or bool(orch.profile.primary_robot().calibration_status.gravity_stale)
+                )
+            )
             if shared_existing and shared_existing.get("calibrated"):
                 ex_rmse = float(shared_existing.get("residual_pos_rmse_m", 0.0)) * 1000.0
                 ex_grade = str(shared_existing.get("grade") or "GOOD")
                 ex_ts = str(shared_existing.get("timestamp_utc") or "")
-                shared_badge = f"已有可用 ({ex_grade} · {ex_rmse:.1f}mm · {ex_ts})"
-                reuse_notice = (
-                    f"- **已有共享标定可复用**：`{he_mode}/{he_cam}` 当前已有有效标定（等级 `{ex_grade}`，RMSE `{ex_rmse:.2f} mm`，更新于 `{ex_ts}`），"
-                    "若未拆装相机可直接复用，无需重复标定；如需重新标定请继续以下 3 步。\n"
-                )
+                if not is_real_hw or is_assembly_bound:
+                    shared_badge = f"已有可用 ({ex_grade} · {ex_rmse:.1f}mm · {ex_ts})"
+                    reuse_notice = (
+                        f"- **已有共享标定可复用**：`{he_mode}/{he_cam}` 当前已有有效标定（等级 `{ex_grade}`，RMSE `{ex_rmse:.2f} mm`，更新于 `{ex_ts}`），"
+                        "若未拆装相机可直接复用，无需重复标定；如需重新标定请继续以下 3 步。\n"
+                    )
+                else:
+                    shared_badge = f"旧记录未绑定当前装配 ({ex_grade} · {ex_rmse:.1f}mm)"
+                    reuse_notice = (
+                        f"- **旧共享标定未绑定当前装配**：检测到 `{he_mode}/{he_cam}` 历史标定（等级 `{ex_grade}`，RMSE `{ex_rmse:.2f} mm`，更新于 `{ex_ts}`），"
+                        "但与当前装配/相机尚未绑定，真机手掌追踪与视觉抓取无法直接复用，请重新采集 ≥4 组样本并求解绑定。\n"
+                    )
             else:
                 shared_badge = "待标定（将自动写入共享库）"
                 reuse_notice = ""
+            gravity_notice = (
+                "- **重力补偿待复核（V13 安全门禁）**：当前装配 `gravity_stale=True`，L0 暂禁真机自由拖动与自动多视角运动。"
+                "请先完成受保护的重力验证，或先**失能电机、人工托举摆姿**后点击「采集样本」完成手动标定。\n"
+                if grav_stale
+                else ""
+            )
 
             board_place_guide = (
                 "若使用**自动多视角标定**，请先把 **ArUco 标定板放到机械臂正前方约 40 cm 左右的桌面**（平放且无反光）；"
@@ -740,6 +804,7 @@ class EmbodiedToolRegistry:
             det_reply = (
                 f"### 摄像头手眼标定向导（`{he_cam}` · `{he_model}` · `{'眼在手外 (ETH)' if he_mode == 'eye_to_hand' else '眼在手上 (EIH)'}`）\n"
                 f"{reuse_notice}"
+                f"{gravity_notice}"
                 f"- **右侧面板**：已自动弹出实时相机标注画面（`{shared_dir}`）。\n\n"
                 "**操作步骤（3 步）**：\n"
                 f"1. **放好标定板并确认绿框**：{board_place_guide}核对卡片内的标定板边长（默认 `50 mm` · `DICT_4X4_50`），在右侧实时画面中确认出现绿色 ArUco 框与 3D 坐标轴。\n"
@@ -748,21 +813,24 @@ class EmbodiedToolRegistry:
                 "   - **手动拖拽**：切换「手动重力拖动」，点击 **「开启重力补偿自由拖动」**，用手摆 6–8 个不同角度并依次点击 **「采集当前样本」**（或按空格键 `Space`）。\n"
                 "3. **解算评判与共享生效**：点击 **「求解并评判标定」**，系统会从位置/旋转误差、姿态跨度、离群点 6 个维度评级；「优秀 / 良好 / 合格」自动写入共享目录供所有项目复用。"
             )
+            card_fields = [
+                {"name": "相机 / 型号", "value": f"{he_cam} ({he_model})"},
+                {"name": "模式", "value": he_mode},
+                {"name": "标定方式", "value": wf_mode},
+                {"name": "标定板参数", "value": f"DICT_4X4_50 · {marker_mm:.0f} mm"},
+                {"name": "当前已采 / 有效样本", "value": f"{cnt} / {valid_cnt} (至少需 4 组，推荐 6~8 组)"},
+                {"name": "自由拖动", "value": "ON · 纯重力补偿" if drag_on else "OFF"},
+                {"name": "共享库状态", "value": shared_badge},
+            ]
+            if grav_stale:
+                card_fields.append({"name": "重力门禁", "value": "待复核（暂禁拖动/自动运动）"})
             card = UICardSchema(
                 card_id=f"wizard_he_{uuid.uuid4().hex[:6]}",
                 card_type="CalibrationWizardCard",
                 title=f"摄像头手眼标定分步向导 ({he_cam} · {he_model})",
                 summary=reason or "支持自动多视角（正前方约 40cm 放板）与手动重力拖动两种方式；右侧已弹出实时标注画面，合格自动存入共享库。",
                 risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
-                fields=[
-                    {"name": "相机 / 型号", "value": f"{he_cam} ({he_model})"},
-                    {"name": "模式", "value": he_mode},
-                    {"name": "标定方式", "value": wf_mode},
-                    {"name": "标定板参数", "value": f"DICT_4X4_50 · {marker_mm:.0f} mm"},
-                    {"name": "当前已采 / 有效样本", "value": f"{cnt} / {valid_cnt} (至少需 4 组，推荐 6~8 组)"},
-                    {"name": "自由拖动", "value": "ON · 纯重力补偿" if drag_on else "OFF"},
-                    {"name": "共享库状态", "value": shared_badge},
-                ],
+                fields=card_fields,
                 actions=[
                     "handeye_start_auto",
                     "handeye_enter_free_teach",
@@ -847,9 +915,18 @@ class EmbodiedToolRegistry:
                 f"开启纯重力补偿零刚度状态（当前应用系数 J2/J3/J4 = `{scale_j234}`），"
                 "不录制示教数据，允许你直接用手将 B601-RS 拖放到空间不同位置并松手验证是否稳定悬停、不下坠。"
             )
+            is_real_grav_stale = bool(
+                getattr(orch.bridge, "backend_name", "") == "real"
+                and orch.profile.primary_robot().calibration_status.gravity_stale
+            )
             guide_steps = [
-                "1. **步骤 1（使能与净空）**：确认机械臂周围 **0.6 m** 无障碍，并已在顶部栏开启 **48V 使能**（急停键 `Pause` / `F12` 就绪）。",
-                "2. **步骤 2（开启重力补偿）**：单手轻扶大臂或末端，点击下方 **「开启重力补偿」**（或直接按 **空格键 `Space`**）。若当前在底座折叠零位，请轻抬使小臂离开底座 `>15°` 保护区，即可感到阻尼感流畅浮起。",
+                "1. **步骤 1（使能与净空）**：确认机械臂周围 **0.6 m** 无障碍，并已在左侧安全栏点击 **「使能」**（急停键 `Pause` / `F12` 就绪）。",
+                "2. **步骤 2（开启重力补偿）**："
+                + (
+                    "⚠️ 当前 `gravity_stale=True`，请先完成一阶段「自动重力与摩擦辨识」及悬停验证后，再开启零刚度自由拖动测试。"
+                    if is_real_grav_stale
+                    else "单手轻扶大臂或末端，点击下方 **「开启重力补偿」**（或直接按 **空格键 `Space`**）。"
+                ),
                 "3. **步骤 3（多姿态手移与松手测试）**：用手将机械臂平稳移动至高/中/低及不同伸展位置，每处缓缓松手观察 2–3 秒，结合卡片内「松手漂移监测」确认稳稳悬停、无下坠或上飘。",
                 "4. **步骤 4（可选实时微调并保存）**：若某个姿势明显偏沉（轻微下坠）或偏轻（微微上飘），可直接在卡片内点击对应轴 **J2 / J3 / J4 的 `+0.02` / `-0.02`** 实时生效感受，满意后点击 **「保存当前系数」** 写入配置。",
                 "5. **步骤 5（锁紧与归位）**：测试完成后点击 **「锁定当前位置 (Space)」** 或再按一次 **`Space`**（也可说「退出重力补偿」）原地平滑切回高刚度保位；需要收臂时点击 **「安全归位」**。",
@@ -1249,7 +1326,7 @@ class EmbodiedToolRegistry:
                     summary="已清空默认观测位姿",
                     card=card,
                 )
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             sess = vg_ops.get_vision_grasp_session() if hasattr(vg_ops, "get_vision_grasp_session") else {}
             return ToolExecutionResult(
                 ok=False,
@@ -1430,36 +1507,57 @@ class EmbodiedToolRegistry:
                 elif all(not isinstance(v, dict) for v in overrides.values()):
                     node.params.update(overrides)
 
+        wall_blocked, wall_reason = check_graph_right_wall_block(orch, g)
+        if wall_blocked:
+            eff_mode = ExecutionMode.REAL_DRY_RUN
+            g.execution_mode = eff_mode
+
         orch._register_pending_graph(g)
         risk_str = str(args.get("risk_override") or sk.risk_tier or RiskTier.L2_REAL_MOTION.value)
         risk = RiskTier(risk_str) if risk_str in RiskTier._value2member_map_ else RiskTier.L2_REAL_MOTION
         reason = str(args.get("reason") or sk.description).strip()
-        actions = ["approve_run", "edit_in_graph", "cancel"]
-        if (
-            skill_name in {"palm_vision_tracking", "auto_gravity_friction_calib", "gravity_comp_test", "auto_handeye_calibration", "calibrate_and_autotune"}
-            and getattr(orch.bridge, "backend_name", "") == "real"
-            and eff_mode == ExecutionMode.REAL_DRY_RUN
-        ):
-            actions = ["approve_run_real", "approve_run_sim", "cancel"]
+        fields: list[dict[str, Any]] = [
+            {"name": "graph_id", "value": g.graph_id},
+            {"name": "skill", "value": skill_name},
+            {"name": "mode", "value": eff_mode.value},
+            {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in g.nodes]},
+        ]
+        card_summary = f"{reason}（{len(g.nodes)} 节点 · 模式={eff_mode.value} · 已安全隔离在审批卡片中）"
+        res_summary = f"已生成技能 {sk.title} ({len(g.nodes)}节点) 待审批卡片"
+        res_data: dict[str, Any] = {"graph_id": g.graph_id, "skill": skill_name, "nodes": [n.plugin for n in g.nodes]}
+        if wall_blocked:
+            actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
+            fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
+            wall_msg = (
+                f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已锁定；"
+                "可先点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
+            )
+            card_summary += wall_msg
+            res_summary += f"（右侧边界待现场验收：{wall_reason}，已锁定为 3D Dry-Run 预演）"
+            res_data["right_wall_blocked"] = True
+            res_data["right_wall_reason"] = wall_reason
+        else:
+            actions = ["approve_run", "edit_in_graph", "cancel"]
+            if (
+                skill_name in {"palm_vision_tracking", "auto_gravity_friction_calib", "gravity_comp_test", "auto_handeye_calibration", "calibrate_and_autotune"}
+                and getattr(orch.bridge, "backend_name", "") == "real"
+                and eff_mode == ExecutionMode.REAL_DRY_RUN
+            ):
+                actions = ["approve_run_real", "approve_run_sim", "edit_in_graph", "cancel"]
 
         card = UICardSchema(
             card_id=f"approve_{g.graph_id}",
             card_type="ApprovalCard",
             title=f"方案待审批: {sk.title}",
-            summary=f"{reason}（{len(g.nodes)} 节点 · 模式={eff_mode.value} · 已安全隔离在审批卡片中）",
+            summary=card_summary,
             risk_tier=risk,
-            fields=[
-                {"name": "graph_id", "value": g.graph_id},
-                {"name": "skill", "value": skill_name},
-                {"name": "mode", "value": eff_mode.value},
-                {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in g.nodes]},
-            ],
+            fields=fields,
             actions=actions,
         )
         return ToolExecutionResult(
             ok=True,
-            data={"graph_id": g.graph_id, "skill": skill_name, "nodes": [n.plugin for n in g.nodes]},
-            summary=f"已生成技能 {sk.title} ({len(g.nodes)}节点) 待审批卡片",
+            data=res_data,
+            summary=res_summary,
             card=card,
             proposed_graph=g,
         )
@@ -1508,25 +1606,44 @@ class EmbodiedToolRegistry:
             execution_mode=mode,
             nodes=nodes,
         )
+        wall_blocked, wall_reason = check_graph_right_wall_block(orch, g)
+        if wall_blocked:
+            g.execution_mode = ExecutionMode.REAL_DRY_RUN
         orch._register_pending_graph(g)
         reason = str(args.get("reason") or f"包含 {len(nodes)} 个已校验插件节点").strip()
+        eff_mode_val = g.execution_mode.value
+        fields = [
+            {"name": "graph_id", "value": g.graph_id},
+            {"name": "mode", "value": eff_mode_val},
+            {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in g.nodes]},
+        ]
+        card_summary = f"{reason}（模式={eff_mode_val}）"
+        res_summary = f"已校验并生成自定义任务图 ({len(nodes)} 节点) 待审批卡片"
+        res_data: dict[str, Any] = {"graph_id": g.graph_id, "nodes": [n.plugin for n in g.nodes]}
+        actions = ["approve_run", "edit_in_graph", "cancel"]
+        if wall_blocked:
+            actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
+            fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
+            card_summary += (
+                f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已锁定；"
+                "可先点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
+            )
+            res_summary += f"（右侧边界待现场验收：{wall_reason}，已锁定为 3D Dry-Run 预演）"
+            res_data["right_wall_blocked"] = True
+            res_data["right_wall_reason"] = wall_reason
         card = UICardSchema(
             card_id=f"approve_{g.graph_id}",
             card_type="ApprovalCard",
             title=f"自定义任务图待审批: {name}",
-            summary=f"{reason}（模式={mode.value}）",
+            summary=card_summary,
             risk_tier=RiskTier.L2_REAL_MOTION,
-            fields=[
-                {"name": "graph_id", "value": g.graph_id},
-                {"name": "mode", "value": mode.value},
-                {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in g.nodes]},
-            ],
-            actions=["approve_run", "edit_in_graph", "cancel"],
+            fields=fields,
+            actions=actions,
         )
         return ToolExecutionResult(
             ok=True,
-            data={"graph_id": g.graph_id, "nodes": [n.plugin for n in g.nodes]},
-            summary=f"已校验并生成自定义任务图 ({len(nodes)} 节点) 待审批卡片",
+            data=res_data,
+            summary=res_summary,
             card=card,
             proposed_graph=g,
         )
@@ -1650,6 +1767,147 @@ class EmbodiedToolRegistry:
             ok=False,
             data={"error": f"Unsupported action '{action}'"},
             summary=f"暂不支持子系统动作 {action}",
+        )
+
+    def build_teach_session_card(self, teach_status: dict[str, Any]) -> UICardSchema:
+        ev_label = "ON" if teach_status.get("evdev_active") else "界面热键"
+        return UICardSchema(
+            card_id=f"teach_session_{teach_status['session_id']}",
+            card_type="TeachPathCard",
+            title="机械臂拖动示教控制台",
+            summary="已锁死待命（HOLD_GRAVITY）。按 Space 开始拖动，再按 Space 暂停锁死，按 G 开合夹爪，按 Enter 结束并命名保存。",
+            risk_tier=RiskTier.L2_REAL_MOTION,
+            fields=[
+                {"name": "当前状态", "value": str(teach_status.get("state") or "armed")},
+                {"name": "全局键盘", "value": ev_label},
+                {"name": "存储目录", "value": str(teach_status.get("paths_dir") or "")},
+                {"name": "快捷键", "value": "Space 拖动/锁死 · G 夹爪 · Enter 结束 · F12 急停"},
+            ],
+            actions=["teach_session_toggle", "teach_session_gripper", "teach_session_finish", "teach_session_discard"],
+        )
+
+    def build_teach_replay_card(self, plan: dict[str, Any], execution_mode: ExecutionMode) -> UICardSchema:
+        meta = plan.get("path") or {}
+        name = str(meta.get("name") or "")
+        rw_txt = "通过" if plan.get("right_wall_ok", True) else f"拦截：{plan.get('right_wall_error', '')}"
+        return UICardSchema(
+            card_id=f"teach_replay_{uuid.uuid4().hex}",
+            card_type="TeachPathCard",
+            title=f"回放示教路径 · {name}",
+            summary=(
+                f"路径时长 {meta.get('duration_s', 0)}s · {meta.get('frame_count', 0)} 帧 · "
+                f"夹爪动作 {meta.get('gripper_toggle_count', 0)} 次 · 起点偏差 {plan.get('start_delta_deg', 0)}°"
+            ),
+            risk_tier=RiskTier.L2_REAL_MOTION,
+            fields=[
+                {"name": "path_name", "value": name},
+                {"name": "revision", "value": plan["revision"]},
+                {"name": "时长", "value": f"{meta.get('duration_s', 0)} s"},
+                {"name": "帧数", "value": f"{meta.get('frame_count', 0)} 帧"},
+                {"name": "夹爪动作", "value": f"{meta.get('gripper_toggle_count', 0)} 次"},
+                {"name": "起点偏差", "value": f"{plan.get('start_delta_deg', 0)}°"},
+                {"name": "右侧边界", "value": rw_txt},
+                {"name": "执行模式", "value": execution_mode.value},
+                {"name": "速度倍率", "value": str(plan.get("speed_scale", 1.0))},
+            ],
+            actions=["teach_replay_dry", "teach_replay_run", "cancel"],
+        )
+
+    def _start_drag_teach_session(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        teach = orch._ops.get("teach")
+        if teach is None:
+            return ToolExecutionResult(ok=False, data={"error": "teach_unavailable"}, summary="拖动示教服务未绑定")
+        try:
+            st = teach.open_session()
+        except (ValueError, RuntimeError) as exc:
+            return ToolExecutionResult(ok=False, data={"error": str(exc)}, summary=f"无法开启拖动示教：{exc}")
+        orch.clear_teach_approval()
+        orch._pending_duplicate_teach_name = ""
+        card = self.build_teach_session_card(st)
+        return ToolExecutionResult(
+            ok=True,
+            data={"free_teach": st},
+            card=card,
+            summary="已开启交互式拖动示教（锁死待命 HOLD_GRAVITY）：按 Space 开始拖动，再按暂停锁死，按 G 开合夹爪，按 Enter 结束并命名保存。",
+        )
+
+    def _save_drag_teach_path(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        teach = orch._ops.get("teach")
+        if teach is None:
+            return ToolExecutionResult(ok=False, data={"error": "teach_unavailable"}, summary="拖动示教服务未绑定")
+        raw_name = str(args.get("name") or "").strip()
+        overwrite = bool(args.get("overwrite", False))
+        desc = str(args.get("description") or "").strip()
+        try:
+            res = teach.save_named_path(raw_name, overwrite=overwrite, description=desc)
+        except (ValueError, RuntimeError) as exc:
+            return ToolExecutionResult(ok=False, data={"error": str(exc)}, summary=f"保存示教路径失败：{exc}")
+        if not res.get("ok"):
+            if res.get("error") == "name_exists":
+                orch._pending_duplicate_teach_name = str(res.get("name") or raw_name)
+                return ToolExecutionResult(
+                    ok=False,
+                    data=res,
+                    summary=f"路径 '{res.get('name')}' 已存在，请告知用户确认「覆盖保存」或更换一个名称。",
+                )
+            return ToolExecutionResult(ok=False, data=res, summary=f"保存失败：{res.get('error')}")
+        orch._pending_duplicate_teach_name = ""
+        meta = res.get("path") or {}
+        return ToolExecutionResult(
+            ok=True,
+            data=res,
+            summary=f"已保存示教路径 `{meta.get('name')}` 至 `{res.get('file_path')}`（{meta.get('frame_count', 0)} 帧，{meta.get('duration_s', 0)}s）。",
+        )
+
+    def _list_teach_paths(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        teach = orch._ops.get("teach")
+        if teach is None:
+            return ToolExecutionResult(ok=False, data={"error": "teach_unavailable"}, summary="拖动示教服务未绑定")
+        paths = teach.list_named_paths()
+        paths_dir = str(teach.path_store.root_dir)
+        return ToolExecutionResult(
+            ok=True,
+            data={"paths_dir": paths_dir, "paths": paths, "count": len(paths)},
+            summary=f"固定目录 {paths_dir} 中共有 {len(paths)} 条已命名示教路径。",
+        )
+
+    def _propose_teach_path_replay(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        teach = orch._ops.get("teach")
+        if teach is None:
+            return ToolExecutionResult(ok=False, data={"error": "teach_unavailable"}, summary="拖动示教服务未绑定")
+        query = str(args.get("path_name") or args.get("name") or "").strip()
+        speed_scale = float(args.get("speed_scale") or 1.0)
+        orch.clear_teach_approval()
+        eff_mode = mode
+        if orch.bridge.backend_name == "real" and eff_mode == ExecutionMode.SIM_RUN:
+            eff_mode = ExecutionMode.REAL_DRY_RUN
+        plan = teach.inspect_replay_plan(query, speed_scale=speed_scale)
+        if not plan.get("ok"):
+            err = plan.get("error")
+            if plan.get("detail"):
+                return ToolExecutionResult(ok=False, data=plan, summary=plan["detail"])
+            cands = plan.get("candidates") or []
+            if err == "ambiguous":
+                names = [c["name"] if isinstance(c, dict) else str(c) for c in cands]
+                return ToolExecutionResult(ok=False, data=plan, summary=f"匹配到多条示教路径：{', '.join(names)}，请明确指定名称。")
+            return ToolExecutionResult(ok=False, data=plan, summary=f"未找到示教路径 '{query}'；现有路径：{cands}")
+        if not plan["right_wall_ok"]:
+            return ToolExecutionResult(ok=False, data=plan, summary=f"右侧边界预检未通过：{plan['right_wall_error']}")
+        meta = plan["path"]
+        card = self.build_teach_replay_card(plan, eff_mode)
+        orch.register_teach_approval(card.card_id, plan, eff_mode)
+        return ToolExecutionResult(
+            ok=True,
+            data=plan,
+            card=card,
+            summary=(
+                f"已就绪示教路径 `{meta['name']}` 回放卡片（时长 {meta.get('duration_s', 0)}s，"
+                f"起点偏差 {plan.get('start_delta_deg', 0)}°，右侧边界={'通过' if plan.get('right_wall_ok', True) else '拦截'}）。"
+            ),
         )
 
     def _register_all(self) -> None:
@@ -1879,6 +2137,7 @@ class EmbodiedToolRegistry:
                                 "gripper_set",
                                 "move_ready",
                                 "delta_jog",
+                                "gravity_comp_exit",
                             ],
                         },
                         "params": {"type": "object"},
@@ -2009,5 +2268,61 @@ class EmbodiedToolRegistry:
                     },
                 },
                 handler=self._rehearse_visual_grasp_in_twin,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="start_drag_teach_session",
+                label="开启交互式拖动示教会话",
+                description="在 HOLD_GRAVITY 锁死待命状态下开启拖动示教会话并弹出 TeachPathCard（按 Space 开始拖动/暂停锁死，按 G 开合夹爪，按 Enter 结束并命名保存）。",
+                risk_tier="L2_REAL_MOTION",
+                parameters={"type": "object", "properties": {}},
+                handler=self._start_drag_teach_session,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="save_drag_teach_path",
+                label="命名保存刚结束的示教路径",
+                description="将处于 naming 状态的拖动示教草稿以自定义名称保存到固定文件夹 teach_paths/ 中；重名时返回冲突提示。",
+                risk_tier="L0_READ_ONLY",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "用户指定的路径名称（支持中英文）"},
+                        "overwrite": {"type": "boolean", "description": "若同名路径已存在是否覆盖，默认 false"},
+                        "description": {"type": "string", "description": "可选路径备注"},
+                    },
+                    "required": ["name"],
+                },
+                handler=self._save_drag_teach_path,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="list_teach_paths",
+                label="列出已命名示教路径",
+                description="查看固定存储文件夹 teach_paths/ 中的所有已命名拖动示教路径及元信息。",
+                risk_tier="L0_READ_ONLY",
+                parameters={"type": "object", "properties": {}},
+                handler=self._list_teach_paths,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="propose_teach_path_replay",
+                label="预检并弹出示教路径回放卡片",
+                description="按名称精确或模糊匹配已保存的示教路径，预检起点偏差与右侧 340mm 边界后生成 TeachPathCard 回放审批卡片（支持速度倍率、3D 影子预演与批准运行）。",
+                risk_tier="L2_REAL_MOTION",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path_name": {"type": "string", "description": "示教路径名称或关键词"},
+                        "speed_scale": {"type": "number", "description": "速度倍率（0.25~1.5，默认 1.0）"},
+                        "execution_mode": {"type": "string", "enum": ["SIM_RUN", "REAL_DRY_RUN", "REAL_STEP", "REAL_AUTO"]},
+                    },
+                    "required": ["path_name"],
+                },
+                handler=self._propose_teach_path_replay,
             )
         )

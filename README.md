@@ -1,32 +1,77 @@
-# ReBot Hub — B601-RS Embodied AI Unified Platform
+# ReBot Hub — B601-RS 具身智能统一平台
 
-Independent, plugin-based full-stack robotics platform for **Seeed Studio reBot Arm B601-RS** (6-DoF no-brake RobStride MIT force-control arm + dual-finger 4×8 DFRobot SEN0705 tactile arrays + Orbbec Gemini 2 / Gemini 305 or RealSense D435i / D405 RGB-D cameras).
+面向 **Seeed Studio reBot Arm B601-RS**（6-DoF 无抱闸 RobStride MIT 力控机械臂 + 双指 4×8 DFRobot SEN0705 触觉阵列 + Orbbec Gemini 2 / Gemini 305 或 RealSense D435i / D405 腕部 RGB-D 相机）的独立、插件化全栈机器人平台。
 
-[硬件换装与校准指南](docs/HARDWARE_ASSEMBLY.md) · [V13 + Gemini 2 仿真预览](docs/v13_gemini2_mujoco.png)
+当前默认工作站装配：**自研触觉夹爪 V13.1 + Orbbec Gemini 2 + V1 15° 支架 + 双侧 SEN0705**（编译模型哈希 `6ef3290d0bf0`，装配编译器 v9）。
 
-## Quick Start (Phase 0)
+[阶段状态总览](docs/PROJECT_STATUS.md) · [分步操作手册](docs/RUNBOOK_STEP_BY_STEP.md) · [硬件换装与校准](docs/HARDWARE_ASSEMBLY.md) · [腕部支架与离线验收](docs/wrist_mounts.md) · [工作站安全与验收](docs/WORKCELL_SAFETY_V13.md) · [拖动示教与路径回放](docs/TEACH_PATHS.md)
+
+## 文档索引
+
+| 文档 | 内容说明 |
+| --- | --- |
+| [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) | 架构图、10 个核心包 / 5 组插件 / 25 个技能 / 7 个隔离 Worker 清单、2026-12-20～21 里程碑变更、API 与验收边界 |
+| [`docs/RUNBOOK_STEP_BY_STEP.md`](docs/RUNBOOK_STEP_BY_STEP.md) | Phase 0 实机验收打卡、Phase 1–4 启动流程、常用命令与故障排查、重力标定路径现场验收、总进度表 |
+| [`docs/HARDWARE_ASSEMBLY.md`](docs/HARDWARE_ASSEMBLY.md) | 硬爪 / 软爪 / V13.1 与 4 款腕部相机换装流程、分件称重与标定隔离、URDF/MJCF 生成与回滚 |
+| [`docs/wrist_mounts.md`](docs/wrist_mounts.md) | 4 款 CAD 支架与 7 组相机配对（共 24 套装配）的参数表、预览图、Pinocchio/MuJoCo 离线校验报告与[模型包](docs/B601-RS-wrist-models.zip) |
+| [`docs/WORKCELL_SAFETY_V13.md`](docs/WORKCELL_SAFETY_V13.md) | V15 双向数字孪生、右侧 340 mm 工作空间边界、V14 手掌追踪 60 FPS 要求、V13.1 双指触觉 L1–L6 阈值 |
+| [`docs/TEACH_PATHS.md`](docs/TEACH_PATHS.md) | 交互式拖动示教录制（`Space` / `G` / `Enter`）、`teach_paths/` 存储、影子预演与真机回放接口 |
+| [`docs/YAHBOOM_REBOT_FIRMWARE_GUIDE.md`](docs/YAHBOOM_REBOT_FIRMWARE_GUIDE.md) | Yahboom YB-MAE01 (CI1302) 离线语音模块刷入 ReBot 专属原生词条指南 |
+
+## 目录结构
+
+```text
+rebot_hub/
+├── packages/          # 10 个核心 Python 包（contracts, rt/sensor daemon, core, urdf_studio, gateway, agent, voice, mlops, rl）
+├── plugins/           # 5 组功能插件（calibration, force_control, grasp, perception, teleop）
+├── skills/            # 25 个具身技能（SKILL.md + workflow.yaml）
+├── workers/           # 7 个版本隔离的外部 Worker 清单（lerobot_v2/v3/vnext, groot, foundationpose, vllm, rl_sim）
+├── apps/              # Web Studio（React/Three.js）、desktop-tauri、mobile-capacitor 及共享 sdk/ui-kit/graph-editor
+├── configs/           # hub.yaml、assets.yaml、workers.yaml、语音词表与 4 套硬件 profile
+├── scripts/           # 环境构建、资产初始化、桌面入口、CAD/支架导出与离线验证脚本
+├── docs/              # 文档、腕部支架验收清单（wrist_catalog.json）与离线模型包
+└── tests/             # 39 个 pytest 测试模块与故障复盘 fixtures
+```
+
+## 快速开始
 
 ```bash
-# 1. Initialize read-only external asset symlinks at /home/tony/wey/rebot_assets
+# 1. 初始化只读外部资产软链接（默认 /home/tony/wey/rebot_assets）
 bash scripts/setup_assets.sh
 
-# 2. Build 100% standalone project-local uv environments (.envs/rt & .envs/hub)
+# 2. 构建完全独立的项目本地 uv 环境（.envs/rt 与 .envs/hub）
 bash scripts/setup_envs.sh
 
-# 3. Run full diagnostics
+# 3. 环境与硬件体检
 .envs/hub/bin/rebot doctor --check
 
-# 4. Run full Phase 0 offline/MuJoCo verification suite
-.envs/rt/bin/pytest -v tests/test_rt_daemon_core.py tests/test_rt_fault_injection.py
-.envs/hub/bin/pytest -v tests/test_contracts_and_shm.py tests/test_urdf_studio.py tests/test_sensor_daemon.py tests/test_calibration_and_autotuner.py
+# 4. 离线编译当前工作站 URDF / MJCF
+.envs/hub/bin/rebot urdf build --profile b601_rs_workstation
+
+# 5. 启动全栈仿真 Web Studio（无硬件可运行）
+.envs/hub/bin/rebot up --profile b601_rs_workstation --backend mujoco --mock-sensors --port 8080
 ```
 
 ## 真机版 CAN 自动初始化
 
-连接 USB-CAN 后打开 **ReBot Hub Studio (Real B601-RS)**。真机版默认检查 `can0`，接口为 DOWN 时自动配置 1 Mbps 并拉起，首次需要配置时由 Ubuntu 弹窗授权。已就绪的接口直接复用。电机保持失能。
+连接 USB-CAN 后打开 **ReBot Hub Studio (Real B601-RS)**。真机版默认检查 `can0`，接口为 DOWN 时自动配置 1 Mbps 并拉起，首次需要配置时由 Ubuntu 弹窗授权。已就绪的接口直接复用，电机保持失能。
 
-在「电机与总线 → CAN 总线管理」可查看七轴反馈、开关自动初始化或在插入适配器后手动重试。详见 [SocketCAN 操作和故障排查](docs/RUNBOOK_STEP_BY_STEP.md#socketcan)。
+在「电机与总线 → CAN 总线管理」可查看七轴反馈、开关自动初始化或在插入适配器后手动重试。详见 [SocketCAN 操作和故障排查](docs/RUNBOOK_STEP_BY_STEP.md#step-03--socketcan-can0-与-7-轴电机只读探针零力矩安全检查)。
 
-## Documentation
+## 离线验证与前端构建
 
-- [分步操作手册与后续开发路线图 (`docs/RUNBOOK_STEP_BY_STEP.md`)](docs/RUNBOOK_STEP_BY_STEP.md) — 包含 Phase 0 实机验收打卡步骤（串口权限、只读探针、Gemini 305/触觉接入、键盘急停演练、URDF 自动装配、MIT `kp`/`kd` 自动调参）以及 Phase 1–3 完整实施清单。
+```bash
+# RT 实时核心与故障注入
+.envs/rt/bin/pytest -v tests/test_rt_daemon_core.py tests/test_rt_fault_injection.py
+
+# Hub 核心、装配、示教、手掌追踪与右墙/重力验收等全量测试
+.envs/hub/bin/python -m pytest -q --tb=short
+
+# 静止模拟工况控制周期检查
+.envs/rt/bin/python scripts/verify_workcell_offline.py
+
+# Web 与移动端 TypeScript 检查及生产构建
+(cd apps && npm run typecheck && npm run build)
+```
+
+> 提示：真机运动前须完成 [工作站安全与验收](docs/WORKCELL_SAFETY_V13.md) 与 [重力标定路径现场验收](docs/RUNBOOK_STEP_BY_STEP.md#重力标定路径现场验收)，离线验证结果不能直接代替现场实测与独立急停。

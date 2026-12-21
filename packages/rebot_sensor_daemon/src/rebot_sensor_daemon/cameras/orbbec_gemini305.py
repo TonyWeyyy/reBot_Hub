@@ -8,6 +8,7 @@ Supports 848x480@60fps / 1280x800@60fps, MJPG/RGB/BGR/YUYV/UYVY decoding, dynami
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -84,6 +85,27 @@ def _decode_color_to_rgb(color_frame) -> np.ndarray | None:
     if getattr(OBFormat, "UYVY", None) is not None and fmt == OBFormat.UYVY:
         return cv2.cvtColor(raw.reshape(h, w, 2), cv2.COLOR_YUV2RGB_UYVY)
     return raw.reshape(h, w, 3).copy()
+
+
+def _decode_color_to_rgb_resized(color_frame, target_w: int, target_h: int) -> tuple[np.ndarray | None, int, int]:
+    """Decode color frame, resizing BGR before BGR->RGB conversion for MJPG streams."""
+    fmt = color_frame.get_format()
+    if fmt == OBFormat.MJPG:
+        raw = np.asanyarray(color_frame.get_data())
+        bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None, 0, 0
+        src_h, src_w = bgr.shape[:2]
+        if (src_h, src_w) != (target_h, target_w):
+            bgr = cv2.resize(bgr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), src_w, src_h
+    rgb = _decode_color_to_rgb(color_frame)
+    if rgb is None:
+        return None, 0, 0
+    src_h, src_w = rgb.shape[:2]
+    if (src_h, src_w) != (target_h, target_w):
+        rgb = cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+    return rgb, src_w, src_h
 
 
 class Gemini305CameraDriver(BaseCameraDriver):
@@ -227,6 +249,12 @@ class Gemini305CameraDriver(BaseCameraDriver):
                     self._align_filter = None
         if self.palm_fast and not (hw_aligned or self._align_filter is not None):
             raise RuntimeError("高速模式缺少深度对齐")
+        if self.align_to_color and not (hw_aligned or self._align_filter is not None):
+            import logging
+            logging.getLogger(__name__).warning(
+                "Orbbec %s fell back to unaligned depth (alignment=none); 3D back-projection may be inaccurate",
+                self.cfg.cam_id,
+            )
         ob_cfg.enable_stream(d_prof)
         if self.align_to_color:
             try:
@@ -268,7 +296,7 @@ class Gemini305CameraDriver(BaseCameraDriver):
             return None
         if self.latest_only:
             for _ in range(3):
-                nxt = self._pipeline.wait_for_frames(1)
+                nxt = self._pipeline.wait_for_frames(0)
                 if nxt is None:
                     break
                 if nxt.get_color_frame() is not None and (not self.palm_fast or nxt.get_depth_frame() is not None):
@@ -281,6 +309,7 @@ class Gemini305CameraDriver(BaseCameraDriver):
                 frames = aligned.as_frame_set()
             except Exception:
                 return None
+        cap_ns = time.monotonic_ns()
         c_frame = frames.get_color_frame()
         d_frame = frames.get_depth_frame()
         if c_frame is None:
@@ -296,12 +325,10 @@ class Gemini305CameraDriver(BaseCameraDriver):
             self._last_depth_id = depth_id
             if self.palm_fast and not self.depth_new:
                 d_frame = None
-        rgb = _decode_color_to_rgb(c_frame)
+        rgb, src_w, src_h = _decode_color_to_rgb_resized(c_frame, self.cfg.width, self.cfg.height)
         if rgb is None:
             return None
-        src_h, src_w = rgb.shape[:2]
         if (src_h, src_w) != (self.cfg.height, self.cfg.width):
-            rgb = cv2.resize(rgb, (self.cfg.width, self.cfg.height))
             if src_w != self._src_color_w or src_h != self._src_color_h:
                 # Keep intrinsics scaled accurately if driver dynamically changed stream geometry
                 sx = float(self._src_color_w) / max(1.0, float(src_w))
@@ -323,14 +350,23 @@ class Gemini305CameraDriver(BaseCameraDriver):
             raw_d = np.frombuffer(d_frame.get_data(), dtype=np.uint16).reshape(
                 d_frame.get_height(), d_frame.get_width()
             )
-            if raw_d.shape != (self.cfg.height, self.cfg.width):
-                raw_d = cv2.resize(raw_d, (self.cfg.width, self.cfg.height), interpolation=cv2.INTER_NEAREST)
-            depth_m = convert_raw_depth_to_meters(
-                raw_d,
-                self.depth_scale_m,
-                valid_min_m=self.cfg.depth_valid_range_m[0],
-                valid_max_m=self.cfg.depth_valid_range_m[1],
-            )
+            scale = float(self.depth_scale_m)
+            if scale > 0.0:
+                raw_min = max(1, int(math.ceil(float(self.cfg.depth_valid_range_m[0]) / scale)))
+                raw_max = int(math.floor(float(self.cfg.depth_valid_range_m[1]) / scale))
+                masked = np.where((raw_d >= raw_min) & (raw_d <= raw_max), raw_d, np.uint16(0))
+                if masked.shape != (self.cfg.height, self.cfg.width):
+                    masked = cv2.resize(masked, (self.cfg.width, self.cfg.height), interpolation=cv2.INTER_NEAREST)
+                depth_m = masked.astype(np.float32) * np.float32(scale)
+            else:
+                if raw_d.shape != (self.cfg.height, self.cfg.width):
+                    raw_d = cv2.resize(raw_d, (self.cfg.width, self.cfg.height), interpolation=cv2.INTER_NEAREST)
+                depth_m = convert_raw_depth_to_meters(
+                    raw_d,
+                    self.depth_scale_m,
+                    valid_min_m=self.cfg.depth_valid_range_m[0],
+                    valid_max_m=self.cfg.depth_valid_range_m[1],
+                )
         return CapturedFrame(
             rgb=np.ascontiguousarray(rgb, dtype=np.uint8),
             depth_m=depth_m,
@@ -338,7 +374,7 @@ class Gemini305CameraDriver(BaseCameraDriver):
             fy=self.fy,
             cx=self.cx,
             cy=self.cy,
-            monotonic_ns=time.monotonic_ns(),
+            monotonic_ns=cap_ns,
             depth_scale_m_per_unit=self.depth_scale_m,
         )
 

@@ -103,7 +103,7 @@
 
 ### Step 0.4 — 腕部 RGB-D 相机与 SEN0705 触觉接入
 
-`configs/hub.yaml` 指定默认档案 `b601_rs_workstation`。初始配置为 Gemini 2、V1 支架和自研触觉夹爪。工作站保存上一次应用的硬件组合。相机和支架合计暂按 320 g，V13 两侧手指各暂按 50 g，单指包含触觉片、电路和紧固件，原厂银色滑块另计。换装后请按 [换装与校准指南](HARDWARE_ASSEMBLY.md) 核对参数。
+`configs/hub.yaml` 指定默认档案 `b601_rs_workstation`。初始配置为 Gemini 2、V1 支架和自研触觉夹爪。工作站保存上一次应用的硬件组合。Gemini 2 与 V1 支架合计暂按 137.67 g，V13 两侧手指各暂按 50 g，单指包含触觉片、电路和紧固件，原厂银色滑块另计。换装后请按 [换装与校准指南](HARDWARE_ASSEMBLY.md) 核对参数。
 
 - [ ] **目标**：验证 L1 传感器守护进程能采集真实 RGB + 米制 `depth_m (float32)` + 4×8×2 双指触觉阵列并写入 POSIX SHM。
 - **步骤 1（先用 Mock 跑通链路）**：
@@ -321,3 +321,20 @@
   - **Stage B（零刚度拖拽示教与物理遥操硬件驱动）**：`KinestheticTeachManager` 实现 `FREE_TEACH` 零刚度重力拖拽示教、关键帧打点、同步录制关节+触觉+RGB 视频入库 Canonical Store 并支持 1:1 影子/闭环复现；`TeleopHardwareRunner` 接入 Xbox/Joy-Con `evdev` HID、ARM102 串口与掌心视觉硬件读取线程（全量经 v15 5-Line 安全装甲过滤）。
   - **Stage C（MP4 视频导出、Worker 装机、真实 MuJoCo RL 与开放词表 3D）**：`CanonicalEpisodeStore` 与 LeRobot `v2.1/v3.0/vNext` 适配器全量导出真实 `observation.images.wrist_rgbd` `.mp4` 视频；新增 `rebot worker init <name>` 一键装机；`ReBotRLEnv` 接入真实 `mujoco.mj_step` 与质量/摩擦实时 DR；新增 `perception.detect_open_vocab` VLM 开放词表 2D 框 + 米制深度反投影插件。
   - **Stage D（真实 CAD STL 3D 数字孪生、局域网 Token 锁与 `ReBot-Mobile.apk v1.2.0`）**：网关 `/api/urdf/meshes` + Three.js `STLLoader` 渲染真实 B601-RS 25 零件原厂 PBR CAD 模型与蓝晶 STL 影子臂；新增可选局域网 Bearer Token 鉴权中间件（`/api/robot/estop` 永久 100% 免鉴权零门槛）；新增 UDP `18080` / `/api/network/discover` 局域网自动发现与手机内置相机扫码直连（`QRScannerModal`），重新签发 **`ReBot-Mobile.apk v1.2.0`**（4.6 MB）。
+- [x] **Phase 5（腕部支架 CAD 装配 v9、右墙与重力现场验收、V14 独立手掌 Worker、交互式拖动示教）** — 离线代码与文档已完成（2026-12-20～21），详见 [PROJECT_STATUS.md](PROJECT_STATUS.md)：
+  - **腕部相机支架 CAD 参数化装配（v9）**：4 款支架 STEP/3MF/STL/凸包与 `wrist.py` 组合惯量计算，完成 24 套装配离线校验并更新默认模型至 `6ef3290d0bf0`（137.67 g），详见 [wrist_mounts.md](wrist_mounts.md) 与 [HARDWARE_ASSEMBLY.md](HARDWARE_ASSEMBLY.md)。
+  - **右侧 340 mm 边界与重力标定路径现场验收**：新增 `gravity_commissioning.py`、`gravity_safety.py`、`gravity_field_check.py`、制动探针与 `RightWallAcceptance.tsx`，默认辨识调整为 40 姿态双向遍历，详见下方「重力标定路径现场验收」与 [WORKCELL_SAFETY_V13.md](WORKCELL_SAFETY_V13.md)。
+  - **V14 手掌视觉追踪独立 Worker 与原生 Orbbec 60 FPS**：新增 `palm_worker.py`（SHM 直连 100 Hz 伺服）与 `native_orbbec_camera.py`（Gemini 2 Binned Sparse Default 60 FPS 与模式恢复）。
+  - **交互式拖动示教与路径回放**：新增 `teach_path_store.py`、`teach_keyboard.py`、`teach_controller.py`、Skills `kinesthetic_drag_teach` / `teach_path_replay`、4 个 Agent 工具及技能库内嵌示教控制台，详见 [TEACH_PATHS.md](TEACH_PATHS.md)。
+- [ ] **Phase 5 实机监督验收（实物称重、右墙实测验收、重力路径分步验收、V14 60 FPS 实测、拖动示教真机核验）** — 待现场执行
+
+## 重力标定路径现场验收
+
+真机自动重力标定默认锁定。先在「电机与总线」完成当前装配的右侧边界验收，再进入「引导标定中心 → 辨识与重力补偿」。
+
+1. 结束控制任务并确认电机失能。在所需预设下执行离线预检，下载路径报告，核对装配签名、停靠、精校和悬停路径。预检不会发送运动命令。
+2. 由具备现场资质的人员按工作站规程确认现场安全，手动到达默认就绪位并使能。页面每次只执行操作员确认的一步，逐段检查路径、七轴反馈、停止余量和现有补偿参数的悬停表现。执行期间可中止，保护触发后必须重新离线预检。
+3. 完成全部步骤后，由现场人员可靠托住机械臂，在电机页面确认阻尼失能。标定期间及结束后禁止未经预检的自动归零。失能后在页面逐项确认并提交记录。服务端核对步骤完成记录。不同姿态数量分别验收。装配、规划版本、就绪位、右侧边界实测值或安全配置变化后需重新验收。
+4. 重新使能并启动已验收预设时，系统从实时起点重新预检完整路径。保护触发后本次任务终止并撤销该预设的验收开放记录。检查「最近保护触发详情」，由现场人员处理并在反馈连续稳定后手动复位。复位不会续跑原任务，重新开放需要再次验收。
+
+离线停止预测使用保守的跟踪和速度波动预算。真实反馈超出预算时，实时保护仍可中止任务。受控路径检查使用当前补偿参数，自动辨识得到的新参数仍须单独通过悬停验证才会保存。现场验收记录不能替代设备急停、机械支撑和工作站操作规程。

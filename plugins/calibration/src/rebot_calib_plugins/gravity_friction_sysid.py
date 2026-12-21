@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -15,6 +15,7 @@ import yaml
 from rebot_contracts import (
     HARD_MAX_GRAVITY_BIAS_NM,
     HARD_MAX_PAYLOAD_DELTA_INERTIAL,
+    HARD_MAX_STATIC_BASE_PARAM,
     HARD_MAX_STATIC_DELTA_PARAM,
     HARD_MAX_STATIC_DELTA_TAU_NM,
     get_assets_root,
@@ -88,6 +89,23 @@ class DynamicsCalibResult:
     tukey_rejected_count: int = 0
     tukey_rejected_per_joint: list[int] | None = None
     static_npz_path: str = ""
+    deferred_payload: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    deferred_static_result: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+
+
+def save_deferred_dynamics_snapshot(fit: DynamicsCalibResult, directory: Path) -> Path:
+    """Write a real-hardware fit only after its independent hover validation."""
+    if fit.deferred_payload is None:
+        raise ValueError("缺少待保存的辨识报告")
+    payload = fit.deferred_payload
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"dynamics_{payload['timestamp_utc']}.yaml"
+    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    if fit.deferred_static_result is not None:
+        from .two_stage_sysid import export_param_id_npz
+        export_param_id_npz(directory, robot_id=payload["robot_id"],
+                            compiled_hash=fit.static_base_hash, static_result=fit.deferred_static_result)
+    return path
 
 
 def _envelope_bounds(safety_cfg: Any | None) -> tuple[float, ...]:
@@ -267,12 +285,18 @@ def build_gravity_excitation_keyframes(
 
     # Sweep wrist extrema at neutral base yaw. A gravity regressor is yaw
     # invariant, so lateral clearance need not sacrifice wrist excitation.
+    # Opposed J5/J6 rotations excite the lighter CAD wrist without increasing reach.
+    for sign in (-1., 1.):
+        _try_add_cand(np.array([0., 1.35, 1.06, -1.26, sign*1.25, sign*1.20]))
     for pitch in (-1.26, -1.15, -1.05):
         for roll in (-1.16, 1.16):
             for wrist in (-.85, .3):
                 _try_add_cand(np.array([0., 1.35, 1.06, pitch, roll, wrist]))
     for _ in range(9000):
         q = np.round(rng.uniform(q_lo, q_hi), 2)
+        # Base yaw has no gravity excitation. Keep random samples centered so the
+        # camera and wrist do not swing right during the bidirectional approaches.
+        q[0] = 0.0
         ok, _, _, _ = _pose_fk_metrics(dyn, q, safety_cfg=safety_cfg)
         if not ok:
             continue
@@ -466,6 +490,18 @@ def build_gravity_excitation_keyframes(
                 keyframes.append(q_center.copy())
         keyframes.append(qt)
 
+    # Legacy excitation previews must use the same whole-arm envelope as the
+    # two-stage planner. Check the approaches too, not only the displayed keys.
+    source = Path(getattr(dyn, "urdf_path", ""))
+    if source.name == "robot_assembled.urdf":
+        import mujoco
+        from rebot_contracts.workspace import RightWall
+        model = mujoco.MjModel.from_xml_path(str(source.with_name("model.xml")))
+        wall = RightWall(model, getattr(dyn, "joint_offset", None))
+        wall.require_path(q_center, keyframes)
+        travel = [v[k] for v in visits for k in ("pre_q", "target_q", "post_q") if v.get(k)]
+        wall.require_path(q_center, [*travel, q_center])
+
     g_ord = np.array([dyn.gravity(q) for q in ordered_unique], dtype=np.float64)
     spans = [round(float(np.max(g_ord[:, j]) - np.min(g_ord[:, j])), 3) for j in range(6)]
     min_lz_all = 999.0
@@ -517,6 +553,7 @@ def select_trim_probe_poses(
     safety_cfg: Any | None = None,
     num_probes: int = 6,
     pre_offset_rad: float = 0.045,
+    wall: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Select FK-verified representative poses (4 hover poses + J2 extremes) with bidirectional creep pre-offsets."""
     n_goal = max(1, min(10, int(num_probes)))
@@ -542,6 +579,18 @@ def select_trim_probe_poses(
             if _check_segment_fk(dyn, qp_pos, qt, safety_cfg=safety_cfg, steps=8) and _check_segment_fk(
                 dyn, qp_neg, qt, safety_cfg=safety_cfg, steps=8
             ):
+                if wall is not None:
+                    over_p = qt.copy()
+                    over_m = qt.copy()
+                    over_p[1:5] += 0.015
+                    over_m[1:5] -= 0.015
+                    if not (
+                        wall.segment_safe(qp_pos, over_p)
+                        and wall.segment_safe(over_p, qt)
+                        and wall.segment_safe(qp_neg, over_m)
+                        and wall.segment_safe(over_m, qt)
+                    ):
+                        continue
                 return ([round(float(v), 5) for v in qp_pos], [round(float(v), 5) for v in qp_neg])
         return None
 
@@ -554,6 +603,8 @@ def select_trim_probe_poses(
         if not ok:
             return False
         if any(float(np.max(np.abs(qt - prev))) < 0.05 for prev in selected_qs):
+            return False
+        if wall is not None and selected_qs and not wall.segment_safe(selected_qs[-1], qt):
             return False
         pres = _find_bidir_pre(qt, strict_manip=not allow_fallback_pre)
         if pres is None:
@@ -898,6 +949,7 @@ def fit_gravity_and_friction(
     save_dir: str | Path | None = None,
     prev_gravity_scale: list[float] | None = None,
     write_snapshot: bool = True,
+    defer_snapshot: bool = False,
     payload_regressors: np.ndarray | None = None,
     pose_ids: np.ndarray | None = None,
     static_regressors: np.ndarray | None = None,
@@ -1806,10 +1858,9 @@ def fit_gravity_and_friction(
         for j in range(6)
     ]
     out_path: Path | None = None
-    if write_snapshot and (save_dir is not None or robot_id):
+    payload = None
+    if (write_snapshot or defer_snapshot) and (save_dir is not None or robot_id):
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        d = Path(save_dir) if save_dir else (get_assets_root() / "calibrations" / robot_id)
-        d.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "robot_id": robot_id,
             "timestamp_utc": ts,
@@ -1857,19 +1908,17 @@ def fit_gravity_and_friction(
             "filtered_samples_per_joint": filtered_counts,
             "per_pose": per_pose_diag,
         }
-        out_path = d / f"dynamics_{ts}.yaml"
-        out_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
-        (d / "dynamics_latest.yaml").write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
-        if static_base_accepted and static_base_res is not None:
-            from .two_stage_sysid import export_param_id_npz
-
-            npz_out = export_param_id_npz(
-                d,
-                robot_id=robot_id,
-                compiled_hash=static_base_hash_out,
-                static_result=static_base_res,
-            )
-            static_npz_path_str = str(npz_out.get("static_npz_path", ""))
+        if write_snapshot:
+            d = Path(save_dir) if save_dir else (get_assets_root() / "calibrations" / robot_id)
+            d.mkdir(parents=True, exist_ok=True)
+            out_path = d / f"dynamics_{ts}.yaml"
+            out_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+            (d / "dynamics_latest.yaml").write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+            if static_base_accepted and static_base_res is not None:
+                from .two_stage_sysid import export_param_id_npz
+                npz_out = export_param_id_npz(d, robot_id=robot_id, compiled_hash=static_base_hash_out,
+                                             static_result=static_base_res)
+                static_npz_path_str = str(npz_out.get("static_npz_path", ""))
 
     return DynamicsCalibResult(
         scales,
@@ -1918,6 +1967,8 @@ def fit_gravity_and_friction(
         tukey_rejected_count=tukey_rejected_count,
         tukey_rejected_per_joint=tukey_rejected_per_joint,
         static_npz_path=static_npz_path_str,
+        deferred_payload=payload if defer_snapshot and not write_snapshot else None,
+        deferred_static_result=static_base_res if defer_snapshot and not write_snapshot and static_base_accepted else None,
     )
 
 
@@ -2013,11 +2064,23 @@ def compute_applied_static_base(fit: DynamicsCalibResult) -> dict[str, Any]:
     off = list(fit.static_base_offset_nm or [0.0] * 6)[:6]
     while len(off) < 6:
         off.append(0.0)
-    off[0] = 0.0
+    clamped_off = [
+        0.0
+        if j == 0
+        else round(
+            float(np.clip(float(off[j]), -float(HARD_MAX_GRAVITY_BIAS_NM[j]), float(HARD_MAX_GRAVITY_BIAS_NM[j]))),
+            4,
+        )
+        for j in range(6)
+    ]
+    clamped_params = [
+        round(float(np.clip(float(p), -float(HARD_MAX_STATIC_BASE_PARAM), float(HARD_MAX_STATIC_BASE_PARAM))), 6)
+        for p in fit.static_base_params
+    ]
     return {
         "gravity_model_mode": "static_base_v2",
         "gravity_static_base_cols": [int(c) for c in fit.static_base_cols],
-        "gravity_static_base_params": [round(float(p), 6) for p in fit.static_base_params],
-        "gravity_static_base_offset_nm": [round(float(x), 4) for x in off],
+        "gravity_static_base_params": clamped_params,
+        "gravity_static_base_offset_nm": clamped_off,
         "gravity_static_base_hash": str(fit.static_base_hash or ""),
     }

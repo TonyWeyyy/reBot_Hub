@@ -65,6 +65,8 @@ class MultiStreamVideoRenderer:
         self.belief = belief
         self.fps = max(2.0, float(fps))
         self._palm_overlay_getter = palm_overlay_getter
+        self._palm_dedicated_getter: Callable[[], bool] | None = None
+        self._palm_placeholder_jpeg: bytes | None = None
         self._handeye_overlay_getter = handeye_overlay_getter
         self._vision_grasp_meta_getter: Callable[[], dict[str, Any]] | None = None
         self._handeye_det_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
@@ -153,6 +155,34 @@ class MultiStreamVideoRenderer:
 
     def set_palm_overlay_getter(self, getter: Callable[[str], dict[str, Any] | None] | None) -> None:
         self._palm_overlay_getter = getter
+
+    def set_palm_dedicated_getter(self, getter: Callable[[], bool] | None) -> None:
+        self._palm_dedicated_getter = getter
+
+    def is_palm_dedicated_active(self) -> bool:
+        if self._palm_dedicated_getter is None:
+            return False
+        try:
+            return bool(self._palm_dedicated_getter())
+        except Exception:
+            return False
+
+    def get_palm_dedicated_placeholder_jpeg(self) -> bytes:
+        with self._lock:
+            cached = self._palm_placeholder_jpeg
+        if cached is not None:
+            return cached
+        canvas = np.full((360, 640, 3), (20, 26, 36), dtype=np.uint8)
+        cv2.rectangle(canvas, (18, 18), (622, 342), (48, 86, 124), 1)
+        cv2.circle(canvas, (320, 132), 24, (36, 72, 62), -1, cv2.LINE_AA)
+        cv2.circle(canvas, (320, 132), 24, (80, 220, 140), 2, cv2.LINE_AA)
+        cv2.putText(canvas, "PALM V14 DEDICATED 60FPS WINDOW", (128, 198), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (110, 240, 165), 2, cv2.LINE_AA)
+        cv2.putText(canvas, "Camera owned exclusively by native OpenCV window (zero MJPEG overhead)", (78, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (175, 190, 210), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "[Space / G] Toggle Follow    [Q / Esc] Hold & Return Camera", (120, 264), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (140, 165, 190), 1, cv2.LINE_AA)
+        jpg = self._encode_jpeg(canvas, quality=80)
+        with self._lock:
+            self._palm_placeholder_jpeg = jpg
+        return jpg
 
     def set_handeye_overlay_getter(self, getter: Callable[[str], dict[str, Any] | None] | None) -> None:
         self._handeye_overlay_getter = getter
@@ -244,9 +274,9 @@ class MultiStreamVideoRenderer:
             return False
 
     @staticmethod
-    def _draw_palm_mediapipe_overlay(bgr: np.ndarray, overlay: dict[str, Any]) -> np.ndarray:
+    def _draw_palm_mediapipe_overlay(bgr: np.ndarray, overlay: dict[str, Any], *, inplace: bool = False) -> np.ndarray:
         """Render MediaPipe green 21-point hand skeleton, palm target crosshair, pinch vector & HUD on BGR."""
-        out = np.ascontiguousarray(bgr.copy())
+        out = bgr if (inplace and bgr.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(bgr.copy())
         h, w = out.shape[:2]
         src_w = max(1, int(overlay.get("img_w") or w))
         src_h = max(1, int(overlay.get("img_h") or h))
@@ -296,7 +326,12 @@ class MultiStreamVideoRenderer:
             cv2.circle(out, p1, 4, pinch_col, -1, cv2.LINE_AA)
             cv2.circle(out, p2, 4, pinch_col, -1, cv2.LINE_AA)
             pinch_px = overlay.get("pinch_px")
-            if isinstance(pinch_px, (int, float)):
+            pinch_ratio = overlay.get("pinch_ratio")
+            if isinstance(pinch_ratio, (int, float)) and isinstance(pinch_px, (int, float)):
+                mx = max(4, min(w - 110, (p1[0] + p2[0]) // 2 + 6))
+                my = max(18, min(h - 8, (p1[1] + p2[1]) // 2 - 4))
+                cv2.putText(out, f"{float(pinch_ratio):.2f} ({float(pinch_px):.0f}px)", (mx, my), cv2.FONT_HERSHEY_SIMPLEX, 0.44, pinch_col, 1, cv2.LINE_AA)
+            elif isinstance(pinch_px, (int, float)):
                 mx = max(4, min(w - 64, (p1[0] + p2[0]) // 2 + 6))
                 my = max(18, min(h - 8, (p1[1] + p2[1]) // 2 - 4))
                 cv2.putText(out, f"{float(pinch_px):.0f}px", (mx, my), cv2.FONT_HERSHEY_SIMPLEX, 0.44, pinch_col, 1, cv2.LINE_AA)
@@ -327,27 +362,35 @@ class MultiStreamVideoRenderer:
         hud = f"v14 [{fsm}] {state_lbl} err={err_cm:.1f}cm"
         (tw, th), _ = cv2.getTextSize(hud, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
         box_x1 = min(w - 6, 12 + tw + 14)
-        pill_bg = out.copy()
-        cv2.rectangle(pill_bg, (8, 8), (box_x1, 14 + th + 10), (10, 18, 14), -1)
-        cv2.addWeighted(pill_bg, 0.64, out, 0.36, 0, out)
-        cv2.rectangle(out, (8, 8), (box_x1, 14 + th + 10), (48, 210, 96), 1)
+        box_y1 = min(h - 2, 14 + th + 10)
+        if box_x1 > 8 and box_y1 > 8:
+            roi = out[8:box_y1, 8:box_x1]
+            dark = np.empty_like(roi)
+            dark[:] = (10, 18, 14)
+            cv2.addWeighted(dark, 0.64, roi, 0.36, 0, roi)
+        cv2.rectangle(out, (8, 8), (box_x1, box_y1), (48, 210, 96), 1)
         cv2.putText(out, hud, (14, 14 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (70, 255, 120), 1, cv2.LINE_AA)
         return out
 
     def palm_jpeg(self, cam_id):
         # Share a single encode across PiP and RGB subscribers. Skip superseded frames.
         with self._palm_encode_lock:
-            frame = self.bridge.read_camera(cam_id, max_age_s=.15)
+            try:
+                frame = self.bridge.read_camera(cam_id, max_age_s=.15, include_depth=False)
+            except TypeError:
+                frame = self.bridge.read_camera(cam_id, max_age_s=.15)
             if frame is None:
                 return None
             rgb, _, meta = frame
             key = (cam_id, meta.monotonic_ns, meta.seq)
             if self._palm_jpeg_key != key:
+                if rgb.shape[1] > 640:
+                    rgb = cv2.resize(rgb, (640, 360), interpolation=cv2.INTER_LINEAR)
                 bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                 overlay = self._palm_overlay_getter(cam_id) if self._palm_overlay_getter else None
                 if overlay is not None:
-                    bgr = self._draw_palm_mediapipe_overlay(bgr, overlay)
-                self._palm_jpeg = self._encode_jpeg(bgr, quality=86)
+                    bgr = self._draw_palm_mediapipe_overlay(bgr, overlay, inplace=True)
+                self._palm_jpeg = self._encode_jpeg(bgr, quality=72)
                 self._palm_jpeg_key = key
             return key, self._palm_jpeg
 
@@ -529,8 +572,14 @@ class MultiStreamVideoRenderer:
         )
 
     def render_once(self) -> None:
-        rgb_q = 86 if self.is_palm_overlay_active("wrist_rgbd") else 92
+        palm_active = self.is_palm_overlay_active("wrist_rgbd") or self.is_palm_dedicated_active()
+        rgb_q = 86 if palm_active else 92
         with self._render_lock:
+            if palm_active:
+                tac_bgr = self._render_tactile()
+                with self._lock:
+                    self._jpegs["tactile"] = self._encode_jpeg(tac_bgr)
+                return
             rgb_bgr, depth_bgr = self._render_rgb_and_depth()
             tac_bgr = self._render_tactile()
             pc_bgr = self._render_pointcloud_and_grasps()
@@ -543,8 +592,12 @@ class MultiStreamVideoRenderer:
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
             t0 = time.perf_counter()
-            # Palm MJPEG is demand-driven. Keep point clouds and tactile renders at base rate.
-            period = 1.0 / self.fps
+            # Palm MJPEG is demand-driven (or disabled in dedicated window). Throttle background renders to keep GPU/GIL free.
+            period = (
+                0.5
+                if (self.is_palm_overlay_active("wrist_rgbd") or self.is_palm_dedicated_active())
+                else (1.0 / self.fps)
+            )
             try:
                 self.render_once()
             except Exception:

@@ -559,24 +559,61 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
               </div>
             </div>
             <div ref={rgbStageRef} className="rb-stream-stage rb-cinema-stage">
-              <img
-                key={rgbStreamUrl}
-                src={rgbStreamUrl}
-                alt={`${selectedCamId} RGB stream`}
-                className="rb-stream-img-contain"
-                onLoad={(e) => {
-                  const nw = e.currentTarget.naturalWidth;
-                  const nh = e.currentTarget.naturalHeight;
-                  if (nw > 0 && nh > 0) setImgDims({ w: nw, h: nh });
-                }}
-              />
-              {/* Subtle optical corner reticle HUD */}
-              <div className="rb-hud-corner-badge rb-mono">
-                {isWristView
-                  ? "CAM-0 · WRIST RGB-D"
-                  : `${(activeCamTab?.shortLabel || selectedCamId).toUpperCase()} · ${selectedCamId}`}
-              </div>
-              {isWristView && (
+              {snapshot?.palm_follow?.active &&
+              snapshot?.palm_follow?.dedicated_window &&
+              selectedCamId === (snapshot.palm_follow.cam_id || "wrist_rgbd") ? (
+                <div
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 10,
+                    padding: 20,
+                    background: "radial-gradient(circle at 50% 42%, rgba(16,185,129,0.14), rgba(15,23,42,0.92) 72%)",
+                    color: "#e2e8f0",
+                    textAlign: "center",
+                  }}
+                >
+                  <div className="rb-pill rb-pill-ok rb-mono" style={{ fontSize: 12 }}>
+                    手掌追踪专用 60fps 独立视觉窗口运行中
+                  </div>
+                  <div className="rb-mono" style={{ fontSize: 12.5, opacity: 0.9 }}>
+                    {snapshot.palm_follow.camera_resolution || "Native RGB-D"} · FSM: {snapshot.palm_follow.fsm_mode} ·{" "}
+                    {snapshot.palm_follow.following ? "跟随中" : "HOME 待命"}
+                  </div>
+                  <div className="rb-mono" style={{ fontSize: 11.5, opacity: 0.8 }}>
+                    视觉 {snapshot.palm_follow.vision_fps ?? "—"} FPS · 伺服 {snapshot.palm_follow.servo_hz ?? "—"} Hz · 推理{" "}
+                    {snapshot.palm_follow.det_avg_ms ?? "—"} ms · 观测延迟 {snapshot.palm_follow.obs_age_ms_avg ?? "—"} ms
+                  </div>
+                  <div style={{ fontSize: 11, opacity: 0.68 }}>
+                    Hub 已暂停腕部 MJPEG 以消除性能争抢 · 在独立窗口按 Space/G 启停跟随，Q/Esc 悬停退出并归还相机
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <img
+                    key={rgbStreamUrl}
+                    src={rgbStreamUrl}
+                    alt={`${selectedCamId} RGB stream`}
+                    className="rb-stream-img-contain"
+                    onLoad={(e) => {
+                      const nw = e.currentTarget.naturalWidth;
+                      const nh = e.currentTarget.naturalHeight;
+                      if (nw > 0 && nh > 0) setImgDims({ w: nw, h: nh });
+                    }}
+                  />
+                  {/* Subtle optical corner reticle HUD */}
+                  <div className="rb-hud-corner-badge rb-mono">
+                    {isWristView
+                      ? "CAM-0 · WRIST RGB-D"
+                      : `${(activeCamTab?.shortLabel || selectedCamId).toUpperCase()} · ${selectedCamId}`}
+                  </div>
+                </>
+              )}
+              {isWristView && !(snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window) && (
                 <div
                   className="rb-som-layer"
                   style={{

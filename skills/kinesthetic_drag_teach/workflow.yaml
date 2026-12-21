@@ -1,0 +1,15 @@
+graph_id: "skill_kinesthetic_drag_teach"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_STEP"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.45
+nodes:
+  - id: "open_drag_teach"
+    kind: "action"
+    plugin: "teach.drag_session"
+    params:
+      action: "open"
+    next: ""

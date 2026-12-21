@@ -15,7 +15,7 @@ from rebot_grasp_plugins import ChainedPinocchioIK
 from rebot_sensor_daemon.camera_discovery import _classify_camera
 from rebot_sensor_daemon.cameras import create_camera_driver
 from rebot_sensor_daemon.cameras.realsense import RealSenseCameraDriver
-from rebot_urdf_studio import WRIST_CAMERAS, build_and_sync_profile, list_components
+from rebot_urdf_studio import wrist, build_and_sync_profile, list_components
 
 
 @pytest.fixture
@@ -31,13 +31,14 @@ def hardware(tmp_path, monkeypatch):
     return file
 
 
-def test_all_12_combinations_and_jaw_kinematics(hardware):
+def test_all_21_combinations_and_jaw_kinematics(hardware):
     hashes = set()
     for gripper in list_components("end_effector"):
-        for mount, (driver, _) in WRIST_CAMERAS.items():
+        for mount, driver in [(k,d) for k,m in wrist.MOUNTS.items() for d in m.drivers]:
             p = load_profile(hardware)
             p.assembly.end_effector = gripper.component_id
             p.assembly.wrist_mount = mount
+            p.assembly.camera_model = driver
             p.assembly.wrist_xyz_m = p.assembly.wrist_rpy_rad = p.assembly.wrist_mass_kg = None
             p.assembly.custom_attachments = []
             p.assembly.tactile_pads = "sen0705_tactile_pads"
@@ -50,7 +51,7 @@ def test_all_12_combinations_and_jaw_kinematics(hardware):
             wall = RightWall.from_robot(p.primary_robot())
             assert wall.asset_pair_ok and np.isfinite(wall.clearances(p.primary_robot().home_joints_rad)).all()
             assert model.geom("right_wall_340mm").rgba[3] == 0
-            assert model.body(f"attach_{mount}").mass[0] == pytest.approx(result.assembled.total_payload_mass_kg)
+            assert model.body(f"attach_{mount}").mass[0] + model.body("attach_wrist_camera").mass[0] == pytest.approx(result.assembled.total_payload_mass_kg)
             assert all(not (model.geom(i).name or "").startswith("d405_") for i in range(model.ngeom))
             data = mujoco.MjData(model)
             for gap in (0, 0.025, 0.05):
@@ -75,7 +76,7 @@ def test_all_12_combinations_and_jaw_kinematics(hardware):
                     assert len(link.findall("visual/geometry/mesh")) == 5
                     assert len(link.findall("collision/geometry/mesh")) == 5
                 assert xml.find("link[@name='attach_sen0705_tactile_pads']") is None
-    assert len(hashes) == 12
+    assert len(hashes) == 21
 
 
 @pytest.mark.parametrize("split", [False, True])
@@ -271,3 +272,226 @@ def test_physical_v13_prerequisites_and_partial_frame(hardware, monkeypatch):
     assert not _v13_tactile_ready(TactileFrame(sensor_ok=False))
     assert not _v13_tactile_ready(TactileFrame(monotonic_ns=time.monotonic_ns() - 300_000_000))
     assert _v13_tactile_ready(TactileFrame())
+
+
+def test_wrist_catalog_preview_migration_and_calibration_scoping(hardware, tmp_path):
+    from rebot_calib_plugins.plugin_entry import _build_pinocchio_model
+    from rebot_calib_plugins.two_stage_sysid import import_param_id_npz
+    from rebot_contracts import AssemblySpec
+    from rebot_urdf_studio.registry import CAMERAS, WRIST_CAMERAS
+
+    for key, (driver, _) in WRIST_CAMERAS.items():
+        assert wrist.resolve_camera(AssemblySpec(wrist_mount=key)) == driver
+    ctx = ReBotGatewayContext(hardware, backend="mock", mock_sensors=True, embedded=True,
+        socket_path=tmp_path/"preview.sock", shm_prefix=f"mount_{uuid.uuid4().hex[:6]}",
+        recordings_dir=tmp_path/"mcap", datasets_root=tmp_path/"ds", rl_checkpoints_root=tmp_path/"rl",
+        generated_plugins_dir=tmp_path/"gen")
+    api = TestClient(create_gateway_app(ctx))
+    info = api.get("/api/urdf/components").json()
+    assert len(info["mount_models"]) == len(info["camera_models"]) == 4
+    rows = 0
+    for k, m in wrist.MOUNTS.items():
+        for driver in CAMERAS:
+            resp = api.post("/api/urdf/wrist_preview",json={"wrist_mount": k, "camera_model": driver})
+            if driver not in m.drivers:
+                assert resp.status_code == 400
+                continue
+            w = resp.json()["wrist"]
+            assert w["mass_kg"] == pytest.approx((m.cad["volume_cm3"]*1.1 + CAMERAS[driver][1])/1000)
+            assert np.linalg.eigvalsh(w["inertia_kg_m2"]).min() > 0
+            rows += 1
+    assert rows == 7 and info == api.get("/api/urdf/components").json()
+
+    p = ctx.profile.model_copy(deep=True)
+    a = p.assembly
+    a.camera_model = None  # pre-upgrade V1
+    before = build_and_sync_profile(p, save_snapshot=False)
+    r = p.primary_robot()
+    serial = p.cameras[0].serial
+    status = r.calibration_status
+    status.tactile_stale = status.gripper_stale = status.mit_gains_stale = False
+    status.gravity_stale = status.handeye_stale = False
+    status.gravity_verified_digest = "previous"
+    r.mit_v15.dynamics_identified_enable = True
+    r.mit_v15.gravity_static_base_hash = r.mit_v15.dynamics_pi_phys_hash = before.assembled.assembly_hash
+    wrist.select_pair(a, "orbbec_gemini2", "d435i_mount")
+    a.camera_mass_kg, a.mount_mass_kg = .101, .072
+    after = build_and_sync_profile(p, save_snapshot=False)
+    assert after.assembled.total_payload_mass_kg == pytest.approx(.173)
+    assert a.mass_sources == ("实测","实测")
+    assert after.assembled.assembly_hash != before.assembled.assembly_hash
+    assert p.cameras[0].serial == serial
+    assert status.gravity_stale and status.handeye_stale and status.mit_gains_stale
+    assert not (status.tactile_stale or status.gripper_stale or status.gravity_verified_digest)
+    cfg = r.mit_v15
+    assert not (cfg.dynamics_identified_enable or cfg.dynamics_pi_phys_hash or cfg.gravity_static_base_hash)
+    dyn = _build_pinocchio_model(r)
+    assert dyn.effective_extra_payload_mass_kg == 0
+    np.savez(tmp_path/"other.npz",compiled_hash=before.assembled.assembly_hash)
+    with pytest.raises(ValueError, match="装配版本"):
+        import_param_id_npz(tmp_path/"other.npz",dyn,force_override=True)
+    wrist.select_pair(a, "orbbec_gemini2", None)
+    assert a.wrist_mount == "d435i_mount" and a.mount_mass_kg == .072
+    a.wrist_xyz_m = (0.,0.,.05)
+    with pytest.raises(ValueError, match="干涉"):
+        build_and_sync_profile(p, save_snapshot=False)
+    assert r.assets.compiled_hash == after.assembled.assembly_hash
+    wrist.select_pair(a, None, "none")
+    bare = build_and_sync_profile(p, save_snapshot=False)
+    assert bare.assembled.total_payload_mass_kg == 0
+    assert not any(c.mount_slot == "wrist" for c in p.cameras)
+
+
+def test_camera_rebind_joins_without_holding_capture_lock(hardware, monkeypatch):
+    """Force a capture to finish just after stop, as in the Gemini 2 SDK log."""
+    import threading
+    from rebot_sensor_daemon import ReBotSensorDaemon
+    from rebot_sensor_daemon.cameras import MockCameraDriver
+
+    p = load_profile(hardware)
+    p.cameras = p.cameras[:1]
+    p.primary_robot().end_effector.tactile_sensor = None
+    daemon = ReBotSensorDaemon(p, force_mock=True, shm_prefix=f"joins_{uuid.uuid4().hex[:6]}")
+    entered = threading.Event()
+    events = []
+
+    class ExclusiveCamera(MockCameraDriver):
+        def open(self):
+            if events and events[-1] != "closed":
+                raise RuntimeError("uvc_stream_open_ctrl failed!")
+            events.append("opened")
+            super().open()
+
+        def read_frame(self):
+            entered.set()
+            daemon._cam_stop_evt.wait(5)
+            # Mode/stats updates take this same lock on the capture thread.
+            daemon.get_camera_hardware_info()
+            return None
+
+        def close(self):
+            events.append("closed")
+            super().close()
+
+    monkeypatch.setattr("rebot_sensor_daemon.daemon.create_camera_driver",
+                        lambda cfg, **kw: ExclusiveCamera(cfg))
+    daemon.start()
+    try:
+        assert entered.wait(2)
+        result = daemon.rebind_cameras(p.cameras)
+        assert result["active_cameras"] == ["wrist_rgbd"], result
+        assert events == ["opened", "closed", "opened"]
+    finally:
+        daemon.stop()
+    assert events[-1] == "closed"
+
+
+def test_camera_timeout_defers_release_and_blocks_duplicate_open(hardware, monkeypatch):
+    import threading
+    from rebot_sensor_daemon import ReBotSensorDaemon
+    from rebot_sensor_daemon.cameras import MockCameraDriver
+
+    p = load_profile(hardware)
+    p.cameras = p.cameras[:1]
+    p.primary_robot().end_effector.tactile_sensor = None
+    daemon = ReBotSensorDaemon(p, force_mock=True, shm_prefix=f"slow_{uuid.uuid4().hex[:6]}")
+    daemon._cam_join_timeout_s = 0.05
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    opens = []
+
+    class SlowCamera(MockCameraDriver):
+        def open(self):
+            opens.append(self)
+            super().open()
+
+        def read_frame(self):
+            entered.set()
+            release.wait(5)
+            return None
+
+        def close(self):
+            super().close()
+            closed.set()
+
+    monkeypatch.setattr("rebot_sensor_daemon.daemon.create_camera_driver",
+                        lambda cfg, **kw: SlowCamera(cfg))
+    daemon.start()
+    try:
+        assert entered.wait(2)
+        result = daemon.rebind_cameras(p.cameras)
+        assert not result["ok"] and "尚未退出" in result["error"]
+        assert not closed.is_set() and len(opens) == 1
+        assert not daemon.active_cameras
+        release.set()
+        assert closed.wait(2)
+        assert daemon.rebind_cameras(p.cameras)["ok"]
+        assert len(opens) == 2
+    finally:
+        release.set()
+        daemon.stop()
+
+
+def test_assembly_reuses_stream_and_rolls_back_failed_device(hardware, tmp_path, monkeypatch):
+    """Non-mock sensor path, with all USB I/O replaced by an exclusive in-memory driver."""
+    import time
+    from rebot_sensor_daemon.cameras import MockCameraDriver
+    from rebot_sensor_daemon.daemon import _nominal_wrist_pose
+
+    events = []
+
+    class Camera(MockCameraDriver):
+        def open(self):
+            events.append(("open", self.cfg.driver))
+            if self.cfg.driver == "realsense_d435i":
+                raise RuntimeError("uvc_stream_open_ctrl failed!")
+            super().open()
+
+        def close(self):
+            events.append(("close", self.cfg.driver))
+            super().close()
+
+    monkeypatch.setattr("rebot_sensor_daemon.daemon.create_camera_driver",
+                        lambda cfg, **kw: Camera(cfg))
+    ctx = ReBotGatewayContext(hardware, backend="mujoco", mock_sensors=False,
+        split_rt_process=False, socket_path=tmp_path/"rt.sock", shm_prefix=f"flow_{uuid.uuid4().hex[:6]}",
+        persist_profile_changes=True, recordings_dir=tmp_path/"mcap", datasets_root=tmp_path/"ds",
+        rl_checkpoints_root=tmp_path/"rl", generated_plugins_dir=tmp_path/"gen")
+    ctx.profile.cameras = ctx.profile.cameras[:1]
+    ctx.profile.primary_robot().end_effector.tactile_sensor = None
+    ctx.bridge.start()
+
+    def next_meta(after=0):
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            meta = ctx.bridge.read_camera_meta()
+            if meta and meta.monotonic_ns > after:
+                return meta
+            time.sleep(.01)
+        pytest.fail("No fresh wrist frame")
+
+    try:
+        api = TestClient(create_gateway_app(ctx))
+        daemon = ctx.bridge.sensor_daemon
+        url = "/api/urdf/assemble"
+        meta = next_meta()
+        first_pose = daemon._t_cam2tcp_cache["wrist_rgbd"]
+        for mount in ("d435i_mount", "gemini2_v1_mount", "d435i_mount"):
+            result = api.post(url, json={"camera_model":"orbbec_gemini2", "wrist_mount": mount})
+            assert result.status_code == 200, result.text
+            meta = next_meta(meta.monotonic_ns)
+            np.testing.assert_allclose(daemon._t_cam2tcp_cache["wrist_rgbd"], _nominal_wrist_pose(ctx.profile))
+        assert not np.allclose(daemon._t_cam2tcp_cache["wrist_rgbd"], first_pose)
+        assert events == [("open", "orbbec_gemini2")]
+        committed = hardware.read_bytes()
+        old_hash = ctx.profile.primary_robot().assets.compiled_hash
+        failure = api.post(url, json={"camera_model":"realsense_d435i", "wrist_mount":"d435i_mount"})
+        assert failure.status_code == 409
+        detail = failure.json()["detail"]
+        assert "wrist_rgbd" in detail and "uvc_stream_open_ctrl" in detail and "已恢复原装配" in detail
+        assert events[-2:] == [("close", "realsense_d435i"), ("open", "orbbec_gemini2")]
+        assert hardware.read_bytes() == committed
+        assert ctx.bridge.rt_daemon.dyn.asset_hash == old_hash
+        assert not ctx.bridge.rt_daemon._assembly_busy
+        assert next_meta(meta.monotonic_ns).has_depth
+    finally:
+        ctx.bridge.stop()

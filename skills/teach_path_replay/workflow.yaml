@@ -1,0 +1,16 @@
+graph_id: "skill_teach_path_replay"
+version: "1.0"
+robot_id: "b601_rs_primary"
+execution_mode: "REAL_DRY_RUN"
+global_safety:
+  cbf_enabled: false
+  tactile_guard: false
+  max_speed_rad_s: 0.50
+nodes:
+  - id: "replay_taught_path"
+    kind: "action"
+    plugin: "teach.replay_path"
+    params:
+      path_name: ""
+      speed_scale: 1.0
+    next: ""

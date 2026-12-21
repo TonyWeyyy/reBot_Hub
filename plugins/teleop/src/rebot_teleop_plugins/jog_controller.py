@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+import math
 import time
 
 import numpy as np
@@ -76,15 +77,21 @@ def teleop_delta_jog(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
     q_goal = q_cur + delta_q
     waypoints = _smooth_interp(q_cur, q_goal, steps=int(params.get("steps", 12)))
     dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    gravity_stale_real = (
+        ctx.bridge.backend_name == "real"
+        and bool(ctx.profile.primary_robot().calibration_status.gravity_stale)
+    )
+    jog_speed = min(float(params.get("max_speed_rad_s", 0.35)), 0.25 if gravity_stale_real else 0.50)
     res = ctx.bridge.stream_joint_trajectory(
         waypoints,
         gripper_deg=float(params.get("gripper_deg", st.gripper_deg)),
         holder="teleop_jog",
         mode=ControlMode.TRAJ_TRACK,
-        max_speed_rad_s=min(float(params.get("max_speed_rad_s", 0.35)), 0.50),
+        max_speed_rad_s=jog_speed,
         cbf_enabled=bool(params.get("cbf_enabled", False)),
         dt_s=0.015,
         dry_run=dry_run,
+        check_gripper_arrival=not gravity_stale_real,
         cancel_event=ctx.cancel_event,
     )
     ok = bool(res.get("ok", False))
@@ -136,7 +143,7 @@ def teleop_move_ready(ctx: PluginExecutionContext, params: dict[str, Any]) -> Pl
         ik = ChainedPinocchioIK(ctx.profile)
         if np.any(q_ready < ik.dyn.q_min) or np.any(q_ready > ik.dyn.q_max):
             return PluginResult(ok=False, summary="观察位关节角超限", error="invalid_observation_pose")
-        if not ik.segment_clear(q_cur, q_ready):
+        if getattr(ctx, "prepared_gravity_plan", None) is None and not ik.segment_clear(q_cur, q_ready):
             return PluginResult(ok=False, summary=f"观察位路径不可行: {ik.last_collision}", error="self_collision")
     waypoints = _smooth_interp(q_cur, q_ready, steps=int(params.get("steps", 20)))
     dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
@@ -158,18 +165,96 @@ def teleop_move_ready(ctx: PluginExecutionContext, params: dict[str, Any]) -> Pl
         grip_deg = float(ee.closed_deg)
     else:
         grip_deg = float(ee.open_deg)
-    res = ctx.bridge.stream_joint_trajectory(
-        waypoints,
-        gripper_deg=grip_deg,
-        holder="vision_grasp_ready" if params.get("use_vision_obs_pose") else "teleop_ready",
-        mode=ControlMode.TRAJ_TRACK,
-        max_speed_rad_s=max(0.05, min(speed_val, 0.95)),
-        cbf_enabled=bool(params.get("cbf_enabled", False)),
-        dt_s=0.015,
-        dry_run=dry_run,
-        wait_in_mock=bool(params.get("wait_in_mock", False)),
-        cancel_event=ctx.cancel_event,
-    )
+    holder = "vision_grasp_ready" if params.get("use_vision_obs_pose") else "teleop_ready"
+    preparing = getattr(ctx, "calibration_ready", False) and ctx.bridge.backend_name == "real" and not dry_run
+    ready_plan = (getattr(ctx, "prepared_gravity_plan", None) or {}) if preparing else {}
+    ready_legs = list(ready_plan.get("ready_legs", [])) if preparing else []
+    ready_checker = ready_plan.get("ready_checker") if preparing else None
+    fault_epoch = ready_plan.get("fault_epoch") if preparing else None
+    if preparing:
+        # Only the built-in Home transition in a two-node calibration is part of
+        # protected validation. Never promote an arbitrary jog or gripper command.
+        from rebot_contracts.workspace import task_scope, MotionSafetyScope
+        from rebot_grasp_plugins import ChainedPinocchioIK
+        if (task_scope.get() != MotionSafetyScope.CALIBRATION or pose_source != "profile_home"
+                or any(k in params for k in ("gripper_deg", "close_gripper", "gripper_action", "steps"))):
+            return PluginResult(ok=False, summary="标定预备动作仅允许当前装配的默认就绪位", error="invalid_calibration_ready")
+        holder = "auto_gravity_sysid"
+        speed_val = min(speed_val, 0.30)
+        grip_deg = float(st.gripper_deg)
+        ik = ChainedPinocchioIK(ctx.profile)
+        if not ready_legs or ready_checker is None:
+            from rebot_contracts.workspace import RightWall
+            from rebot_calib_plugins.gravity_safety import plan_leg
+            from rebot_calib_plugins.two_stage_sysid import MuJoCoSelfCollisionChecker
+            robot = ctx.profile.primary_robot()
+            wall = RightWall.from_robot(robot)
+            if not wall.check_acceptance(robot):
+                return PluginResult(ok=False, summary=wall.acceptance_reason, error="right_wall")
+            if ready_checker is None:
+                ready_checker = MuJoCoSelfCollisionChecker(
+                    ik.dyn, robot.assets.mjcf, safety_cfg=robot.safety_shield, for_runtime=True
+                )
+                ready_checker.wall.margin = wall.margin
+            if not ready_legs:
+                try:
+                    ready_legs = plan_leg(
+                        wall,
+                        ready_checker,
+                        q_cur,
+                        q_ready,
+                        max(0.05, min(speed_val, 0.30)),
+                        allow_start_at_limit=True,
+                    )
+                except ValueError as exc:
+                    summary = f"标定就绪路径未通过安全检查（{exc}），请核对当前姿态与装配后重试"
+                    return PluginResult(ok=False, summary=summary, error=f"unsafe_calibration_ready: {exc}")
+            if fault_epoch is None:
+                sf_now = ctx.bridge.get_safety_status()
+                if sf_now.estop_latched or sf_now.m6_fault_latched:
+                    return PluginResult(ok=False, summary="保护已锁定，禁止执行标定就绪运动", error="safety_latched")
+                fault_epoch = sf_now.safety_fault_epoch
+        prev = q_cur
+        for leg in ready_legs or [{"q": q_ready}]:
+            target = np.asarray(leg["q"], float)
+            if not ik.segment_clear(prev, target):
+                col = ik.last_collision
+                summary = f"标定就绪路径未通过安全检查（{col}），请核对当前姿态与装配后重试"
+                return PluginResult(ok=False, summary=summary, error=f"unsafe_calibration_ready: {col}")
+            prev = target
+    legs = ready_legs or [{"q": q_ready.tolist(), "speed": speed_val}]
+    res = {}
+    for leg in legs:
+        current = ctx.bridge.read_joint_state() if (ready_legs or preparing) else None
+        if (ready_legs or preparing) and current is None:
+            return PluginResult(ok=False, summary="就绪运动缺少实时反馈", error="missing_joint_state")
+        if preparing:
+            from rebot_calib_plugins.gravity_safety import calibration_segment_safe
+            if current is None or ready_checker is None or not calibration_segment_safe(ready_checker, current.q_act_rad, leg["q"]):
+                return PluginResult(ok=False, summary="就绪运动实测路径未通过碰撞检查",
+                                    error="unsafe_measured_path")
+        leg_points = (_smooth_interp(np.asarray(current.q_act_rad, float), np.asarray(leg["q"], float))
+                      if current is not None else waypoints)
+        res = ctx.bridge.stream_joint_trajectory(
+            leg_points,
+            gripper_deg=grip_deg,
+            holder=holder,
+            require_arrival=preparing,
+            arrival_tol_rad=0.035 if preparing else 0.05,
+            check_gripper_arrival=not preparing,
+            mode=ControlMode.TRAJ_TRACK,
+            max_speed_rad_s=max(0.05, min(leg["speed"], 0.95)),
+            cbf_enabled=bool(params.get("cbf_enabled", False)),
+            dt_s=0.015,
+            dry_run=dry_run,
+            wait_in_mock=bool(params.get("wait_in_mock", False)),
+            cancel_event=ctx.cancel_event,
+            send_vel_ff=preparing,
+            validate_stop_preview=bool(ready_legs),
+            expected_safety_epoch=(fault_epoch if preparing else None),
+        )
+        if not res.get("ok", False):
+            break
     ok = bool(res.get("ok", False))
     err = str(res.get("error", ""))
     settle_s = max(0.0, min(3.0, float(params.get("settle_s", 0.0) or 0.0)))
@@ -204,6 +289,13 @@ def teleop_safe_home(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
             shadow_trajectory=waypoints,
         )
     status = ctx.bridge.safe_home(disable_on_done=bool(params.get("disable_on_done", False)))
+    if status.estop_latched or status.active_mode not in (ControlMode.SAFE_HOMING, ControlMode.STANDBY_ZERO):
+        return PluginResult(
+            ok=False,
+            summary=f"安全归位未启动（mode={status.active_mode.name}, estop={status.estop_source}）",
+            error=status.estop_source or "safe_home_failed",
+            data={"safety": status.model_dump(mode="json")},
+        )
     return PluginResult(
         ok=True,
         summary=f"L0 Safe-Home initiated (mode={status.active_mode.name})",

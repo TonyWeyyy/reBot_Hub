@@ -1,0 +1,2720 @@
+[
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "gemini2_v1_mount",
+    "camera": "orbbec_gemini2",
+    "hash": "5dea5d9bc88b",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_5dea5d9bc88b",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 6.398048288523934e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0066778468598159e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 5.615223950261594e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 V1 · 15°",
+      "camera": "Orbbec Gemini 2",
+      "mass_kg": 0.1376690962530328,
+      "com_m": [
+        0.055748255397156575,
+        -0.0007086526479022243,
+        0.07708628707690485
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00010549640725047559,
+          1.763384445694285e-07,
+          -1.1070150417292297e-06
+        ],
+        [
+          1.763384445694285e-07,
+          2.737889142136662e-05,
+          -3.008031903063376e-07
+        ],
+        [
+          -1.1070150417292297e-06,
+          -3.008031903063376e-07,
+          0.00010283231653277359
+        ]
+      ],
+      "camera_mass_kg": 0.098,
+      "mount_mass_kg": 0.03966909625303281,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount_v1.step",
+        "source_sha256": "38aa815b210ee4fe73275a46bb305ebb92315b5b0ae1167a030ad5bccbae1c35",
+        "stl_sha256": "698c444adf30f532d5edf13d40811e2257bba37d8c213bb0b0105f4dac02a05b",
+        "volume_cm3": 36.06281477548437,
+        "com_m": [
+          0.0017305425599564617,
+          0.05273211147265986,
+          -0.0135165374489537
+        ],
+        "tensor_m2": [
+          [
+            0.0002034408118664219,
+            -9.14563739529307e-06,
+            -1.102541122418694e-05
+          ],
+          [
+            -9.14563739529307e-06,
+            0.0006458173225699854,
+            -1.0312699135213975e-06
+          ],
+          [
+            -1.102541122418694e-05,
+            -1.0312699135213975e-06,
+            0.0007797510589591573
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            0.022095177322626114,
+            -0.023293904960155487
+          ],
+          [
+            0.047866515815258026,
+            0.07561010867357254,
+            0.005170203745365143
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.1824,
+          "attach_gemini2_v1_mount_0 / gripper_right_1"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "gemini2_v1_mount",
+    "camera": "realsense_d435i",
+    "hash": "57d5e8b9b461",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_57d5e8b9b461",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.170196964176321e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.020373909810246e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 5.826995018720638e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 V1 · 15°",
+      "camera": "RealSense D435i",
+      "mass_kg": 0.11466909625303282,
+      "com_m": [
+        0.0559509343787752,
+        -0.0008086709725992596,
+        0.07463383119367746
+      ],
+      "inertia_kg_m2": [
+        [
+          8.44065548717155e-05,
+          1.6242472312503342e-07,
+          -1.5103180855083765e-06
+        ],
+        [
+          1.6242472312503342e-07,
+          2.0578143776088954e-05,
+          -1.3244440074966472e-07
+        ],
+        [
+          -1.5103180855083765e-06,
+          -1.3244440074966472e-07,
+          8.6057688938433e-05
+        ]
+      ],
+      "camera_mass_kg": 0.075,
+      "mount_mass_kg": 0.03966909625303281,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount_v1.step",
+        "source_sha256": "38aa815b210ee4fe73275a46bb305ebb92315b5b0ae1167a030ad5bccbae1c35",
+        "stl_sha256": "698c444adf30f532d5edf13d40811e2257bba37d8c213bb0b0105f4dac02a05b",
+        "volume_cm3": 36.06281477548437,
+        "com_m": [
+          0.0017305425599564617,
+          0.05273211147265986,
+          -0.0135165374489537
+        ],
+        "tensor_m2": [
+          [
+            0.0002034408118664219,
+            -9.14563739529307e-06,
+            -1.102541122418694e-05
+          ],
+          [
+            -9.14563739529307e-06,
+            0.0006458173225699854,
+            -1.0312699135213975e-06
+          ],
+          [
+            -1.102541122418694e-05,
+            -1.0312699135213975e-06,
+            0.0007797510589591573
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            0.022095177322626114,
+            -0.023293904960155487
+          ],
+          [
+            0.047866515815258026,
+            0.07561010867357254,
+            0.005170203745365143
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.1824,
+          "attach_gemini2_v1_mount_0 / gripper_right_1"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "d435i_mount",
+    "camera": "orbbec_gemini2",
+    "hash": "99f054e2711b",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_99f054e2711b",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 6.348607812113814e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.109103846985704e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.619823978981643e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 新款 · 30°",
+      "camera": "Orbbec Gemini 2",
+      "mass_kg": 0.16902915612532338,
+      "com_m": [
+        0.0897113757312385,
+        -0.0003372303458703957,
+        0.04608886004008454
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00012022732562695648,
+          7.48656488449167e-07,
+          2.1673214480255544e-05
+        ],
+        [
+          7.48656488449167e-07,
+          0.00010190778440259912,
+          -3.6699244399462786e-07
+        ],
+        [
+          2.1673214480255544e-05,
+          -3.6699244399462786e-07,
+          0.0001719510923125138
+        ]
+      ],
+      "camera_mass_kg": 0.098,
+      "mount_mass_kg": 0.07102915612532337,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount.step",
+        "source_sha256": "bf300894ec5678f647ac60cc5871c1126f692145e106bb4ca3c14920d6293b68",
+        "stl_sha256": "ec4e30ef49291a1ad0eb38ef4b0bc96612daed0a56ed516010c977ff7078dad5",
+        "volume_cm3": 64.57196011393033,
+        "com_m": [
+          0.0008025121498241096,
+          0.03283986976818455,
+          -0.0023337080579229883
+        ],
+        "tensor_m2": [
+          [
+            0.0010228156534426778,
+            -1.985047877497187e-05,
+            3.8807055534811385e-06
+          ],
+          [
+            -1.985047877497187e-05,
+            0.0006609627788720754,
+            0.00032350763660354343
+          ],
+          [
+            3.8807055534811385e-06,
+            0.00032350763660354343,
+            0.0011772587294636419
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            -0.020869407802820206,
+            -0.024480056017637253
+          ],
+          [
+            0.047866515815258026,
+            0.07655880600214005,
+            0.040423683822155
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17333,
+          "attach_d435i_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_1"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "d435i_mount",
+    "camera": "realsense_d435i",
+    "hash": "f5c2ba745601",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_f5c2ba745601",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.76031824774796e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0965940148821574e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.450641958366532e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 新款 · 30°",
+      "camera": "RealSense D435i",
+      "mass_kg": 0.14602915612532336,
+      "com_m": [
+        0.089028989002276,
+        -0.0003903450673467209,
+        0.04479394913591561
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00010151546294839299,
+          7.875537335345189e-07,
+          2.251388465017857e-05
+        ],
+        [
+          7.875537335345189e-07,
+          9.696416606174612e-05,
+          -2.931802424007657e-07
+        ],
+        [
+          2.251388465017857e-05,
+          -2.931802424007657e-07,
+          0.0001546632813849288
+        ]
+      ],
+      "camera_mass_kg": 0.075,
+      "mount_mass_kg": 0.07102915612532337,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount.step",
+        "source_sha256": "bf300894ec5678f647ac60cc5871c1126f692145e106bb4ca3c14920d6293b68",
+        "stl_sha256": "ec4e30ef49291a1ad0eb38ef4b0bc96612daed0a56ed516010c977ff7078dad5",
+        "volume_cm3": 64.57196011393033,
+        "com_m": [
+          0.0008025121498241096,
+          0.03283986976818455,
+          -0.0023337080579229883
+        ],
+        "tensor_m2": [
+          [
+            0.0010228156534426778,
+            -1.985047877497187e-05,
+            3.8807055534811385e-06
+          ],
+          [
+            -1.985047877497187e-05,
+            0.0006609627788720754,
+            0.00032350763660354343
+          ],
+          [
+            3.8807055534811385e-06,
+            0.00032350763660354343,
+            0.0011772587294636419
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            -0.020869407802820206,
+            -0.024480056017637253
+          ],
+          [
+            0.047866515815258026,
+            0.07655880600214005,
+            0.040423683822155
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17333,
+          "attach_d435i_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_1"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "d405_mount_30deg",
+    "camera": "realsense_d405",
+    "hash": "9440c648d826",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_9440c648d826",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.624893745311791e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.1565518704514943e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.857612022681536e-07
+    },
+    "wrist": {
+      "mount": "D405 / Gemini 305 新款 · 30°",
+      "camera": "RealSense D405",
+      "mass_kg": 0.12381730592224413,
+      "com_m": [
+        0.09275264410699637,
+        0.00017665852769236385,
+        0.0507545709161906
+      ],
+      "inertia_kg_m2": [
+        [
+          3.7677119930265546e-05,
+          -4.345403131934232e-07,
+          9.472052519940823e-06
+        ],
+        [
+          -4.345403131934232e-07,
+          0.00012170513541784594,
+          4.4732638921505134e-08
+        ],
+        [
+          9.472052519940823e-06,
+          4.4732638921505134e-08,
+          0.00012212166072247998
+        ]
+      ],
+      "camera_mass_kg": 0.058,
+      "mount_mass_kg": 0.06581730592224412,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D405_305_Mount.step",
+        "source_sha256": "cdfdcf87bf34a18af6400e2c4ac2d70cc68023131609cacb0be045e46c4449c1",
+        "stl_sha256": "949c6b64f1c10e7743e9b9c762285be3665e4da8846438c02ce8fa001ede2294",
+        "volume_cm3": 59.833914474767376,
+        "com_m": [
+          -0.00033233482684475856,
+          0.026621927740556873,
+          0.003131403810059519
+        ],
+        "tensor_m2": [
+          [
+            0.0011833161066500913,
+            1.1624036998520668e-05,
+            3.9247179392233834e-08
+          ],
+          [
+            1.1624036998520668e-05,
+            0.0003713479755280399,
+            0.00025296512227670977
+          ],
+          [
+            3.9247179392233834e-08,
+            0.00025296512227670977,
+            0.0011315624172377628
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.024000020697712898,
+            -0.026621727272868156,
+            -0.021121932193636894
+          ],
+          [
+            0.024000024423003197,
+            0.08778251707553864,
+            0.041783541440963745
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17102,
+          "attach_d405_mount_30deg_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_1"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "d405_mount_30deg",
+    "camera": "orbbec_gemini305",
+    "hash": "8b32695d4275",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_8b32695d4275",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.624893745311791e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.1591672897992567e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.893842299238173e-07
+    },
+    "wrist": {
+      "mount": "D405 / Gemini 305 新款 · 30°",
+      "camera": "Orbbec Gemini 305",
+      "mass_kg": 0.1338173059222441,
+      "com_m": [
+        0.09403404457869377,
+        0.0001634570567409908,
+        0.050938009165108634
+      ],
+      "inertia_kg_m2": [
+        [
+          3.9901287356499174e-05,
+          -4.065117499418189e-07,
+          8.63694530526453e-06
+        ],
+        [
+          -4.065117499418189e-07,
+          0.00012639231425849978,
+          4.874505399089547e-08
+        ],
+        [
+          8.63694530526453e-06,
+          4.874505399089547e-08,
+          0.0001275252496585593
+        ]
+      ],
+      "camera_mass_kg": 0.068,
+      "mount_mass_kg": 0.06581730592224412,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D405_305_Mount.step",
+        "source_sha256": "cdfdcf87bf34a18af6400e2c4ac2d70cc68023131609cacb0be045e46c4449c1",
+        "stl_sha256": "949c6b64f1c10e7743e9b9c762285be3665e4da8846438c02ce8fa001ede2294",
+        "volume_cm3": 59.833914474767376,
+        "com_m": [
+          -0.00033233482684475856,
+          0.026621927740556873,
+          0.003131403810059519
+        ],
+        "tensor_m2": [
+          [
+            0.0011833161066500913,
+            1.1624036998520668e-05,
+            3.9247179392233834e-08
+          ],
+          [
+            1.1624036998520668e-05,
+            0.0003713479755280399,
+            0.00025296512227670977
+          ],
+          [
+            3.9247179392233834e-08,
+            0.00025296512227670977,
+            0.0011315624172377628
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.024000020697712898,
+            -0.026621727272868156,
+            -0.021121932193636894
+          ],
+          [
+            0.024000024423003197,
+            0.08778251707553864,
+            0.041783541440963745
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17102,
+          "attach_d405_mount_30deg_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_1"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "gemini305_case_v3",
+    "camera": "orbbec_gemini305",
+    "hash": "da069f24f1b1",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_da069f24f1b1",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 4.247427547951608e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 8.661811472521208e-06,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 4.726739904381723e-07
+    },
+    "wrist": {
+      "mount": "Gemini 305 相机壳 3.0 · 0°",
+      "camera": "Orbbec Gemini 305",
+      "mass_kg": 0.07803992000000001,
+      "com_m": [
+        0.06443938189582972,
+        -5.454900517581301e-05,
+        0.06719247697844898
+      ],
+      "inertia_kg_m2": [
+        [
+          1.669752533001585e-05,
+          1.2603351269452112e-08,
+          -4.247049529535504e-07
+        ],
+        [
+          1.2603351269452112e-08,
+          1.9293951399987417e-05,
+          -1.2450744972573746e-09
+        ],
+        [
+          -4.247049529535504e-07,
+          -1.2450744972573746e-09,
+          2.8765721940541677e-05
+        ]
+      ],
+      "camera_mass_kg": 0.068,
+      "mount_mass_kg": 0.010039920000000003,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "相机壳3.0.3MF",
+        "source_sha256": "8ca9d6b6e26ac74156132f0d5bdc6b25c6e9006688245e18a32b0bcede423732",
+        "stl_sha256": "5b4f58a02879e8af66ee4320dd599bb8339ff9e54e63b049eb7db5ebb4a667b0",
+        "volume_cm3": 9.127200000000002,
+        "com_m": [
+          0.0004240073626084669,
+          -0.015239810675782268,
+          0.011886931369971073
+        ],
+        "tensor_m2": [
+          [
+            0.00042288377767186623,
+            -6.8857992938992424e-06,
+            -4.719492942207844e-07
+          ],
+          [
+            -6.8857992938992424e-06,
+            0.0003664892703874699,
+            -2.0881378230190256e-05
+          ],
+          [
+            -4.719492942207844e-07,
+            -2.0881378230190256e-05,
+            0.000671354616738929
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.02199999988079071,
+            -0.035999998450279236,
+            0.0
+          ],
+          [
+            0.02199999988079071,
+            0.02199999988079071,
+            0.026000000536441803
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_1"
+        ]
+      },
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_1"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "rigid_gripper_official",
+    "mount": "none",
+    "camera": null,
+    "hash": "8179fefd5036",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_8179fefd5036",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 4.247427547951608e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 9.315387936581487e-06,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 5.035756525106905e-07
+    },
+    "wrist": null,
+    "gaps_mm": []
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "gemini2_v1_mount",
+    "camera": "orbbec_gemini2",
+    "hash": "57632c1dff8d",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_57632c1dff8d",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 6.398048288523934e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0017044033361344e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 5.54310192302232e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 V1 · 15°",
+      "camera": "Orbbec Gemini 2",
+      "mass_kg": 0.1376690962530328,
+      "com_m": [
+        0.055748255397156575,
+        -0.0007086526479022243,
+        0.07708628707690485
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00010549640725047559,
+          1.763384445694285e-07,
+          -1.1070150417292297e-06
+        ],
+        [
+          1.763384445694285e-07,
+          2.737889142136662e-05,
+          -3.008031903063376e-07
+        ],
+        [
+          -1.1070150417292297e-06,
+          -3.008031903063376e-07,
+          0.00010283231653277359
+        ]
+      ],
+      "camera_mass_kg": 0.098,
+      "mount_mass_kg": 0.03966909625303281,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount_v1.step",
+        "source_sha256": "38aa815b210ee4fe73275a46bb305ebb92315b5b0ae1167a030ad5bccbae1c35",
+        "stl_sha256": "698c444adf30f532d5edf13d40811e2257bba37d8c213bb0b0105f4dac02a05b",
+        "volume_cm3": 36.06281477548437,
+        "com_m": [
+          0.0017305425599564617,
+          0.05273211147265986,
+          -0.0135165374489537
+        ],
+        "tensor_m2": [
+          [
+            0.0002034408118664219,
+            -9.14563739529307e-06,
+            -1.102541122418694e-05
+          ],
+          [
+            -9.14563739529307e-06,
+            0.0006458173225699854,
+            -1.0312699135213975e-06
+          ],
+          [
+            -1.102541122418694e-05,
+            -1.0312699135213975e-06,
+            0.0007797510589591573
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            0.022095177322626114,
+            -0.023293904960155487
+          ],
+          [
+            0.047866515815258026,
+            0.07561010867357254,
+            0.005170203745365143
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.1824,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "gemini2_v1_mount",
+    "camera": "realsense_d435i",
+    "hash": "219f8fdae3a0",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_219f8fdae3a0",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.170196964176321e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0154004659312932e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 5.754872992591586e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 V1 · 15°",
+      "camera": "RealSense D435i",
+      "mass_kg": 0.11466909625303282,
+      "com_m": [
+        0.0559509343787752,
+        -0.0008086709725992596,
+        0.07463383119367746
+      ],
+      "inertia_kg_m2": [
+        [
+          8.44065548717155e-05,
+          1.6242472312503342e-07,
+          -1.5103180855083765e-06
+        ],
+        [
+          1.6242472312503342e-07,
+          2.0578143776088954e-05,
+          -1.3244440074966472e-07
+        ],
+        [
+          -1.5103180855083765e-06,
+          -1.3244440074966472e-07,
+          8.6057688938433e-05
+        ]
+      ],
+      "camera_mass_kg": 0.075,
+      "mount_mass_kg": 0.03966909625303281,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount_v1.step",
+        "source_sha256": "38aa815b210ee4fe73275a46bb305ebb92315b5b0ae1167a030ad5bccbae1c35",
+        "stl_sha256": "698c444adf30f532d5edf13d40811e2257bba37d8c213bb0b0105f4dac02a05b",
+        "volume_cm3": 36.06281477548437,
+        "com_m": [
+          0.0017305425599564617,
+          0.05273211147265986,
+          -0.0135165374489537
+        ],
+        "tensor_m2": [
+          [
+            0.0002034408118664219,
+            -9.14563739529307e-06,
+            -1.102541122418694e-05
+          ],
+          [
+            -9.14563739529307e-06,
+            0.0006458173225699854,
+            -1.0312699135213975e-06
+          ],
+          [
+            -1.102541122418694e-05,
+            -1.0312699135213975e-06,
+            0.0007797510589591573
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            0.022095177322626114,
+            -0.023293904960155487
+          ],
+          [
+            0.047866515815258026,
+            0.07561010867357254,
+            0.005170203745365143
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.1824,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "d435i_mount",
+    "camera": "orbbec_gemini2",
+    "hash": "1992e741c7dd",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_1992e741c7dd",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 6.348607812113814e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.1041304031067511e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.547701953962815e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 新款 · 30°",
+      "camera": "Orbbec Gemini 2",
+      "mass_kg": 0.16902915612532338,
+      "com_m": [
+        0.0897113757312385,
+        -0.0003372303458703957,
+        0.04608886004008454
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00012022732562695648,
+          7.48656488449167e-07,
+          2.1673214480255544e-05
+        ],
+        [
+          7.48656488449167e-07,
+          0.00010190778440259912,
+          -3.6699244399462786e-07
+        ],
+        [
+          2.1673214480255544e-05,
+          -3.6699244399462786e-07,
+          0.0001719510923125138
+        ]
+      ],
+      "camera_mass_kg": 0.098,
+      "mount_mass_kg": 0.07102915612532337,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount.step",
+        "source_sha256": "bf300894ec5678f647ac60cc5871c1126f692145e106bb4ca3c14920d6293b68",
+        "stl_sha256": "ec4e30ef49291a1ad0eb38ef4b0bc96612daed0a56ed516010c977ff7078dad5",
+        "volume_cm3": 64.57196011393033,
+        "com_m": [
+          0.0008025121498241096,
+          0.03283986976818455,
+          -0.0023337080579229883
+        ],
+        "tensor_m2": [
+          [
+            0.0010228156534426778,
+            -1.985047877497187e-05,
+            3.8807055534811385e-06
+          ],
+          [
+            -1.985047877497187e-05,
+            0.0006609627788720754,
+            0.00032350763660354343
+          ],
+          [
+            3.8807055534811385e-06,
+            0.00032350763660354343,
+            0.0011772587294636419
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            -0.020869407802820206,
+            -0.024480056017637253
+          ],
+          [
+            0.047866515815258026,
+            0.07655880600214005,
+            0.040423683822155
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17333,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "d435i_mount",
+    "camera": "realsense_d435i",
+    "hash": "e64f9c0b868f",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_e64f9c0b868f",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.76031824774796e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0916205713584759e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.378519926686366e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 新款 · 30°",
+      "camera": "RealSense D435i",
+      "mass_kg": 0.14602915612532336,
+      "com_m": [
+        0.089028989002276,
+        -0.0003903450673467209,
+        0.04479394913591561
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00010151546294839299,
+          7.875537335345189e-07,
+          2.251388465017857e-05
+        ],
+        [
+          7.875537335345189e-07,
+          9.696416606174612e-05,
+          -2.931802424007657e-07
+        ],
+        [
+          2.251388465017857e-05,
+          -2.931802424007657e-07,
+          0.0001546632813849288
+        ]
+      ],
+      "camera_mass_kg": 0.075,
+      "mount_mass_kg": 0.07102915612532337,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount.step",
+        "source_sha256": "bf300894ec5678f647ac60cc5871c1126f692145e106bb4ca3c14920d6293b68",
+        "stl_sha256": "ec4e30ef49291a1ad0eb38ef4b0bc96612daed0a56ed516010c977ff7078dad5",
+        "volume_cm3": 64.57196011393033,
+        "com_m": [
+          0.0008025121498241096,
+          0.03283986976818455,
+          -0.0023337080579229883
+        ],
+        "tensor_m2": [
+          [
+            0.0010228156534426778,
+            -1.985047877497187e-05,
+            3.8807055534811385e-06
+          ],
+          [
+            -1.985047877497187e-05,
+            0.0006609627788720754,
+            0.00032350763660354343
+          ],
+          [
+            3.8807055534811385e-06,
+            0.00032350763660354343,
+            0.0011772587294636419
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            -0.020869407802820206,
+            -0.024480056017637253
+          ],
+          [
+            0.047866515815258026,
+            0.07655880600214005,
+            0.040423683822155
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17333,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "d405_mount_30deg",
+    "camera": "realsense_d405",
+    "hash": "23af50b0a7bc",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_23af50b0a7bc",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.624893745311791e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.1515784265725415e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.785489994332039e-07
+    },
+    "wrist": {
+      "mount": "D405 / Gemini 305 新款 · 30°",
+      "camera": "RealSense D405",
+      "mass_kg": 0.12381730592224413,
+      "com_m": [
+        0.09275264410699637,
+        0.00017665852769236385,
+        0.0507545709161906
+      ],
+      "inertia_kg_m2": [
+        [
+          3.7677119930265546e-05,
+          -4.345403131934232e-07,
+          9.472052519940823e-06
+        ],
+        [
+          -4.345403131934232e-07,
+          0.00012170513541784594,
+          4.4732638921505134e-08
+        ],
+        [
+          9.472052519940823e-06,
+          4.4732638921505134e-08,
+          0.00012212166072247998
+        ]
+      ],
+      "camera_mass_kg": 0.058,
+      "mount_mass_kg": 0.06581730592224412,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D405_305_Mount.step",
+        "source_sha256": "cdfdcf87bf34a18af6400e2c4ac2d70cc68023131609cacb0be045e46c4449c1",
+        "stl_sha256": "949c6b64f1c10e7743e9b9c762285be3665e4da8846438c02ce8fa001ede2294",
+        "volume_cm3": 59.833914474767376,
+        "com_m": [
+          -0.00033233482684475856,
+          0.026621927740556873,
+          0.003131403810059519
+        ],
+        "tensor_m2": [
+          [
+            0.0011833161066500913,
+            1.1624036998520668e-05,
+            3.9247179392233834e-08
+          ],
+          [
+            1.1624036998520668e-05,
+            0.0003713479755280399,
+            0.00025296512227670977
+          ],
+          [
+            3.9247179392233834e-08,
+            0.00025296512227670977,
+            0.0011315624172377628
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.024000020697712898,
+            -0.026621727272868156,
+            -0.021121932193636894
+          ],
+          [
+            0.024000024423003197,
+            0.08778251707553864,
+            0.041783541440963745
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17102,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "d405_mount_30deg",
+    "camera": "orbbec_gemini305",
+    "hash": "0657c315187b",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_0657c315187b",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.624893745311791e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.1541938466308466e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.821720271998899e-07
+    },
+    "wrist": {
+      "mount": "D405 / Gemini 305 新款 · 30°",
+      "camera": "Orbbec Gemini 305",
+      "mass_kg": 0.1338173059222441,
+      "com_m": [
+        0.09403404457869377,
+        0.0001634570567409908,
+        0.050938009165108634
+      ],
+      "inertia_kg_m2": [
+        [
+          3.9901287356499174e-05,
+          -4.065117499418189e-07,
+          8.63694530526453e-06
+        ],
+        [
+          -4.065117499418189e-07,
+          0.00012639231425849978,
+          4.874505399089547e-08
+        ],
+        [
+          8.63694530526453e-06,
+          4.874505399089547e-08,
+          0.0001275252496585593
+        ]
+      ],
+      "camera_mass_kg": 0.068,
+      "mount_mass_kg": 0.06581730592224412,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D405_305_Mount.step",
+        "source_sha256": "cdfdcf87bf34a18af6400e2c4ac2d70cc68023131609cacb0be045e46c4449c1",
+        "stl_sha256": "949c6b64f1c10e7743e9b9c762285be3665e4da8846438c02ce8fa001ede2294",
+        "volume_cm3": 59.833914474767376,
+        "com_m": [
+          -0.00033233482684475856,
+          0.026621927740556873,
+          0.003131403810059519
+        ],
+        "tensor_m2": [
+          [
+            0.0011833161066500913,
+            1.1624036998520668e-05,
+            3.9247179392233834e-08
+          ],
+          [
+            1.1624036998520668e-05,
+            0.0003713479755280399,
+            0.00025296512227670977
+          ],
+          [
+            3.9247179392233834e-08,
+            0.00025296512227670977,
+            0.0011315624172377628
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.024000020697712898,
+            -0.026621727272868156,
+            -0.021121932193636894
+          ],
+          [
+            0.024000024423003197,
+            0.08778251707553864,
+            0.041783541440963745
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17102,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "gemini305_case_v3",
+    "camera": "orbbec_gemini305",
+    "hash": "fd806f4f4d7b",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_fd806f4f4d7b",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 4.247427547951608e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 8.612077037284394e-06,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 4.7550780678338317e-07
+    },
+    "wrist": {
+      "mount": "Gemini 305 相机壳 3.0 · 0°",
+      "camera": "Orbbec Gemini 305",
+      "mass_kg": 0.07803992000000001,
+      "com_m": [
+        0.06443938189582972,
+        -5.454900517581301e-05,
+        0.06719247697844898
+      ],
+      "inertia_kg_m2": [
+        [
+          1.669752533001585e-05,
+          1.2603351269452112e-08,
+          -4.247049529535504e-07
+        ],
+        [
+          1.2603351269452112e-08,
+          1.9293951399987417e-05,
+          -1.2450744972573746e-09
+        ],
+        [
+          -4.247049529535504e-07,
+          -1.2450744972573746e-09,
+          2.8765721940541677e-05
+        ]
+      ],
+      "camera_mass_kg": 0.068,
+      "mount_mass_kg": 0.010039920000000003,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "相机壳3.0.3MF",
+        "source_sha256": "8ca9d6b6e26ac74156132f0d5bdc6b25c6e9006688245e18a32b0bcede423732",
+        "stl_sha256": "5b4f58a02879e8af66ee4320dd599bb8339ff9e54e63b049eb7db5ebb4a667b0",
+        "volume_cm3": 9.127200000000002,
+        "com_m": [
+          0.0004240073626084669,
+          -0.015239810675782268,
+          0.011886931369971073
+        ],
+        "tensor_m2": [
+          [
+            0.00042288377767186623,
+            -6.8857992938992424e-06,
+            -4.719492942207844e-07
+          ],
+          [
+            -6.8857992938992424e-06,
+            0.0003664892703874699,
+            -2.0881378230190256e-05
+          ],
+          [
+            -4.719492942207844e-07,
+            -2.0881378230190256e-05,
+            0.000671354616738929
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.02199999988079071,
+            -0.035999998450279236,
+            0.0
+          ],
+          [
+            0.02199999988079071,
+            0.02199999988079071,
+            0.026000000536441803
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "soft_gripper_tpu",
+    "mount": "none",
+    "camera": null,
+    "hash": "a9fccf5df174",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_a9fccf5df174",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 4.247427547951608e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 9.265653499568316e-06,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 4.963634496757408e-07
+    },
+    "wrist": null,
+    "gaps_mm": []
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "gemini2_v1_mount",
+    "camera": "orbbec_gemini2",
+    "hash": "6ef3290d0bf0",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_6ef3290d0bf0",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 6.398048288523934e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0014867850571818e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 5.540459375730222e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 V1 · 15°",
+      "camera": "Orbbec Gemini 2",
+      "mass_kg": 0.1376690962530328,
+      "com_m": [
+        0.055748255397156575,
+        -0.0007086526479022243,
+        0.07708628707690485
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00010549640725047559,
+          1.763384445694285e-07,
+          -1.1070150417292297e-06
+        ],
+        [
+          1.763384445694285e-07,
+          2.737889142136662e-05,
+          -3.008031903063376e-07
+        ],
+        [
+          -1.1070150417292297e-06,
+          -3.008031903063376e-07,
+          0.00010283231653277359
+        ]
+      ],
+      "camera_mass_kg": 0.098,
+      "mount_mass_kg": 0.03966909625303281,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount_v1.step",
+        "source_sha256": "38aa815b210ee4fe73275a46bb305ebb92315b5b0ae1167a030ad5bccbae1c35",
+        "stl_sha256": "698c444adf30f532d5edf13d40811e2257bba37d8c213bb0b0105f4dac02a05b",
+        "volume_cm3": 36.06281477548437,
+        "com_m": [
+          0.0017305425599564617,
+          0.05273211147265986,
+          -0.0135165374489537
+        ],
+        "tensor_m2": [
+          [
+            0.0002034408118664219,
+            -9.14563739529307e-06,
+            -1.102541122418694e-05
+          ],
+          [
+            -9.14563739529307e-06,
+            0.0006458173225699854,
+            -1.0312699135213975e-06
+          ],
+          [
+            -1.102541122418694e-05,
+            -1.0312699135213975e-06,
+            0.0007797510589591573
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            0.022095177322626114,
+            -0.023293904960155487
+          ],
+          [
+            0.047866515815258026,
+            0.07561010867357254,
+            0.005170203745365143
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.1824,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "gemini2_v1_mount",
+    "camera": "realsense_d435i",
+    "hash": "7a9988be4875",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_7a9988be4875",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.170196964176321e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0151828476523406e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 5.752230448630158e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 V1 · 15°",
+      "camera": "RealSense D435i",
+      "mass_kg": 0.11466909625303282,
+      "com_m": [
+        0.0559509343787752,
+        -0.0008086709725992596,
+        0.07463383119367746
+      ],
+      "inertia_kg_m2": [
+        [
+          8.44065548717155e-05,
+          1.6242472312503342e-07,
+          -1.5103180855083765e-06
+        ],
+        [
+          1.6242472312503342e-07,
+          2.0578143776088954e-05,
+          -1.3244440074966472e-07
+        ],
+        [
+          -1.5103180855083765e-06,
+          -1.3244440074966472e-07,
+          8.6057688938433e-05
+        ]
+      ],
+      "camera_mass_kg": 0.075,
+      "mount_mass_kg": 0.03966909625303281,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount_v1.step",
+        "source_sha256": "38aa815b210ee4fe73275a46bb305ebb92315b5b0ae1167a030ad5bccbae1c35",
+        "stl_sha256": "698c444adf30f532d5edf13d40811e2257bba37d8c213bb0b0105f4dac02a05b",
+        "volume_cm3": 36.06281477548437,
+        "com_m": [
+          0.0017305425599564617,
+          0.05273211147265986,
+          -0.0135165374489537
+        ],
+        "tensor_m2": [
+          [
+            0.0002034408118664219,
+            -9.14563739529307e-06,
+            -1.102541122418694e-05
+          ],
+          [
+            -9.14563739529307e-06,
+            0.0006458173225699854,
+            -1.0312699135213975e-06
+          ],
+          [
+            -1.102541122418694e-05,
+            -1.0312699135213975e-06,
+            0.0007797510589591573
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            0.022095177322626114,
+            -0.023293904960155487
+          ],
+          [
+            0.047866515815258026,
+            0.07561010867357254,
+            0.005170203745365143
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.18145,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.05076,
+          "attach_gemini2_v1_mount_0 / gripper_end_1"
+        ],
+        "jaws": [
+          3.1824,
+          "attach_gemini2_v1_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "d435i_mount",
+    "camera": "orbbec_gemini2",
+    "hash": "cc48ea2327b0",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_cc48ea2327b0",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 6.348607812113814e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.1039127851830699e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.545059404450271e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 新款 · 30°",
+      "camera": "Orbbec Gemini 2",
+      "mass_kg": 0.16902915612532338,
+      "com_m": [
+        0.0897113757312385,
+        -0.0003372303458703957,
+        0.04608886004008454
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00012022732562695648,
+          7.48656488449167e-07,
+          2.1673214480255544e-05
+        ],
+        [
+          7.48656488449167e-07,
+          0.00010190778440259912,
+          -3.6699244399462786e-07
+        ],
+        [
+          2.1673214480255544e-05,
+          -3.6699244399462786e-07,
+          0.0001719510923125138
+        ]
+      ],
+      "camera_mass_kg": 0.098,
+      "mount_mass_kg": 0.07102915612532337,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount.step",
+        "source_sha256": "bf300894ec5678f647ac60cc5871c1126f692145e106bb4ca3c14920d6293b68",
+        "stl_sha256": "ec4e30ef49291a1ad0eb38ef4b0bc96612daed0a56ed516010c977ff7078dad5",
+        "volume_cm3": 64.57196011393033,
+        "com_m": [
+          0.0008025121498241096,
+          0.03283986976818455,
+          -0.0023337080579229883
+        ],
+        "tensor_m2": [
+          [
+            0.0010228156534426778,
+            -1.985047877497187e-05,
+            3.8807055534811385e-06
+          ],
+          [
+            -1.985047877497187e-05,
+            0.0006609627788720754,
+            0.00032350763660354343
+          ],
+          [
+            3.8807055534811385e-06,
+            0.00032350763660354343,
+            0.0011772587294636419
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            -0.020869407802820206,
+            -0.024480056017637253
+          ],
+          [
+            0.047866515815258026,
+            0.07655880600214005,
+            0.040423683822155
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17333,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "d435i_mount",
+    "camera": "realsense_d435i",
+    "hash": "10be34faed3d",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_10be34faed3d",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.76031824774796e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.0914029534347947e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.375877382724937e-07
+    },
+    "wrist": {
+      "mount": "D435 / Gemini 2 新款 · 30°",
+      "camera": "RealSense D435i",
+      "mass_kg": 0.14602915612532336,
+      "com_m": [
+        0.089028989002276,
+        -0.0003903450673467209,
+        0.04479394913591561
+      ],
+      "inertia_kg_m2": [
+        [
+          0.00010151546294839299,
+          7.875537335345189e-07,
+          2.251388465017857e-05
+        ],
+        [
+          7.875537335345189e-07,
+          9.696416606174612e-05,
+          -2.931802424007657e-07
+        ],
+        [
+          2.251388465017857e-05,
+          -2.931802424007657e-07,
+          0.0001546632813849288
+        ]
+      ],
+      "camera_mass_kg": 0.075,
+      "mount_mass_kg": 0.07102915612532337,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D435_Gemini2_Mount.step",
+        "source_sha256": "bf300894ec5678f647ac60cc5871c1126f692145e106bb4ca3c14920d6293b68",
+        "stl_sha256": "ec4e30ef49291a1ad0eb38ef4b0bc96612daed0a56ed516010c977ff7078dad5",
+        "volume_cm3": 64.57196011393033,
+        "com_m": [
+          0.0008025121498241096,
+          0.03283986976818455,
+          -0.0023337080579229883
+        ],
+        "tensor_m2": [
+          [
+            0.0010228156534426778,
+            -1.985047877497187e-05,
+            3.8807055534811385e-06
+          ],
+          [
+            -1.985047877497187e-05,
+            0.0006609627788720754,
+            0.00032350763660354343
+          ],
+          [
+            3.8807055534811385e-06,
+            0.00032350763660354343,
+            0.0011772587294636419
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.047894932329654694,
+            -0.020869407802820206,
+            -0.024480056017637253
+          ],
+          [
+            0.047866515815258026,
+            0.07655880600214005,
+            0.040423683822155
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17333,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14288,
+          "attach_d435i_mount_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.1866,
+          "attach_d435i_mount_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "d405_mount_30deg",
+    "camera": "realsense_d405",
+    "hash": "d7b8fbbfeece",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_d7b8fbbfeece",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.624893745311791e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.1513608086488603e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.782847447039941e-07
+    },
+    "wrist": {
+      "mount": "D405 / Gemini 305 新款 · 30°",
+      "camera": "RealSense D405",
+      "mass_kg": 0.12381730592224413,
+      "com_m": [
+        0.09275264410699637,
+        0.00017665852769236385,
+        0.0507545709161906
+      ],
+      "inertia_kg_m2": [
+        [
+          3.7677119930265546e-05,
+          -4.345403131934232e-07,
+          9.472052519940823e-06
+        ],
+        [
+          -4.345403131934232e-07,
+          0.00012170513541784594,
+          4.4732638921505134e-08
+        ],
+        [
+          9.472052519940823e-06,
+          4.4732638921505134e-08,
+          0.00012212166072247998
+        ]
+      ],
+      "camera_mass_kg": 0.058,
+      "mount_mass_kg": 0.06581730592224412,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D405_305_Mount.step",
+        "source_sha256": "cdfdcf87bf34a18af6400e2c4ac2d70cc68023131609cacb0be045e46c4449c1",
+        "stl_sha256": "949c6b64f1c10e7743e9b9c762285be3665e4da8846438c02ce8fa001ede2294",
+        "volume_cm3": 59.833914474767376,
+        "com_m": [
+          -0.00033233482684475856,
+          0.026621927740556873,
+          0.003131403810059519
+        ],
+        "tensor_m2": [
+          [
+            0.0011833161066500913,
+            1.1624036998520668e-05,
+            3.9247179392233834e-08
+          ],
+          [
+            1.1624036998520668e-05,
+            0.0003713479755280399,
+            0.00025296512227670977
+          ],
+          [
+            3.9247179392233834e-08,
+            0.00025296512227670977,
+            0.0011315624172377628
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.024000020697712898,
+            -0.026621727272868156,
+            -0.021121932193636894
+          ],
+          [
+            0.024000024423003197,
+            0.08778251707553864,
+            0.041783541440963745
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17102,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "d405_mount_30deg",
+    "camera": "orbbec_gemini305",
+    "hash": "26b5707e2ac3",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_26b5707e2ac3",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 5.624893745311791e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 1.153976228351894e-05,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 6.819077729147693e-07
+    },
+    "wrist": {
+      "mount": "D405 / Gemini 305 新款 · 30°",
+      "camera": "Orbbec Gemini 305",
+      "mass_kg": 0.1338173059222441,
+      "com_m": [
+        0.09403404457869377,
+        0.0001634570567409908,
+        0.050938009165108634
+      ],
+      "inertia_kg_m2": [
+        [
+          3.9901287356499174e-05,
+          -4.065117499418189e-07,
+          8.63694530526453e-06
+        ],
+        [
+          -4.065117499418189e-07,
+          0.00012639231425849978,
+          4.874505399089547e-08
+        ],
+        [
+          8.63694530526453e-06,
+          4.874505399089547e-08,
+          0.0001275252496585593
+        ]
+      ],
+      "camera_mass_kg": 0.068,
+      "mount_mass_kg": 0.06581730592224412,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "D405_305_Mount.step",
+        "source_sha256": "cdfdcf87bf34a18af6400e2c4ac2d70cc68023131609cacb0be045e46c4449c1",
+        "stl_sha256": "949c6b64f1c10e7743e9b9c762285be3665e4da8846438c02ce8fa001ede2294",
+        "volume_cm3": 59.833914474767376,
+        "com_m": [
+          -0.00033233482684475856,
+          0.026621927740556873,
+          0.003131403810059519
+        ],
+        "tensor_m2": [
+          [
+            0.0011833161066500913,
+            1.1624036998520668e-05,
+            3.9247179392233834e-08
+          ],
+          [
+            1.1624036998520668e-05,
+            0.0003713479755280399,
+            0.00025296512227670977
+          ],
+          [
+            3.9247179392233834e-08,
+            0.00025296512227670977,
+            0.0011315624172377628
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.024000020697712898,
+            -0.026621727272868156,
+            -0.021121932193636894
+          ],
+          [
+            0.024000024423003197,
+            0.08778251707553864,
+            0.041783541440963745
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.17102,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.14274,
+          "attach_d405_mount_30deg_0 / gripper_end_0"
+        ],
+        "jaws": [
+          5.18428,
+          "attach_d405_mount_30deg_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "gemini305_case_v3",
+    "camera": "orbbec_gemini305",
+    "hash": "7978488597e0",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_7978488597e0",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 4.247427547951608e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 8.609900856271224e-06,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 4.78526067156787e-07
+    },
+    "wrist": {
+      "mount": "Gemini 305 相机壳 3.0 · 0°",
+      "camera": "Orbbec Gemini 305",
+      "mass_kg": 0.07803992000000001,
+      "com_m": [
+        0.06443938189582972,
+        -5.454900517581301e-05,
+        0.06719247697844898
+      ],
+      "inertia_kg_m2": [
+        [
+          1.669752533001585e-05,
+          1.2603351269452112e-08,
+          -4.247049529535504e-07
+        ],
+        [
+          1.2603351269452112e-08,
+          1.9293951399987417e-05,
+          -1.2450744972573746e-09
+        ],
+        [
+          -4.247049529535504e-07,
+          -1.2450744972573746e-09,
+          2.8765721940541677e-05
+        ]
+      ],
+      "camera_mass_kg": 0.068,
+      "mount_mass_kg": 0.010039920000000003,
+      "camera_source": "标称",
+      "mount_source": "CAD 估算",
+      "optical_source": "机身前表面中心估算，需手眼标定",
+      "cad": {
+        "source": "相机壳3.0.3MF",
+        "source_sha256": "8ca9d6b6e26ac74156132f0d5bdc6b25c6e9006688245e18a32b0bcede423732",
+        "stl_sha256": "5b4f58a02879e8af66ee4320dd599bb8339ff9e54e63b049eb7db5ebb4a667b0",
+        "volume_cm3": 9.127200000000002,
+        "com_m": [
+          0.0004240073626084669,
+          -0.015239810675782268,
+          0.011886931369971073
+        ],
+        "tensor_m2": [
+          [
+            0.00042288377767186623,
+            -6.8857992938992424e-06,
+            -4.719492942207844e-07
+          ],
+          [
+            -6.8857992938992424e-06,
+            0.0003664892703874699,
+            -2.0881378230190256e-05
+          ],
+          [
+            -4.719492942207844e-07,
+            -2.0881378230190256e-05,
+            0.000671354616738929
+          ]
+        ],
+        "bounds_m": [
+          [
+            -0.02199999988079071,
+            -0.035999998450279236,
+            0.0
+          ],
+          [
+            0.02199999988079071,
+            0.02199999988079071,
+            0.026000000536441803
+          ]
+        ]
+      }
+    },
+    "gaps_mm": [
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_0"
+        ]
+      },
+      {
+        "palm": [
+          0.10079,
+          "attach_gemini305_case_v3_0 / gripper_end_1"
+        ],
+        "jaws": [
+          15.18599,
+          "attach_gemini305_case_v3_0 / gripper_right_0"
+        ]
+      }
+    ]
+  },
+  {
+    "end_effector": "tactile_gripper_v13",
+    "mount": "none",
+    "camera": null,
+    "hash": "59f581654c8b",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_59f581654c8b",
+    "parity": {
+      "passed": true,
+      "samples_tested": 32,
+      "max_fk_pos_err_m": 4.247427547951608e-07,
+      "max_fk_rot_err_rad": 2.116594422408106e-06,
+      "max_gravity_err_nm": 9.26347732210786e-06,
+      "limit_mismatches": [],
+      "thresholds": {
+        "inertia_tol_kg_m2": 0.0001,
+        "pos_tol_m": 0.001,
+        "rot_tol_rad": 0.001,
+        "grav_tol_nm": 0.01
+      },
+      "max_inertia_err_kg_m2": 4.960991946134641e-07
+    },
+    "wrist": null,
+    "gaps_mm": []
+  }
+]

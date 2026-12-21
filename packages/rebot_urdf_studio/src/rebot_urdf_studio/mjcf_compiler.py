@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import math
-from functools import lru_cache
 import xml.etree.ElementTree as ET
+from functools import lru_cache
 from pathlib import Path
 
 import mujoco
 import numpy as np
-
 from rebot_contracts import get_assets_root
 
+from .registry import CAD
 from .urdf_assembler import AssembledModel, atomic_write
 
 
@@ -160,19 +160,36 @@ def compile_mjcf_from_urdf(
             ipos=list(comp.com_xyz_m),
             inertia=[max(v, 1e-8) for v in comp.diag_inertia],
         )
-        half = [max(s * 0.5, 0.002) for s in comp.box_size_m]
-        child.add_geom(
-            name=f"geom_{comp.component_id}_visual",
-            type=mujoco.mjtGeom.mjGEOM_BOX,
-            pos=list(comp.com_xyz_m) if comp.category != "wrist_mount" else [0.0, 0.0, 0.0],
-            size=half,
-            rgba=list(comp.rgba),
-            group=2,
-            contype=int(comp.category == "wrist_mount" or comp.category == "custom"),
-            conaffinity=int(comp.category == "wrist_mount" or comp.category == "custom"),
-            mass=0.0,
-            density=0.0,
-        )
+        if comp.mesh_name:
+            xy,xz,yz = comp.products
+            tensor = np.diag(comp.diag_inertia)+np.array([[0,xy,xz],[xy,0,yz],[xz,yz,0]])
+            vals, axes = np.linalg.eigh(tensor)
+            if np.linalg.det(axes) < 0:
+                axes[:,0] *= -1
+            quat = np.zeros(4)
+            mujoco.mju_mat2Quat(quat, axes.flatten())
+            child.inertia, child.iquat = vals.tolist(), quat.tolist()
+            for collision in (False, True):
+                mesh = comp.mesh_name + ("_hull" if collision else "")
+                spec.add_mesh(name=mesh, file=str(CAD/(mesh+".stl")))
+                child.add_geom(name=f"geom_{comp.component_id}_" + ("collision" if collision else "visual"),
+                               type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh,
+                               rgba=[0,0,0,0] if collision else list(comp.rgba), group=3 if collision else 2,
+                               contype=int(collision), conaffinity=int(collision), mass=0., density=0.)
+        else:
+            half = [max(s * 0.5, 0.002) for s in comp.box_size_m]
+            child.add_geom(
+                name=f"geom_{comp.component_id}_visual",
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                pos=list(comp.com_xyz_m) if comp.category != "wrist_mount" else [0.0, 0.0, 0.0],
+                size=half,
+                rgba=list(comp.rgba),
+                group=2,
+                contype=int(comp.category == "wrist_mount" or comp.category == "custom"),
+                conaffinity=int(comp.category == "wrist_mount" or comp.category == "custom"),
+                mass=0.0,
+                density=0.0,
+            )
         for frame_name, (f_xyz, f_rpy) in comp.extra_frames.items():
             child.add_site(
                 name=f"site_{frame_name}",

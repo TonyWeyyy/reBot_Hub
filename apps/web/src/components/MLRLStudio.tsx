@@ -24,6 +24,7 @@ import type {
   MLOpsSummary,
   RLSummary,
   ReBotClient,
+  TaughtPathMeta,
   TeleopDeviceItem,
   TeleopHardwareProbe,
   WorkerSpecItem,
@@ -78,6 +79,8 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
   const [teleopHw, setTeleopHw] = useState<TeleopHardwareProbe | null>(null);
   const [teachLocal, setTeachLocal] = useState<FreeTeachStatus | null>(null);
   const [teachTask, setTeachTask] = useState<string>("kinesthetic_pick_demo");
+  const [namedPaths, setNamedPaths] = useState<TaughtPathMeta[]>([]);
+  const [namedPathsDir, setNamedPathsDir] = useState<string>("");
   const [busy, setBusy] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
 
@@ -94,13 +97,14 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [m, r, w, t, hw, ft] = await Promise.all([
+      const [m, r, w, t, hw, ft, tp] = await Promise.all([
         client.getMLOpsSummary(),
         client.getRLSummary(),
         client.listWorkers(),
         client.listTeleopDevices(),
         client.probeTeleopHardware(),
         client.getTeachStatus(),
+        client.listTeachPaths().catch(() => ({ ok: false, paths_dir: "", paths: [] as TaughtPathMeta[] })),
       ]);
       setMlops(m);
       setRl(r);
@@ -108,6 +112,8 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
       setTeleopDevices(t.devices);
       setTeleopHw(hw.hardware);
       setTeachLocal(ft.free_teach);
+      setNamedPaths(tp.paths || []);
+      if (tp.paths_dir) setNamedPathsDir(tp.paths_dir);
       const withReport = r.checkpoints.find((c) => c.gauntlet_report);
       if (withReport?.gauntlet_report) {
         setActiveGauntlet((prev) => prev ?? withReport.gauntlet_report);
@@ -119,7 +125,7 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
 
   useEffect(() => {
     void refreshAll();
-  }, [refreshAll]);
+  }, [refreshAll, snapshot?.free_teach?.saved_paths_count, snapshot?.free_teach?.last_saved_path_name]);
 
   const runAction = async (tag: string, fn: () => Promise<void>) => {
     setBusy(tag);
@@ -138,11 +144,9 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
   const vram = rl?.vram ?? mlops?.vram;
   const freeTeach = snapshot?.free_teach ?? teachLocal;
   const isRealBackend = snapshot?.backend === "real";
-  const replayExecMode: ExecutionMode = isRealBackend
-    ? executionMode === "REAL_AUTO"
-      ? "REAL_AUTO"
-      : "REAL_STEP"
-    : "SIM_RUN";
+  const replayExecMode: ExecutionMode = isRealBackend ? executionMode ?? "REAL_DRY_RUN" : "SIM_RUN";
+  const runBlocked = isRealBackend && (!onConfirm || !["REAL_STEP", "REAL_AUTO"].includes(replayExecMode));
+  const interactiveBusy = Boolean(freeTeach?.state && freeTeach.state !== "idle" && !freeTeach.legacy_mode);
 
   return (
     <div className="rb-stack">
@@ -219,7 +223,9 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
             placeholder="任务名称 (如 pick_cup_teach)"
             disabled={Boolean(freeTeach?.active)}
           />
-          {!freeTeach?.active ? (
+          {interactiveBusy ? (
+            <span>交互式示教或回放中，请使用示教卡片操作。</span>
+          ) : !freeTeach?.active ? (
             <button
               className="rb-btn rb-btn-primary"
               disabled={Boolean(busy)}
@@ -309,7 +315,7 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
           </button>
           <button
             className="rb-btn rb-btn-ok"
-            disabled={Boolean(busy) || Boolean(freeTeach?.active)}
+            disabled={Boolean(busy) || Boolean(freeTeach?.active) || interactiveBusy || runBlocked}
             onClick={async () => {
               if (isRealBackend && onConfirm) {
                 const ok = await onConfirm({
@@ -341,6 +347,116 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
             <Play size={12} />
             {isRealBackend ? `1:1 实机复现 (${replayExecMode})` : "1:1 闭环执行复现"}
           </button>
+        </div>
+
+        <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+          <div className="rb-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+            <span className="rb-mono" style={{ fontSize: 11, opacity: 0.85 }}>
+              已命名示教路径 ({namedPaths.length}){namedPathsDir ? ` · ${namedPathsDir}` : ""}
+            </span>
+          </div>
+          {namedPaths.length === 0 ? (
+            <span className="rb-muted" style={{ fontSize: 11 }}>
+              暂无已命名示教路径（可在对话中说「开始拖动示教」，用 Space / G / Enter 录制并命名保存）。
+            </span>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {namedPaths.map((p) => (
+                <div
+                  key={p.name}
+                  className="rb-row"
+                  style={{
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 8px",
+                    borderRadius: 6,
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div className="rb-mono" style={{ fontSize: 11 }}>
+                    <strong>{p.name}</strong> · {p.frame_count} 帧 · {p.duration_s.toFixed(1)}s · 夹爪 {p.gripper_toggle_count} 次
+                  </div>
+                  <div className="rb-row" style={{ gap: 6 }}>
+                    <button
+                      className="rb-mini-btn"
+                      disabled={Boolean(busy)}
+                      onClick={() =>
+                        void runAction(`tp_dry_${p.name}`, async () => {
+                          const res = await client.replayTeachPath({
+                            name: p.name,
+                            execution_mode: "REAL_DRY_RUN",
+                            background: false,
+                          });
+                          setNotice(
+                            res.ok
+                              ? `已在 3D 数字孪生预演路径「${p.name}」（${res.waypoints_replayed ?? 0} 路点）。`
+                              : `预演失败: ${res.detail || res.error}`
+                          );
+                        })
+                      }
+                    >
+                      影子预演
+                    </button>
+                    <button
+                      className="rb-mini-btn"
+                      disabled={Boolean(busy) || interactiveBusy || runBlocked}
+                      title={runBlocked ? "当前仅允许影子预演" : ""}
+                      onClick={() => void runAction(`tp_run_${p.name}`, async () => {
+                          const plan = await client.previewTeachPath(p.name);
+                          if (!plan.ok || !plan.right_wall_ok || plan.path?.name !== p.name || !plan.revision) {
+                            setNotice(plan.detail || plan.right_wall_error || "路径预检失败，请刷新列表。");
+                            return;
+                          }
+                          if (isRealBackend && onConfirm) {
+                            const ok = await onConfirm({
+                              title: `真机回放示教路径：${p.name}`,
+                              badge: `48V REAL · ${replayExecMode}`,
+                              tone: "danger",
+                              description: `起点偏差 ${plan.start_delta_deg}°，右侧边界预检通过。将以 1x 速度回放。`,
+                              checklist: ["确认工作区净空", "运行中 Space 暂停 / Esc 中止 / F12 急停"],
+                              confirmLabel: "确认回放",
+                            });
+                            if (!ok) return;
+                          }
+                          const res = await client.replayTeachPath({
+                            name: p.name,
+                            execution_mode: replayExecMode,
+                            revision: plan.revision,
+                            background: true,
+                          });
+                          setNotice(
+                            res.ok
+                              ? `已启动回放「${p.name}」（${replayExecMode}）。`
+                              : `回放失败: ${res.detail || res.error}`
+                          );
+                        })}
+                    >
+                      回放
+                    </button>
+                    <button
+                      className="rb-mini-btn"
+                      disabled={Boolean(busy)}
+                      onClick={() =>
+                        void runAction(`tp_del_${p.name}`, async () => {
+                          if (!await onConfirm?.({
+                            title: "删除示教路径", tone: "danger", badge: "删除",
+                            description: `确认删除「${p.name}」？已同步的数据集将保留。`,
+                            confirmLabel: "确认删除",
+                          })) return;
+                          const deleted = await client.deleteTeachPath(p.name);
+                          if (!deleted.ok) throw new Error(deleted.error || "路径不存在");
+                          await refreshAll();
+                          setNotice(`已删除示教路径「${p.name}」。`);
+                        })
+                      }
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

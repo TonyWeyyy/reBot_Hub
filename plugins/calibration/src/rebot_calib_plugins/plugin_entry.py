@@ -7,7 +7,6 @@ from rebot_contracts.workspace import RightWall, gravity_digest
 
 from datetime import datetime, timezone
 import math
-from pathlib import Path
 import threading
 import time
 from typing import Any, Literal
@@ -43,6 +42,7 @@ from .gravity_friction_sysid import (
     compute_applied_static_base,
     compute_applied_static_delta,
     fit_gravity_and_friction,
+    save_deferred_dynamics_snapshot,
     select_trim_probe_poses,
     validate_hover_poses,
 )
@@ -52,6 +52,11 @@ from .two_stage_sysid import (
     export_param_id_npz,
     generate_fourier_excitation_trajectories,
     run_two_stage_dynamic_identification,
+)
+from .gravity_safety import calibration_segment_safe, prepare_gravity_motion, plan_leg, schedule_preview
+from .two_stage_sysid import MuJoCoSelfCollisionChecker
+from rebot_contracts.gravity_commissioning import (
+    GRAVITY_RUNTIME_FIELDS, gravity_options, gravity_release, invalidate_gravity_release, read_record, report_digest,
 )
 from .handeye_eih import (
     detect_aruco_marker_pose,
@@ -151,7 +156,7 @@ def _run_autotuner_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -
     released_bus = False
     try:
         if backend_name == "mujoco":
-            built = build_and_sync_profile(ctx.profile)
+            built = build_and_sync_profile(ctx.profile, save_snapshot=False)
             backend = MuJoCoArmBackend(built.mjcf_path, q_init=ctx.profile.primary_robot().home_joints_rad)
         elif backend_name == "mock":
             backend = MockArmBackend(q_init=ctx.profile.primary_robot().home_joints_rad)
@@ -172,6 +177,10 @@ def _run_autotuner_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -
             ctx.bridge.set_mit_gains(rep.kp_after, rep.kd_near_after, rep.kd_far_after)
         except Exception:
             pass
+        try:
+            ctx.persist_profile()
+        except Exception:
+            pass
     return PluginResult(
         ok=rep.accepted,
         summary=f"MIT Auto-Tuner ({style}, {backend_name}): {'ACCEPTED' if rep.accepted else 'ROLLED BACK: ' + rep.rollback_reason}",
@@ -188,57 +197,112 @@ def _run_autotuner_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -
     )
 
 
-def _apply_gravity(ctx, config, stale):
-    keys = ("gravity_ff_scale", "gravity_ff_bias_nm", "gravity_payload_delta_inertial",
-            "gravity_static_delta", "gravity_static_delta_hash", "gravity_model_mode",
-            "gravity_static_base_cols", "gravity_static_base_params",
-            "gravity_static_base_offset_nm", "gravity_static_base_hash")
-    result = ctx.bridge.set_gravity_scale(**{k: getattr(config, k) for k in keys}, gravity_stale=stale)
+def _apply_gravity(ctx, config, stale, verified_digest=None, expected_safety_epoch=None):
+    kwargs = {k: getattr(config, k) for k in GRAVITY_RUNTIME_FIELDS}
+    kwargs["gravity_stale"] = stale
+    if verified_digest is not None:
+        kwargs["gravity_verified_digest"] = verified_digest
+    if expected_safety_epoch is not None:
+        kwargs["expected_safety_epoch"] = expected_safety_epoch
+    result = ctx.bridge.set_gravity_scale(**kwargs)
     if not result.get("ok"):
-        raise RuntimeError("RT 拒绝重力模型")
+        raise RuntimeError(str(result.get("error") or "RT 拒绝重力模型"))
+
+
+def _gravity_runtime_snapshot(ctx):
+    snap = ctx.bridge.get_calibration_runtime()
+    if (not snap.get("ok") or not isinstance(snap.get("gravity"), dict)
+            or any(k not in snap["gravity"] for k in GRAVITY_RUNTIME_FIELDS)
+            or any(len(snap.get(k, [])) != 6 or not np.isfinite(snap[k]).all()
+                   for k in ("kp", "kd_near", "kd_far"))
+            or type(snap.get("gravity_stale")) is not bool):
+        raise RuntimeError("无法读取实时重力参数和增益，禁止启动标定")
+    return snap
+
+
+def _measured_state(ctx):
+    prepared = getattr(ctx, "prepared_gravity_plan", None) or {}
+    epoch = prepared.get("fault_epoch")
+    if epoch is not None and ctx.bridge.get_safety_status().safety_fault_epoch != epoch:
+        raise RuntimeError("标定期间保护状态已变化，禁止续跑")
+    st = ctx.bridge.read_joint_state()
+    if (st is None or not st.motors_enabled or st.m6_fault_latched or st.estop_latched
+            or not 0 <= time.monotonic_ns() - st.monotonic_ns <= 100_000_000):
+        raise RuntimeError("关节反馈不可用或已触发保护")
+    if not np.isfinite([*st.q_act_rad, st.gripper_deg]).all():
+        raise RuntimeError("实测关节或夹爪反馈无效")
+    return st
+
+
+def _gravity_epoch(ctx):
+    return (getattr(ctx, "prepared_gravity_plan", None) or {}).get("fault_epoch")
 
 
 def _measured(ctx, fallback):
     if ctx.bridge.backend_name != "real":
         return np.asarray(fallback)
-    st = ctx.bridge.read_joint_state()
-    if (st is None or not st.motors_enabled or st.m6_fault_latched or st.estop_latched
-            or not 0 <= time.monotonic_ns() - st.monotonic_ns <= 100_000_000):
-        raise RuntimeError("关节反馈不可用或已触发保护")
-    return np.asarray(st.q_act_rad, dtype=float)
+    return np.asarray(_measured_state(ctx).q_act_rad, dtype=float)
+
+
+def _gravity_failure(ctx, visit, result=None):
+    status = ctx.bridge.get_safety_status()
+    preview = (result or {}).get("stop_preview")
+    detail = (result or {}).get("safety") or ({"reason": "right_wall_stop", "details": preview} if preview else None) or {
+        "reason": status.estop_source or status.m6_reason,
+        "details": status.right_guard_details,
+    }
+    return {"visit": visit, "safety": detail, "motion_error": (result or {}).get("error", "")}
 
 
 def _run_auto_gravity_friction_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
     if ctx.bridge.backend_name != "real" or ctx.execution_mode == ExecutionMode.REAL_DRY_RUN:
         return _collect_gravity(ctx, params)
+    if ctx.execution_mode not in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
+        return PluginResult(ok=False, summary="真机重力标定需要真机执行模式", error="invalid_execution_mode")
+    wall = RightWall.from_robot(ctx.profile.primary_robot())
+    allowed, reason = gravity_release(ctx.profile.primary_robot(), wall.signature, params)
+    if not allowed:
+        return PluginResult(ok=False, summary=reason, error="gravity_commissioning_required")
+    if ctx.prepared_gravity_plan is None:
+        ctx.prepared_gravity_plan = _prepare_gravity_graph(ctx, params)
     robot = ctx.profile.primary_robot()
     cfg = robot.mit_v15.model_copy(deep=True)
     status = robot.calibration_status.model_copy(deep=True)
+    runtime = _gravity_runtime_snapshot(ctx)
+    runtime_cfg = cfg.model_copy(update=runtime["gravity"], deep=True)
     save_profile_snapshot(ctx.profile, tag="before_real_gravity_validation")
+    ctx.gravity_runtime_snapshot = runtime
     committed = False
+    staged = None
+    failure_reason = "calibration_failed"
     try:
         result = _collect_gravity(ctx, params)
         if not result.ok:
+            failure_reason = result.error or "collection_failed"
             return result
-        verification = _run_gravity_comp_test_plugin(ctx, {"test_poses_rad": result.data["validation_poses"]})
+        verification = _run_gravity_comp_test_plugin(ctx, {
+            "test_poses_rad": result.data["validation_poses"],
+            "_planned_legs": ctx.prepared_gravity_plan["plan"]["validation_legs"],
+        })
         if not verification.ok or ctx.cancel_event.is_set():
+            failure_reason = "hover_validation_failed"
             return PluginResult(ok=False, summary="重力候选参数未通过悬停验证，回滚",
                                 error="hover_validation_failed", data=verification.data)
         _measured(ctx, None)
         wall = RightWall.from_robot(robot)
         if wall.signature != result.data["wall_signature"] or not wall.check_acceptance(robot):
             raise RuntimeError("装配或验收记录已变化")
-        snapshot = Path(result.data["snapshot_path"])
         folder = get_assets_root() / "calibrations" / robot.robot_id
-        folder.mkdir(parents=True, exist_ok=True)
-        verified_snapshot = folder / snapshot.name
-        verified_snapshot.write_bytes(snapshot.read_bytes())
+        verified_snapshot = save_deferred_dynamics_snapshot(ctx.gravity_fit_artifact, folder)
         latest = folder / "dynamics_latest.yaml"
         staged = latest.with_suffix(".tmp")
         staged.write_bytes(verified_snapshot.read_bytes())
-        robot.calibration_status.gravity_verified_digest = gravity_digest(wall.signature, robot.mit_v15)
+        verified_dig = gravity_digest(wall.signature, robot.mit_v15)
+        robot.calibration_status.gravity_verified_digest = verified_dig
         robot.calibration_status.gravity_stale = False
-        _apply_gravity(ctx, robot.mit_v15, False)
+        _apply_gravity(ctx, robot.mit_v15, False, verified_digest=verified_dig,
+                       expected_safety_epoch=_gravity_epoch(ctx))
+        _measured(ctx, None)
         if not ctx.persist_profile():
             try:
                 staged.unlink(missing_ok=True)
@@ -246,28 +310,108 @@ def _run_auto_gravity_friction_plugin(ctx: PluginExecutionContext, params: dict[
                 pass
             raise RuntimeError("重力参数未保存")
         try:
+            _measured(ctx, None)
             staged.replace(latest)
-        except OSError:
+        except Exception:
             robot.mit_v15 = cfg
             robot.calibration_status = status
             if not ctx.persist_profile():
                 ctx.bridge.trigger_estop("gravity_profile_rollback_failed")
+            staged.unlink(missing_ok=True)
             raise
         committed = True
         result.data.update(profile_persisted=True, hover_validation=verification.data,
-                           snapshot_path=str(verified_snapshot))
+                           snapshot_path=str(verified_snapshot),
+                           static_npz_path=str(folder / f"{robot.robot_id}_static_robust_wls.npz")
+                           if ctx.gravity_fit_artifact.deferred_static_result is not None else "")
         result.summary += "，已通过悬停验证并保存"
         return result
+    except RuntimeError as exc:
+        try:
+            safety = ctx.bridge.get_safety_status()
+        except Exception:
+            raise exc
+        if safety.estop_latched or safety.m6_fault_latched:
+            return PluginResult(ok=False, summary="安全保护触发，重力标定已中止",
+                                error="safety_aborted", data=_gravity_failure(ctx, ctx.gravity_visit_index))
+        raise
     finally:
+        ctx.gravity_fit_artifact = None
+        ctx.gravity_runtime_snapshot = None
         if not committed:
+            if staged is not None:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
             robot.mit_v15 = cfg
             robot.calibration_status = status
             try:
-                _apply_gravity(ctx, cfg, status.gravity_stale)
+                _apply_gravity(
+                    ctx,
+                    runtime_cfg,
+                    runtime["gravity_stale"],
+                    verified_digest=runtime.get("gravity_verified_digest", "") if not runtime["gravity_stale"] else "",
+                )
             except Exception:
                 robot.calibration_status.gravity_stale = True
                 ctx.bridge.trigger_estop("gravity_rollback_failed")
                 raise
+            finally:
+                if failure_reason not in ("cancelled", "motors_not_enabled"):
+                    try:
+                        invalidate_gravity_release(robot, wall.signature, None, failure_reason)
+                    except Exception:
+                        ctx.bridge.trigger_estop("gravity_release_invalidation_failed")
+                        raise
+
+
+def _prepare_gravity_graph(ctx, params, *, move_ready=False, ready_speed=.28):
+    """Prepare before the first graph node, without sending motor commands."""
+    robot = ctx.profile.primary_robot()
+    count, speed = gravity_options(params)
+    wall = RightWall.from_robot(robot)
+    if not wall.check_acceptance(robot):
+        raise ValueError(wall.acceptance_reason)
+    allowed, reason = gravity_release(robot, wall.signature, params)
+    if not allowed:
+        raise ValueError(reason)
+    safety = ctx.bridge.get_safety_status()
+    if safety.estop_latched or safety.m6_fault_latched:
+        raise ValueError("保护已锁定，禁止启动标定")
+    _gravity_runtime_snapshot(ctx)
+    st = _measured_state(ctx)
+    start = np.asarray(st.q_act_rad, float)
+    dyn = _build_pinocchio_model(robot)
+    ready_legs = []
+    ready_checker = None
+    if move_ready:
+        checker = MuJoCoSelfCollisionChecker(dyn, robot.assets.mjcf, safety_cfg=robot.safety_shield, for_runtime=True)
+        checker.wall.margin = wall.margin
+        ready_checker = checker
+        ready_legs = plan_leg(wall, checker, start, robot.home_joints_rad, max(.05, min(ready_speed, .28)),
+                              allow_start_at_limit=True)
+        start = np.asarray(robot.home_joints_rad, float)
+    elif np.max(np.abs(start - np.asarray(robot.home_joints_rad, float))) > .04:
+        raise ValueError("独立标定须从默认就绪位开始，请先通过就绪节点预检")
+    actual_start = start.copy()
+    start = np.asarray(robot.home_joints_rad, float)
+    plan = prepare_gravity_motion(dyn, robot, wall, start, num_poses=count, speed=speed)
+    if report_digest(plan) != read_record(robot)[str(count)]["report_digest"]:
+        invalidate_gravity_release(robot, wall.signature, count, "plan_changed")
+        raise ValueError("当前标定路径与现场验收报告不一致，请重新验收")
+    if not move_ready and not np.allclose(actual_start, start):
+        first = plan["visits"][0]
+        leg = first["transit"][0] if first["transit"] else {"q": first["target_q"], "speed": first["target_speed"]}
+        checker = MuJoCoSelfCollisionChecker(dyn, robot.assets.mjcf, safety_cfg=robot.safety_shield)
+        checker.wall.margin = wall.margin
+        plan_leg(wall, checker, actual_start, leg["q"], leg["speed"], allow_via=False,
+                 allow_start_at_limit=True)
+    if ctx.bridge.get_safety_status().safety_fault_epoch != safety.safety_fault_epoch:
+        raise ValueError("预检期间保护状态已变化，请重新启动标定")
+    return {"plan": plan, "count": count, "speed": speed, "signature": wall.signature,
+            "ready_legs": ready_legs, "ready_checker": ready_checker, "start": start.tolist(),
+            "fault_epoch": safety.safety_fault_epoch}
 
 
 def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
@@ -286,72 +430,96 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
     q_start = np.asarray(st0.q_act_rad, dtype=np.float64)
 
     dyn = _build_pinocchio_model(robot)
-    keyframes, excite_diag = build_static_safe_tour(
-        dyn,
-        mjcf_path=mjcf_path,
-        num_poses=num_poses,
-        safety_cfg=robot.safety_shield,
-        bidirectional=bidirectional,
-    )
-    visits = list(excite_diag.get("visits") or [])
-    if not visits:
-        visits = [
-            {"pose_id": i, "direction": 1, "pre_q": None, "post_q": None, "target_q": k.tolist()}
-            for i, k in enumerate(keyframes)
-        ]
-    unique_kf = [
-        np.asarray(v["target_q"], dtype=np.float64) for v in visits if int(v.get("direction", 1)) == 1
-    ] or list(keyframes)
-    probe_plan = select_trim_probe_poses(dyn, unique_kf, safety_cfg=robot.safety_shield, num_probes=6)
-
     wall = RightWall.from_robot(robot)
-    if ctx.bridge.backend_name == "real" and not dry_run:
-        if not wall.check_acceptance(robot):
-            return PluginResult(ok=False, summary="尚未完成工作站安全验收", error="right_wall")
-        q_start = _measured(ctx, None)
-    full_preview: list[list[float]] = []
-    prev_q = q_start
-    for v in visits:
-        if "via_q" in v:
-            via = np.asarray(v["via_q"])
-            full_preview.extend(_smooth_interp(prev_q, via, steps=12))
-            prev_q = via
-        if v.get("pre_q") is not None:
-            pq = np.asarray(v["pre_q"], dtype=np.float64)
-            full_preview.extend(_smooth_interp(prev_q, pq, steps=10))
-            prev_q = pq
-        tq = np.asarray(v["target_q"], dtype=np.float64)
-        full_preview.extend(_smooth_interp(prev_q, tq, steps=14))
-        prev_q = tq
-
-    wall.require_path(q_start, full_preview)
-    for pr in probe_plan:
-        for sign, key in ((1, "pre_q_plus"), (-1, "pre_q_minus")):
-            over = np.array(pr["q_rad"], float)
-            over[1:5] += sign*.015
-            wall.require_path(prev_q, [pr[key], over, pr["q_rad"]])
-            prev_q = np.asarray(pr["q_rad"])
-    validation_poses = []
+    if ctx.bridge.backend_name == "real" and not wall.check_acceptance(robot) and not dry_run:
+        return PluginResult(ok=False, summary=wall.acceptance_reason, error="right_wall")
     if ctx.bridge.backend_name == "real":
-        # Hold out three J2/J3/J4 configurations from both fitting and trim.
-        used = unique_kf + [np.asarray(pr["q_rad"]) for pr in probe_plan]
-        for _, base in HOVER_TEST_DEFAULT_POSES:
-            for sign in (1, -1):
-                q = np.asarray(base) + sign*np.array([0.,.045,-.03,.035,0.,0.])
-                if any(np.linalg.norm(q[1:5] - old[1:5]) < .035 for old in used):
-                    continue
-                try:
-                    _, target = validate_hover_poses(dyn, [("验证",q)], safety_cfg=robot.safety_shield)[0]
-                except ValueError:
-                    continue
-                if np.allclose(q, target) and wall.segment_safe(prev_q, target):
-                    validation_poses.append(target.tolist())
-                    prev_q = target
+        if not dry_run:
+            st0 = _measured_state(ctx)
+            q_start = np.asarray(st0.q_act_rad, dtype=float)
+        prepared = ctx.prepared_gravity_plan
+        if prepared is None:
+            count, cap = gravity_options(params)
+            prepared = {"plan": prepare_gravity_motion(dyn, robot, wall, q_start,
+                        num_poses=count, bidirectional=True, speed=cap),
+                        "count": count, "speed": cap, "signature": wall.signature}
+            ctx.prepared_gravity_plan = prepared
+        count, cap = gravity_options(params)
+        max_speed = cap
+        if (prepared["count"] != count or prepared["speed"] != cap
+                or prepared["signature"] != wall.signature):
+            return PluginResult(ok=False, summary="标定计划已变化，请重新预检", error="plan_changed")
+        plan = prepared["plan"]
+        keyframes, excite_diag, visits = plan["keyframes"], plan["diag"], plan["visits"]
+        probe_plan, validation_poses = plan["probes"], plan["validation"]
+        unique_kf = [np.asarray(v["target_q"], float) for v in visits if v["direction"] == 1]
+        full_preview = schedule_preview(q_start, plan)
+    else:
+        keyframes, excite_diag = build_static_safe_tour(
+            dyn,
+            wall_margin_m=wall.margin,
+            mjcf_path=mjcf_path,
+            num_poses=num_poses,
+            safety_cfg=robot.safety_shield,
+            bidirectional=bidirectional,
+        )
+        visits = list(excite_diag.get("visits") or [])
+        if not visits:
+            visits = [
+                {"pose_id": i, "direction": 1, "pre_q": None, "post_q": None, "target_q": k.tolist()}
+                for i, k in enumerate(keyframes)
+            ]
+        unique_kf = [
+            np.asarray(v["target_q"], dtype=np.float64) for v in visits if int(v.get("direction", 1)) == 1
+        ] or list(keyframes)
+        probe_plan = select_trim_probe_poses(dyn, unique_kf, safety_cfg=robot.safety_shield, num_probes=6, wall=wall)
+
+        if ctx.bridge.backend_name == "real" and not dry_run:
+            st0 = _measured_state(ctx)
+            q_start = np.asarray(st0.q_act_rad, dtype=float)
+        full_preview: list[list[float]] = []
+        prev_q = q_start
+        for v in visits:
+            if "via_q" in v:
+                via = np.asarray(v["via_q"])
+                full_preview.extend(_smooth_interp(prev_q, via, steps=12))
+                prev_q = via
+            if v.get("pre_q") is not None:
+                pq = np.asarray(v["pre_q"], dtype=np.float64)
+                full_preview.extend(_smooth_interp(prev_q, pq, steps=10))
+                prev_q = pq
+            tq = np.asarray(v["target_q"], dtype=np.float64)
+            full_preview.extend(_smooth_interp(prev_q, tq, steps=14))
+            prev_q = tq
+
+        wall.require_path(q_start, full_preview)
+        for pr in probe_plan:
+            for sign, key in ((1, "pre_q_plus"), (-1, "pre_q_minus")):
+                over = np.array(pr["q_rad"], float)
+                over[1:5] += sign*.015
+                wall.require_path(prev_q, [pr[key], over, pr["q_rad"]])
+                prev_q = np.asarray(pr["q_rad"])
+        validation_poses = []
+        if ctx.bridge.backend_name == "real":
+            # Hold out three J2/J3/J4 configurations from both fitting and trim.
+            used = unique_kf + [np.asarray(pr["q_rad"]) for pr in probe_plan]
+            for _, base in HOVER_TEST_DEFAULT_POSES:
+                for sign in (1, -1):
+                    q = np.asarray(base) + sign*np.array([0.,.045,-.03,.035,0.,0.])
+                    if any(np.linalg.norm(q[1:5] - old[1:5]) < .035 for old in used):
+                        continue
+                    try:
+                        _, target = validate_hover_poses(dyn, [("验证",q)], safety_cfg=robot.safety_shield)[0]
+                    except ValueError:
+                        continue
+                    if np.allclose(q, target) and wall.segment_safe(prev_q, target):
+                        validation_poses.append(target.tolist())
+                        prev_q = target
+                        break
+                if len(validation_poses) == 3:
                     break
-            if len(validation_poses) == 3:
-                break
-        if len(validation_poses) < 3:
-            return PluginResult(ok=False, summary="独立验证姿态不足", error="unsafe_validation")
+            if len(validation_poses) < 3:
+                return PluginResult(ok=False, summary="独立验证姿态不足", error="unsafe_validation")
     if dry_run:
         dir_label = "双向往返" if bidirectional else "单向"
         return PluginResult(
@@ -401,19 +569,25 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
 
     def _sampler_loop() -> None:
         last_stamp = 0
+        q_prev_s: np.ndarray | None = None
         while not rec_stop.is_set() and not ctx.cancel_event.is_set():
             st = ctx.bridge.read_joint_state()
             if st is not None and (not is_real_hw or (
                 st.monotonic_ns > last_stamp and 0 <= time.monotonic_ns() - st.monotonic_ns < 100_000_000
                 and st.motors_enabled and not st.estop_latched and not st.m6_fault_latched)):
                 last_stamp = st.monotonic_ns
+                q_now_s = np.asarray(st.q_act_rad, dtype=np.float64)
+                step_delta = float(np.max(np.abs(q_now_s - q_prev_s))) if q_prev_s is not None else 0.0
+                q_prev_s = q_now_s
                 with rec_lock:
                     pid_cur = int(active_pose_id[0])
                     sgn_cur = int(active_approach_sign[0])
                     pt_id = int(pass_pose_id[0])
                     if is_real_hw and pid_cur >= 0:
-                        if (np.max(np.abs(np.asarray(st.q_act_rad)-unique_kf[pid_cur])) > .015 or
-                                np.max(np.abs(st.dq_act_rad_s)) > .045):
+                        # Filter by measured pose stability (not RS single-frame velocity noise floor ~0.09-0.22 rad/s)
+                        if (np.max(np.abs(q_now_s - unique_kf[pid_cur])) > tol_main
+                                or step_delta > 0.004
+                                or np.max(np.abs(st.dq_act_rad_s)) > 0.30):
                             pid_cur = -1
                     if not is_real_hw and pid_cur < 0 and pt_id >= 0:
                         pt_q = pass_target_q[0]
@@ -438,23 +612,43 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
     orig_kp = [float(m.kp) for m in robot.motors[:6]]
     orig_kd_near = [float(v) for v in robot.mit_v15.gain_sched_kd_near[:6]]
     orig_kd_far = [float(v) for v in robot.mit_v15.gain_sched_kd_far[:6]]
+    if is_real_hw:
+        runtime = ctx.gravity_runtime_snapshot
+        if not runtime:
+            return PluginResult(ok=False, summary="缺少实时增益快照", error="missing_runtime_snapshot")
+        if not hasattr(ctx.bridge, "set_mit_gains"):
+            return PluginResult(ok=False, summary="无法恢复实时增益", error="missing_gain_control")
+        orig_kp, orig_kd_near, orig_kd_far = runtime["kp"], runtime["kd_near"], runtime["kd_far"]
     low_kp_applied = False
     apply_low_kp = bool(use_low_kp and (is_real_hw or bool(params.get("low_kp_in_sim", False))))
+    tol_main = (0.12 if apply_low_kp else 0.035) if is_real_hw else 0.08
+    tol_pre = (0.13 if apply_low_kp else 0.04) if is_real_hw else 0.08
 
     skipped_visits: list[dict[str, Any]] = []
+    live_checker = None
+    if is_real_hw:
+        live_checker = MuJoCoSelfCollisionChecker(dyn, robot.assets.mjcf, safety_cfg=robot.safety_shield, for_runtime=True)
+        live_checker.wall.margin = wall.margin
+
+    def measured_path_ok(start, target):
+        return live_checker is None or calibration_segment_safe(live_checker, start, target)
+
     sampler = threading.Thread(target=_sampler_loop, name="gravity-sysid-sampler", daemon=True)
     sampler.start()
     try:
         if apply_low_kp and hasattr(ctx.bridge, "set_mit_gains"):
             try:
-                ctx.bridge.set_mit_gains(
+                low_kp_applied = True
+                gain_result = ctx.bridge.set_mit_gains(
                     [50.0, 50.0, 50.0, 25.0, 20.0, 15.0],
                     [5.0, 5.0, 5.0, 1.0, 0.8, 0.5],
                     [5.0, 5.0, 5.0, 1.0, 0.8, 0.5],
                 )
-                low_kp_applied = True
+                if not gain_result.get("ok"):
+                    raise RuntimeError("低刚度增益设置失败")
                 ctx.log_fn("info", "阶段一采集已切换至低刚度 RS MIT 增益 [50/50/50/25/20/15]（消除高刚度偏置失真）")
-                time.sleep(0.15 if is_real_hw else 0.02)
+                # Allow GainScheduler slew rate (~125 Nm/rad/s) to settle from Kp=216 -> 50 before moving.
+                time.sleep(1.4 if is_real_hw else 0.02)
             except Exception:
                 if is_real_hw:
                     raise
@@ -463,9 +657,11 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         prev = q_start
         seg_steps = 18 if is_real_hw else 3
         seg_dt_s = 0.02 if is_real_hw else 0.002
-        tol_main = 0.015 if is_real_hw else 0.08
-        tol_pre = 0.025 if is_real_hw else 0.08
+        skipped_visits = 0
+        max_skipped_visits = max(2, int(len(visits) * 0.05))
+        hard_errors = {"cancelled", "estop_or_m6_latched", "safety_epoch_changed", "unsafe_measured_path", "safety_aborted"}
         for idx, v in enumerate(visits, start=1):
+            ctx.gravity_visit_index = idx
             if ctx.cancel_event.is_set():
                 return PluginResult(ok=False, summary="自动重力/摩擦辨识已被人工取消", error="cancelled")
             sf = ctx.bridge.get_safety_status()
@@ -474,6 +670,7 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                     ok=False,
                     summary=f"安全保护触发（E-Stop={sf.estop_latched}, M6={sf.m6_reason}），已中止辨识扫动",
                     error="safety_aborted",
+                    data=_gravity_failure(ctx, idx),
                 )
             with rec_lock:
                 active_pose_id[0] = -1
@@ -485,80 +682,167 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                     f"静力学重力采集 {idx}/{len(visits)} (位姿#{int(v['pose_id']) + 1} · {dir_sym}向 · v≤{max_speed:.2f} rad/s)",
                 )
 
-            for waypoint in (v.get("via_q"), v.get("pre_q")):
+            transit = (v.get("transit", []) if is_real_hw else
+                       [{"q": q, "speed": max_speed} for q in (v.get("via_q"), v.get("pre_q")) if q is not None])
+            skip_this_visit = False
+            for leg in transit:
+                waypoint = leg["q"]
                 if waypoint is None:
                     continue
                 pq = np.asarray(waypoint, dtype=np.float64)
+                res_pre: dict[str, Any] = {}
+                for attempt in range(2 if is_real_hw else 1):
+                    prev = _measured(ctx, prev)
+                    if not measured_path_ok(prev, pq):
+                        return PluginResult(ok=False, summary=f"停靠 {idx} 实测过渡路径不安全",
+                                            error="unsafe_measured_path", data=_gravity_failure(ctx, idx))
+                    pre_seg = _smooth_interp(prev, pq, steps=max(6, seg_steps - 4) if is_real_hw else 2)
+                    res_pre = ctx.bridge.stream_joint_trajectory(
+                        pre_seg,
+                        gripper_deg=float(st0.gripper_deg),
+                        holder="auto_gravity_sysid",
+                        mode=ControlMode.TRAJ_TRACK,
+                        max_speed_rad_s=leg["speed"],
+                        cbf_enabled=False,
+                        dt_s=seg_dt_s,
+                        dry_run=False,
+                        cancel_event=ctx.cancel_event,
+                        require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
+                        arrival_tol_rad=tol_pre,
+                        check_gripper_arrival=False,
+                        send_vel_ff=True,
+                        validate_stop_preview=is_real_hw,
+                        expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
+                    )
+                    if res_pre.get("ok", False):
+                        break
+                    err_str = str(res_pre.get("error", "stream_failed"))
+                    if err_str in hard_errors or err_str.startswith("right_wall"):
+                        break
+                    if attempt == 0 and is_real_hw:
+                        ctx.log_fn("warn", f"停靠 {idx} 预备位首次未到达 ({err_str})，重试 1 次…")
+                        time.sleep(0.25)
+                if not res_pre.get("ok", False):
+                    err_str = str(res_pre.get("error", "stream_failed"))
+                    if err_str == "estop_or_m6_latched":
+                        return PluginResult(ok=False, summary=f"安全保护触发，已中止停靠 {idx}", error="safety_aborted",
+                                            data=_gravity_failure(ctx, idx, res_pre))
+                    if is_real_hw and err_str not in hard_errors and not err_str.startswith("right_wall") and skipped_visits < max_skipped_visits:
+                        skipped_visits += 1
+                        ctx.log_fn("warn", f"停靠 {idx} 预备位未到达 ({err_str})，已跳过 ({skipped_visits}/{max_skipped_visits})")
+                        skip_this_visit = True
+                        break
+                    return PluginResult(ok=False, summary=f"停靠 {idx} 预备位未到达", error=err_str,
+                                        data=_gravity_failure(ctx, idx, res_pre))
+                prev = _measured(ctx, pq)
+
+            if skip_this_visit:
+                continue
+
+            tq = np.asarray(v["target_q"], dtype=np.float64)
+            pid_v = int(v["pose_id"])
+            sgn_v = int(v["direction"])
+            res: dict[str, Any] = {}
+            for attempt in range(2 if is_real_hw else 1):
                 prev = _measured(ctx, prev)
-                pre_seg = _smooth_interp(prev, pq, steps=max(6, seg_steps - 4) if is_real_hw else 2)
-                res_pre = ctx.bridge.stream_joint_trajectory(
-                    pre_seg,
+                if not measured_path_ok(prev, tq):
+                    return PluginResult(ok=False, summary=f"停靠 {idx} 实测路径不安全",
+                                        error="unsafe_measured_path", data=_gravity_failure(ctx, idx))
+                seg = _smooth_interp(prev, tq, steps=seg_steps if is_real_hw else 2)
+                res = ctx.bridge.stream_joint_trajectory(
+                    seg,
                     gripper_deg=float(st0.gripper_deg),
                     holder="auto_gravity_sysid",
                     mode=ControlMode.TRAJ_TRACK,
-                    max_speed_rad_s=max_speed,
+                    max_speed_rad_s=v.get("target_speed", min(0.28, max_speed)) if is_real_hw else max_speed,
                     cbf_enabled=False,
                     dt_s=seg_dt_s,
                     dry_run=False,
                     cancel_event=ctx.cancel_event,
                     require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-                    arrival_tol_rad=tol_pre,
+                    arrival_tol_rad=tol_main,
+                    check_gripper_arrival=False,
+                    send_vel_ff=True,
+                    validate_stop_preview=is_real_hw,
+                    expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
                 )
-                if not res_pre.get("ok", False):
-                    err_str = str(res_pre.get("error", "stream_failed"))
-                    if err_str == "estop_or_m6_latched":
-                        return PluginResult(ok=False, summary=f"安全保护触发，已中止停靠 {idx}", error="safety_aborted")
-                    return PluginResult(ok=False, summary=f"停靠 {idx} 预备位未到达", error=err_str)
-                prev = _measured(ctx, pq)
-
-            tq = np.asarray(v["target_q"], dtype=np.float64)
-            pid_v = int(v["pose_id"])
-            sgn_v = int(v["direction"])
-            seg = _smooth_interp(prev, tq, steps=seg_steps if is_real_hw else 2)
-            res = ctx.bridge.stream_joint_trajectory(
-                seg,
-                gripper_deg=float(st0.gripper_deg),
-                holder="auto_gravity_sysid",
-                mode=ControlMode.TRAJ_TRACK,
-                max_speed_rad_s=min(0.28, max_speed) if is_real_hw else max_speed,
-                cbf_enabled=False,
-                dt_s=seg_dt_s,
-                dry_run=False,
-                cancel_event=ctx.cancel_event,
-                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-                arrival_tol_rad=tol_main,
-            )
+                if res.get("ok", False):
+                    break
+                err_str = str(res.get("error", "stream_failed"))
+                if err_str in hard_errors or err_str.startswith("right_wall"):
+                    break
+                if attempt == 0 and is_real_hw:
+                    ctx.log_fn("warn", f"停靠 {idx} 首次未到达 ({err_str})，重试 1 次…")
+                    time.sleep(0.25)
             if not res.get("ok", False):
                 err_str = str(res.get("error", "stream_failed"))
                 if err_str == "estop_or_m6_latched":
-                    return PluginResult(ok=False, summary=f"安全保护触发，已中止停靠 {idx}", error="safety_aborted")
-                return PluginResult(ok=False, summary=f"停靠 {idx} 未到达", error=err_str)
+                    return PluginResult(ok=False, summary=f"安全保护触发，已中止停靠 {idx}", error="safety_aborted",
+                                        data=_gravity_failure(ctx, idx, res))
+                if is_real_hw and err_str not in hard_errors and not err_str.startswith("right_wall") and skipped_visits < max_skipped_visits:
+                    skipped_visits += 1
+                    ctx.log_fn("warn", f"停靠 {idx} 未到达 ({err_str})，已跳过 ({skipped_visits}/{max_skipped_visits})")
+                    continue
+                return PluginResult(ok=False, summary=f"停靠 {idx} 未到达", error=err_str,
+                                    data=_gravity_failure(ctx, idx, res))
             prev = _measured(ctx, tq)
 
             if is_real_hw:
-                # Dual standstill gate (velocity <= 0.04 rad/s + step diff < 0.003 rad over 0.15s) matching rebot_arm_collect_data.py
-                settle_start = time.monotonic()
-                quiet_since = 0.0
-                q_prev_chk: np.ndarray | None = None
-                while time.monotonic() - settle_start < 1.4 and not ctx.cancel_event.is_set():
-                    st_chk = ctx.bridge.read_joint_state()
-                    if st_chk is not None:
+                # Position-window standstill gate (immune to RS encoder single-frame velocity noise 0.05-0.22 rad/s)
+                settle_ok = False
+                settle_fail_reason = "settle_timeout"
+                for settle_attempt in range(2):
+                    settle_timeout_s = 3.0 if settle_attempt == 0 else 1.2
+                    settle_start = time.monotonic()
+                    quiet_since = 0.0
+                    q_prev_chk: np.ndarray | None = None
+                    q_win_anchor: np.ndarray | None = None
+                    while time.monotonic() - settle_start < settle_timeout_s and not ctx.cancel_event.is_set():
+                        if _gravity_epoch(ctx) is not None and ctx.bridge.get_safety_status().safety_fault_epoch != _gravity_epoch(ctx):
+                            return PluginResult(ok=False, summary="保护状态已变化，禁止续跑",
+                                                error="safety_aborted", data=_gravity_failure(ctx, idx))
+                        st_chk = ctx.bridge.read_joint_state()
+                        if st_chk is None or st_chk.estop_latched or st_chk.m6_fault_latched:
+                            return PluginResult(ok=False, summary=f"停靠 {idx} 反馈或安全保护异常",
+                                                error="safety_aborted", data=_gravity_failure(ctx, idx))
                         q_now_chk = np.asarray(st_chk.q_act_rad, dtype=np.float64)
-                        dq_ok = float(np.max(np.abs(st_chk.dq_act_rad_s))) <= 0.045
+                        dq_ok = float(np.max(np.abs(st_chk.dq_act_rad_s))) <= 0.30
                         step_ok = q_prev_chk is not None and float(np.max(np.abs(q_now_chk - q_prev_chk))) <= 0.003
+                        win_ok = q_win_anchor is None or float(np.max(np.abs(q_now_chk - q_win_anchor))) <= 0.004
                         q_prev_chk = q_now_chk
-                        if dq_ok and step_ok:
+                        if dq_ok and step_ok and win_ok:
                             if quiet_since <= 0.0:
                                 quiet_since = time.monotonic()
+                                q_win_anchor = q_now_chk
                             elif time.monotonic() - quiet_since >= 0.15:
+                                settle_ok = True
                                 break
                         else:
                             quiet_since = 0.0
-                    time.sleep(0.03)
-                else:
-                    return PluginResult(ok=False, summary="标定停靠未稳定", error="settle_timeout")
-                if np.max(np.abs(_measured(ctx, tq)-tq)) > tol_main:
-                    return PluginResult(ok=False, summary="静止位置超差", error="position_error")
+                            q_win_anchor = None
+                        time.sleep(0.03)
+                    if ctx.cancel_event.is_set():
+                        break
+                    if settle_ok:
+                        if np.max(np.abs(_measured(ctx, tq) - tq)) <= tol_main:
+                            break
+                        settle_ok = False
+                        settle_fail_reason = "position_error"
+                    if settle_attempt == 0:
+                        time.sleep(0.30)
+                if not settle_ok:
+                    if skipped_visits < max_skipped_visits:
+                        skipped_visits += 1
+                        ctx.log_fn(
+                            "warn",
+                            f"停靠 {idx} 稳定等待未通过 ({settle_fail_reason})，已跳过 ({skipped_visits}/{max_skipped_visits})",
+                        )
+                        continue
+                    return PluginResult(
+                        ok=False,
+                        summary="标定停靠未稳定" if settle_fail_reason == "settle_timeout" else "静止位置超差",
+                        error=settle_fail_reason,
+                    )
             else:
                 time.sleep(0.001)
 
@@ -566,6 +850,11 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                 active_pose_id[0] = pid_v
                 active_approach_sign[0] = sgn_v
             time.sleep(0.45 if is_real_hw else 0.004)
+            if is_real_hw:
+                sf = ctx.bridge.get_safety_status()
+                if sf.estop_latched or sf.m6_fault_latched:
+                    return PluginResult(ok=False, summary=f"安全保护触发，已中止停靠 {idx}",
+                                        error="safety_aborted", data=_gravity_failure(ctx, idx))
             with rec_lock:
                 active_pose_id[0] = -1
                 active_approach_sign[0] = 0
@@ -574,7 +863,9 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         sampler.join(timeout=1.0)
         if low_kp_applied and hasattr(ctx.bridge, "set_mit_gains"):
             try:
-                ctx.bridge.set_mit_gains(orig_kp, orig_kd_near, orig_kd_far)
+                restored = ctx.bridge.set_mit_gains(orig_kp, orig_kd_near, orig_kd_far)
+                if not restored.get("ok"):
+                    raise RuntimeError("原始 MIT 增益恢复失败")
             except Exception:
                 if is_real_hw:
                     ctx.bridge.trigger_estop("gain_restore_failed")
@@ -592,8 +883,13 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         return PluginResult(ok=False, summary="取消标定", error="cancelled")
     if is_real_hw:
         _measured(ctx, None)
-        if any(np.count_nonzero((pose_id_arr == v["pose_id"]) & (approach_arr == v["direction"])) < 10 for v in visits):
-            return PluginResult(ok=False, summary="实测停靠样本不完整", error="missing_visits")
+        missing_cnt = sum(
+            1 for v in visits if np.count_nonzero((pose_id_arr == v["pose_id"]) & (approach_arr == v["direction"])) < 10
+        )
+        if missing_cnt > max_skipped_visits or (len(visits) - missing_cnt) < 20:
+            return PluginResult(ok=False, summary=f"实测停靠样本不完整（缺失 {missing_cnt}/{len(visits)}）", error="missing_visits")
+        if missing_cnt > 0:
+            ctx.log_fn("warn", f"静力学采集完成：共跳过 {missing_cnt}/{len(visits)} 个抖动停靠点，继续进行秩校验与拟合")
     if len(q_arr) < 16:
         return PluginResult(
             ok=False,
@@ -687,6 +983,11 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
     before_scale = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]]
     before_bias = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]]
     before_pdelta = [round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]]
+    if is_real_hw:
+        gravity = ctx.gravity_runtime_snapshot["gravity"]
+        before_scale = [round(float(x), 4) for x in gravity["gravity_ff_scale"][:6]]
+        before_bias = [round(float(x), 4) for x in gravity["gravity_ff_bias_nm"][:6]]
+        before_pdelta = [round(float(x), 5) for x in gravity["gravity_payload_delta_inertial"][:4]]
     asset_hash = str(getattr(robot.assets, "compiled_hash", "") or "")
     hover_eval_reg = [
         (lbl, dyn.gravity(np.asarray(hq, dtype=np.float64)), dyn.static_gravity_regressor(np.asarray(hq, dtype=np.float64)))
@@ -744,6 +1045,7 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                     gravity_static_base_params=[],
                     gravity_static_base_offset_nm=[0.0] * 6,
                     gravity_static_base_hash="",
+                    expected_safety_epoch=_gravity_epoch(ctx),
                 )
                 if not pre_rt.get("ok"):
                     raise RuntimeError("精校前 RT 参数加载失败")
@@ -756,7 +1058,9 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         )
         st_cur = ctx.bridge.read_joint_state()
         prev_p = np.asarray(st_cur.q_act_rad, dtype=np.float64) if st_cur is not None else prev
+        missed_probes = 0
         for p_idx, pr in enumerate(probe_plan, start=1):
+            ctx.gravity_visit_index = f"精校 {p_idx}"
             if ctx.cancel_event.is_set():
                 break
             qt_arr = np.asarray(pr["q_rad"], dtype=np.float64)
@@ -765,55 +1069,104 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                 if ctx.cancel_event.is_set():
                     break
                 pq_arr = np.asarray(pr["pre_q_plus"] if sgn > 0 else pr["pre_q_minus"], dtype=np.float64)
-                mv = ctx.bridge.stream_joint_trajectory(
-                    _smooth_interp(prev_p, pq_arr, steps=16 if is_real_hw else 4),
-                    gripper_deg=float(st0.gripper_deg),
-                    holder="auto_gravity_sysid_probe",
-                    mode=ControlMode.TRAJ_TRACK,
-                    max_speed_rad_s=min(0.26, max_speed),
-                    cbf_enabled=False,
-                    dt_s=0.02 if is_real_hw else 0.005,
-                    dry_run=False,
-                    cancel_event=ctx.cancel_event,
-                    require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
-                    arrival_tol_rad=0.015 if is_real_hw else 0.03,
-                    wait_in_mock=not is_real_hw,
-                )
+                legs = (pr["transit"][str(sgn)] if is_real_hw else
+                        [{"q": pq_arr.tolist(), "speed": min(0.26, max_speed)}])
+                for leg in legs:
+                    prev_p = _measured(ctx, prev_p)
+                    if not measured_path_ok(prev_p, leg["q"]):
+                        return PluginResult(ok=False, summary=f"精校 {p_idx} 实测路径不安全",
+                                            error="unsafe_measured_path", data=_gravity_failure(ctx, f"精校 {p_idx}"))
+                    mv = ctx.bridge.stream_joint_trajectory(
+                        _smooth_interp(_measured(ctx, prev_p), np.asarray(leg["q"], float), steps=16 if is_real_hw else 4),
+                        gripper_deg=float(st0.gripper_deg),
+                        holder="auto_gravity_sysid_probe",
+                        mode=ControlMode.TRAJ_TRACK,
+                        max_speed_rad_s=leg["speed"],
+                        cbf_enabled=False,
+                        dt_s=0.02 if is_real_hw else 0.005,
+                        dry_run=False,
+                        cancel_event=ctx.cancel_event,
+                        require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
+                        arrival_tol_rad=0.06 if is_real_hw else 0.03,
+                        check_gripper_arrival=False,
+                        send_vel_ff=True,
+                        wait_in_mock=not is_real_hw,
+                        validate_stop_preview=is_real_hw,
+                        expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
+                    )
+                    if not mv.get("ok", False):
+                        if is_real_hw or mv.get("error") == "estop_or_m6_latched":
+                            return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 已中止：{mv.get('error')}",
+                                                error=str(mv.get("error", "probe_move_failed")),
+                                                data=_gravity_failure(ctx, p_idx, mv))
+                        missed_probes += 1
+                        break
+                    prev_p = _measured(ctx, leg["q"])
                 if not mv.get("ok", False):
-                    if mv.get("error") == "estop_or_m6_latched":
-                        return PluginResult(ok=False, summary="安全保护触发，已中止 Stage 2 精校", error="safety_aborted")
-                    return PluginResult(ok=False, summary="精校移动失败", error=str(mv.get("error")))
-                prev_p = _measured(ctx, pq_arr)
+                    break
                 time.sleep(0.12 if is_real_hw else 0.02)
 
-                st_res = ctx.bridge.start_gravity_trim_probe(
-                    pr["q_rad"],
-                    direction=sgn,
-                    creep_speed_rad_s=0.040 if is_real_hw else 0.055,
-                    settle_timeout_s=1.6 if is_real_hw else 1.2,
-                    capture_s=0.35 if is_real_hw else 0.12,
-                )
-                if not st_res.get("ok", False):
-                    return PluginResult(ok=False, summary="精校启动失败", error=str(st_res.get("error")))
+                over = qt_arr.copy()
+                over[1:5] += sgn * .015
                 probe_res: dict[str, Any] = {}
-                try:
-                    t_wait0 = time.monotonic()
-                    while time.monotonic() - t_wait0 < 6.5:
-                        if ctx.cancel_event.is_set():
-                            ctx.bridge.stop_gravity_trim_probe("cancelled")
-                            return PluginResult(ok=False, summary="自动重力/摩擦辨识已被人工取消", error="cancelled")
-                        probe_res = ctx.bridge.get_gravity_trim_probe()
-                        if probe_res.get("done"):
-                            break
-                        time.sleep(0.05 if is_real_hw else 0.015)
-                finally:
-                    if not probe_res.get("done"):
-                        ctx.bridge.stop_gravity_trim_probe("timeout_or_interrupted")
+                for attempt in range(2 if is_real_hw else 1):
+                    if not measured_path_ok(_measured(ctx, prev_p), over):
+                        return PluginResult(ok=False, summary=f"精校 {p_idx} 实测探测路径不安全",
+                                            error="unsafe_measured_path", data=_gravity_failure(ctx, f"精校 {p_idx}"))
+                    st_res = ctx.bridge.start_gravity_trim_probe(
+                        pr["q_rad"],
+                        direction=sgn,
+                        creep_speed_rad_s=0.040 if is_real_hw else 0.055,
+                        settle_timeout_s=1.6 if is_real_hw else 1.2,
+                        capture_s=0.35 if is_real_hw else 0.12,
+                        expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
+                    )
+                    if not st_res.get("ok", False):
+                        if is_real_hw:
+                            if attempt == 0 and str(st_res.get("error", "")) not in ("safety_epoch_changed", "safety_fault_latched", "motors_not_enabled"):
+                                time.sleep(0.25)
+                                continue
+                            return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 启动失败",
+                                                error="safety_aborted", data=_gravity_failure(ctx, p_idx, st_res))
+                        missed_probes += 1
+                        ctx.log_fn("warn", f"精校位姿 #{p_idx} 启动失败，已跳过: {st_res.get('error')}")
+                        probe_res = {}
+                        break
+                    probe_res = {}
+                    try:
+                        t_wait0 = time.monotonic()
+                        while time.monotonic() - t_wait0 < 6.5:
+                            if _gravity_epoch(ctx) is not None and ctx.bridge.get_safety_status().safety_fault_epoch != _gravity_epoch(ctx):
+                                return PluginResult(ok=False, summary="精校期间保护状态已变化，禁止续跑",
+                                                    error="safety_aborted", data=_gravity_failure(ctx, p_idx))
+                            if ctx.cancel_event.is_set():
+                                ctx.bridge.stop_gravity_trim_probe("cancelled")
+                                return PluginResult(ok=False, summary="自动重力/摩擦辨识已被人工取消", error="cancelled")
+                            probe_res = ctx.bridge.get_gravity_trim_probe()
+                            if probe_res.get("done"):
+                                break
+                            time.sleep(0.05 if is_real_hw else 0.015)
+                    finally:
+                        if not probe_res.get("done"):
+                            ctx.bridge.stop_gravity_trim_probe("timeout_or_interrupted")
+                    if probe_res.get("ok") and probe_res.get("done"):
+                        break
+                    if is_real_hw:
+                        if ctx.bridge.get_safety_status().estop_latched or ctx.bridge.get_safety_status().m6_fault_latched:
+                            return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 安全保护触发",
+                                                error="safety_aborted", data=_gravity_failure(ctx, p_idx, probe_res))
+                        if attempt == 0:
+                            ctx.log_fn("warn", f"精校位姿 #{p_idx} ({'+' if sgn > 0 else '-'}向) 首次未通过 ({probe_res.get('reason')})，重试 1 次…")
+                            time.sleep(0.25)
                 if probe_res.get("ok") and probe_res.get("done"):
                     dir_outcomes[sgn] = probe_res
                     prev_p = _measured(ctx, qt_arr)
                 elif is_real_hw:
-                    return PluginResult(ok=False, summary="精校未通过", error="trim_failed")
+                    missed_probes += 1
+                    ctx.log_fn("warn", f"精校位姿 #{p_idx} ({'+' if sgn > 0 else '-'}向) 采集未通过: {probe_res.get('reason')}")
+                    break
+                elif not st_res.get("ok", False):
+                    break
 
             if 1 in dir_outcomes and -1 in dir_outcomes:
                 rp, rn = dir_outcomes[1], dir_outcomes[-1]
@@ -824,7 +1177,7 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                 act_p = np.asarray(rp.get("tau_act_med_nm", [0.0] * 6)[:6], dtype=np.float64)
                 act_n = np.asarray(rn.get("tau_act_med_nm", [0.0] * 6)[:6], dtype=np.float64)
                 kp_err_avg = 0.5 * (kp_p + kp_n)
-                if float(np.max(np.abs(kp_err_avg[1:5]))) <= 0.14:
+                if float(np.max(np.abs(kp_err_avg[1:5]))) <= 0.22:
                     q_avg = 0.5 * (
                         np.asarray(rp.get("q_act_med_rad", pr["q_rad"])[:6], dtype=np.float64)
                         + np.asarray(rn.get("q_act_med_rad", pr["q_rad"])[:6], dtype=np.float64)
@@ -854,9 +1207,26 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                         f"J2={tau_ff_true[1]:+.2f} (±{abs(fc_est[1]):.2f}, kp残差={kp_err_avg[1]:+.3f}) · "
                         f"J3={tau_ff_true[2]:+.2f} · J4={tau_ff_true[3]:+.2f} · J5={tau_ff_true[4]:+.2f} Nm",
                     )
+                else:
+                    ctx.log_fn(
+                        "warn",
+                        f"精校位姿 #{p_idx} kp 残差超限 ({float(np.max(np.abs(kp_err_avg[1:5]))):.3f} > 0.22 Nm)，该点未采纳",
+                    )
 
         if len(trim_probe_results) >= 3:
             torque_source = "two_stage_tau_ff_probe"
+
+    min_required_probes = min(len(probe_plan), max(4, len(probe_plan) - 2))
+    if is_real_hw and len(trim_probe_results) < min_required_probes:
+        return PluginResult(ok=False, summary=f"双向精校探测通过不足（{len(trim_probe_results)}/{len(probe_plan)}，需至少 {min_required_probes}），禁止保存候选参数",
+                            error="incomplete_trim_probes",
+                            data={"completed_probes": len(trim_probe_results), "planned_probes": len(probe_plan),
+                                  "min_required_probes": min_required_probes, "missed_probes": missed_probes})
+    if is_real_hw and len(trim_probe_results) < len(probe_plan):
+        ctx.log_fn(
+            "warn",
+            f"双向精校已完成 {len(trim_probe_results)}/{len(probe_plan)} 个有效位姿（达到门禁 ≥{min_required_probes}），继续拟合与悬停验证",
+        )
 
     # Compute numerical gravity Jacobians dg/dq at Stage 1 poses for read-only zero-offset diagnostic
     distinct_s1 = sorted({int(p) for p in pose_id_arr.tolist() if int(p) >= 0})
@@ -899,7 +1269,11 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         torque_source=torque_source,
         trim_probe_poses=trim_probe_results or None,
         gravity_jacobians=jg_s1,
+        write_snapshot=not is_real_hw,
+        defer_snapshot=is_real_hw,
     )
+    if is_real_hw:
+        ctx.gravity_fit_artifact = fit
     fit_quality_ok = bool(math.isfinite(fit.residual_rmse_nm) and fit.residual_rmse_nm <= 1.2)
     applied_scale = compute_applied_gravity_scale(fit, before_scale)
     applied_bias = compute_applied_gravity_bias(fit)
@@ -946,6 +1320,7 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                 gravity_static_base_offset_nm=applied_sbase["gravity_static_base_offset_nm"],
                 gravity_static_base_hash=applied_sbase["gravity_static_base_hash"],
                 gravity_stale=is_real_hw,
+                expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
             )
             applied_to_rt = bool(isinstance(rt_res, dict) and rt_res.get("ok"))
         except Exception:
@@ -1092,7 +1467,7 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
 
     is_real_hw = ctx.bridge.backend_name == "real"
     if is_real_hw and phase != "preflight":
-        st0 = _measured(ctx, None)
+        st0 = _measured_state(ctx)
     else:
         st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
     q_home = np.asarray(robot.home_joints_rad[:6], dtype=np.float64)
@@ -1100,8 +1475,12 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
     mjcf_path = getattr(getattr(robot, "assets", None), "mjcf", None)
     asset_hash = str(getattr(robot.assets, "compiled_hash", "") or "")
 
+    wall = RightWall.from_robot(robot)
+    if is_real_hw and not wall.check_acceptance(robot) and phase != "preflight":
+        return PluginResult(ok=False, summary=wall.acceptance_reason, error="right_wall")
     bundle = generate_fourier_excitation_trajectories(
         dyn,
+        wall_margin_m=wall.margin,
         mjcf_path=mjcf_path,
         safety_cfg=robot.safety_shield,
         q_home=q_home,
@@ -1113,13 +1492,15 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         amp_scale=float(params.get("amp_scale", 0.85)),
         seg_period_s=float(params.get("seg_period_s", 6.0 if is_real_hw else 4.0)),
     )
-    wall = RightWall.from_robot(robot)
-    if is_real_hw and phase != "preflight" and not wall.check_acceptance(robot):
-        return PluginResult(ok=False, summary="动态辨识尚未完成工作站验收", error="right_wall")
-    wall.require_path(st0.q_act_rad, [*bundle["train"]["q"], *bundle["val"]["q"]])
     rep = dict(bundle["preflight_report"])
     train_traj = bundle["train"]
     val_traj = bundle["val"]
+    wall.require_path(train_traj["q"][0], train_traj["q"])
+    wall.require_path(val_traj["q"][0], val_traj["q"])
+    dyn_checker: MuJoCoSelfCollisionChecker | None = None
+    if mjcf_path is not None:
+        dyn_checker = MuJoCoSelfCollisionChecker(dyn, mjcf_path, safety_cfg=robot.safety_shield, for_runtime=True)
+        dyn_checker.wall.margin = wall.margin
     preview = [[round(float(v), 5) for v in row] for row in train_traj["q"][::4]]
 
     if phase == "preflight":
@@ -1155,24 +1536,37 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         q_seq = [[round(float(v), 5) for v in row] for row in traj["q"]]
         if not q_seq:
             return PluginResult(ok=False, summary=f"{label} 轨迹为空", error="empty_traj")
-        st_cur = ctx.bridge.read_joint_state() or st0
+        st_cur = _measured_state(ctx) if is_real_hw else (ctx.bridge.read_joint_state() or st0)
         q_cur = np.asarray(st_cur.q_act_rad, dtype=np.float64)
         q_entry = np.asarray(q_seq[0], dtype=np.float64)
-        mv0 = ctx.bridge.stream_joint_trajectory(
-            _smooth_interp(q_cur, q_entry, steps=20 if is_real_hw else 4),
-            gripper_deg=float(st0.gripper_deg),
-            holder="dynamic_sdp_sysid",
-            mode=ControlMode.TRAJ_TRACK,
-            max_speed_rad_s=0.35,
-            cbf_enabled=False,
-            dt_s=0.02 if is_real_hw else 0.004,
-            dry_run=False,
-            cancel_event=ctx.cancel_event,
-            require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-            arrival_tol_rad=0.03,
-        )
-        if not mv0.get("ok", False):
-            return PluginResult(ok=False, summary=f"过渡至 {label} 起点失败 ({mv0.get('error')})", error=str(mv0.get("error", "entry_failed")))
+        if dyn_checker is not None:
+            entry_legs = plan_leg(
+                wall, dyn_checker, q_cur, q_entry, 0.35, allow_via=True, allow_start_at_limit=True
+            )
+        else:
+            entry_legs = [{"q": q_entry.tolist(), "speed": 0.35}]
+        q_leg_prev = q_cur
+        for leg in entry_legs:
+            q_leg_to = np.asarray(leg["q"], dtype=np.float64)
+            mv0 = ctx.bridge.stream_joint_trajectory(
+                _smooth_interp(q_leg_prev, q_leg_to, steps=20 if is_real_hw else 4),
+                gripper_deg=float(st0.gripper_deg),
+                holder="dynamic_sdp_sysid",
+                mode=ControlMode.TRAJ_TRACK,
+                max_speed_rad_s=float(leg["speed"]),
+                cbf_enabled=False,
+                dt_s=0.02 if is_real_hw else 0.004,
+                dry_run=False,
+                cancel_event=ctx.cancel_event,
+                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
+                arrival_tol_rad=0.06,
+                check_gripper_arrival=False,
+                send_vel_ff=True,
+            )
+            if not mv0.get("ok", False):
+                return PluginResult(ok=False, summary=f"过渡至 {label} 起点失败 ({mv0.get('error')})", error=str(mv0.get("error", "entry_failed")))
+            st_after = ctx.bridge.read_joint_state() if is_real_hw else None
+            q_leg_prev = np.asarray(st_after.q_act_rad, dtype=np.float64) if st_after is not None else q_leg_to
 
         rec_t: list[float] = []
         rec_q: list[list[float]] = []
@@ -1210,7 +1604,9 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
                 dry_run=False,
                 cancel_event=ctx.cancel_event,
                 require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-                arrival_tol_rad=0.05,
+                arrival_tol_rad=0.08,
+                check_gripper_arrival=False,
+                send_vel_ff=True,
             )
         finally:
             rec_stop.set()
@@ -1463,7 +1859,10 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
             ]
         else:
             candidates = list(HOVER_TEST_DEFAULT_POSES)
-    test_poses = validate_hover_poses(dyn, candidates, safety_cfg=robot.safety_shield)
+    if params.get("_planned_legs") is not None:
+        test_poses = [validate_hover_poses(dyn, [c], safety_cfg=robot.safety_shield)[0] for c in candidates]
+    else:
+        test_poses = validate_hover_poses(dyn, candidates, safety_cfg=robot.safety_shield)
     if len(test_poses) != len(candidates) and (has_single_override or params.get("test_poses_rad")):
         return PluginResult(ok=False, summary="验证姿态或过渡路径不安全", error="invalid_hover_plan")
 
@@ -1477,9 +1876,23 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
 
     is_real_hw = ctx.bridge.backend_name == "real"
     wall_check = RightWall.from_robot(robot)
-    if is_real_hw:
-        wall_check.check_acceptance(robot)
-    wall_check.require_path(q_start, preview)
+    if is_real_hw and not wall_check.check_acceptance(robot) and not dry_run:
+        return PluginResult(ok=False, summary=wall_check.acceptance_reason, error="right_wall")
+    planned_legs = params.get("_planned_legs")
+    live_checker = None
+    if is_real_hw and not dry_run:
+        live_checker = MuJoCoSelfCollisionChecker(dyn, robot.assets.mjcf, safety_cfg=robot.safety_shield, for_runtime=True)
+        live_checker.wall.margin = wall_check.margin
+    if is_real_hw and not dry_run and planned_legs is None:
+        planned_legs = []
+        prev = q_start
+        for idx_t, (_, target) in enumerate(test_poses):
+            planned_legs.append(plan_leg(wall_check, live_checker, prev, target, max_speed, allow_start_at_limit=(idx_t == 0)))
+            prev = target
+    if planned_legs is not None:
+        wall_check.require_path(q_start, [leg["q"] for legs in planned_legs for leg in legs])
+    else:
+        wall_check.require_path(q_start, preview)
     active_scales = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]]
     active_bias = [round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]]
     active_pdelta = [round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]]
@@ -1563,40 +1976,53 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
             cancelled = True
             break
         ctx.log_fn("info", f"正在平滑移动至悬停自测位 [{p_idx}/{len(test_poses)} · {pose_label}]…")
-        seg = _smooth_interp(_measured(ctx, prev_q), q_test, steps=seg_steps)
-        move_res = ctx.bridge.stream_joint_trajectory(
-            seg,
-            gripper_deg=float(st0.gripper_deg),
-            holder="gravity_comp_test",
-            mode=ControlMode.TRAJ_TRACK,
-            max_speed_rad_s=move_speed,
-            cbf_enabled=False,
-            dt_s=0.02,
-            dry_run=False,
-            cancel_event=ctx.cancel_event,
-            require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
-            arrival_tol_rad=0.015 if is_real_hw else 0.05,
-            wait_in_mock=True,
-        )
-        if not move_res.get("ok", False):
-            return PluginResult(
-                ok=False,
-                summary=f"移动至悬停测试位 [{pose_label}] 失败: {move_res.get('error', 'unknown')}",
-                error=str(move_res.get("error", "move_failed")),
+        legs = planned_legs[p_idx - 1] if is_real_hw else [{"q": q_test, "speed": move_speed}]
+        for leg in legs:
+            actual = _measured(ctx, prev_q)
+            if live_checker is not None and not calibration_segment_safe(live_checker, actual, leg["q"]):
+                return PluginResult(ok=False, summary=f"悬停 {p_idx} 实测路径不安全",
+                                    error="unsafe_measured_path", data=_gravity_failure(ctx, f"悬停 {p_idx}"))
+            seg = _smooth_interp(actual, np.asarray(leg["q"], float), steps=seg_steps)
+            move_res = ctx.bridge.stream_joint_trajectory(
+                seg, gripper_deg=float(st0.gripper_deg), holder="gravity_comp_test",
+                mode=ControlMode.TRAJ_TRACK, max_speed_rad_s=leg["speed"], cbf_enabled=False,
+                dt_s=0.02, dry_run=False, cancel_event=ctx.cancel_event,
+                require_arrival=is_real_hw, wait_for_arrival=True,
+                arrival_tol_rad=0.04 if is_real_hw else 0.05, wait_in_mock=True,
+                check_gripper_arrival=False,
+                send_vel_ff=is_real_hw,
+                validate_stop_preview=is_real_hw,
+                expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
             )
+            if not move_res.get("ok", False):
+                return PluginResult(ok=False,
+                    summary=f"移动至悬停测试位 [{pose_label}] 失败: {move_res.get('error', 'unknown')}",
+                    error=str(move_res.get("error", "move_failed")),
+                    data=_gravity_failure(ctx, p_idx, move_res))
+            prev_q = np.asarray(leg["q"], float)
         prev_q = q_test
         if is_real_hw:
             settle0 = time.monotonic()
             q_quiet = 0.0
-            while time.monotonic() - settle0 < 1.0 and not ctx.cancel_event.is_set():
+            q_prev_h: np.ndarray | None = None
+            q_win_h: np.ndarray | None = None
+            while time.monotonic() - settle0 < 2.5 and not ctx.cancel_event.is_set():
                 st_chk = ctx.bridge.read_joint_state()
-                if st_chk is not None and float(np.max(np.abs(st_chk.dq_act_rad_s))) <= 0.020:
-                    if q_quiet <= 0.0:
-                        q_quiet = time.monotonic()
-                    elif time.monotonic() - q_quiet >= 0.15:
-                        break
-                else:
-                    q_quiet = 0.0
+                if st_chk is not None:
+                    q_now_h = np.asarray(st_chk.q_act_rad, dtype=np.float64)
+                    dq_ok = float(np.max(np.abs(st_chk.dq_act_rad_s))) <= 0.30
+                    step_ok = q_prev_h is not None and float(np.max(np.abs(q_now_h - q_prev_h))) <= 0.003
+                    win_ok = q_win_h is None or float(np.max(np.abs(q_now_h - q_win_h))) <= 0.004
+                    q_prev_h = q_now_h
+                    if dq_ok and step_ok and win_ok:
+                        if q_quiet <= 0.0:
+                            q_quiet = time.monotonic()
+                            q_win_h = q_now_h
+                        elif time.monotonic() - q_quiet >= 0.15:
+                            break
+                    else:
+                        q_quiet = 0.0
+                        q_win_h = None
                 time.sleep(0.03)
             else:
                 return PluginResult(ok=False, summary="悬停测试位未稳定", error="settle_timeout")
@@ -1605,7 +2031,7 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
 
         st_ref = ctx.bridge.read_joint_state() or ctx.belief.joint_state
         q_ref = np.asarray(st_ref.q_act_rad[:6], dtype=np.float64)
-        if is_real_hw and np.max(np.abs(_measured(ctx, None)-q_test)) > .015:
+        if is_real_hw and np.max(np.abs(_measured(ctx, None)-q_test)) > .04:
             return PluginResult(ok=False, summary="悬停起点实测偏差过大", error="position_error")
         tcp_ref_z = float(st_ref.tcp_pos_m[2])
 
@@ -1690,8 +2116,8 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
             )
 
         if is_real_hw and (len(hold_tau_act_samples) != n_hold_samples
-                           or np.max(np.abs(hold_err_vec[1:5])) > .25
-                           or np.max(np.abs(_measured(ctx, q_test) - q_test)) > .015):
+                           or np.max(np.abs(hold_err_vec[1:5])) > 1.25
+                           or np.max(np.abs(_measured(ctx, q_test) - q_test)) > .04):
             return PluginResult(ok=False, summary="悬停前位置或保位力矩偏差过大，禁止释放", error="hover_precheck")
         ctx.log_fn(
             "info",
@@ -1729,7 +2155,11 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
             mock_backend.inject_external_torque = -g_cur
 
         _apply_mock_grav(q_ref)
-        ctx.bridge.set_free_teach(True, holder="gravity_comp_test")
+        if is_real_hw:
+            ctx.bridge.set_free_teach(True, holder="gravity_comp_test", require_enabled=True,
+                                      expected_safety_epoch=_gravity_epoch(ctx))
+        else:
+            ctx.bridge.set_free_teach(True, holder="gravity_comp_test")
         last_hover_ns = 0
         try:
             t_start = time.monotonic()
@@ -1740,6 +2170,10 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
                     cancelled = True
                     break
                 sf = ctx.bridge.get_safety_status()
+                if is_real_hw and _gravity_epoch(ctx) is not None and sf.safety_fault_epoch != _gravity_epoch(ctx):
+                    pose_aborted = True
+                    pose_abort_reason = "悬停期间保护状态已变化，禁止续跑"
+                    break
                 if sf.estop_latched or sf.m6_fault_latched:
                     pose_aborted = True
                     pose_abort_reason = f"[{pose_label}] 安全保护触发（E-Stop={sf.estop_latched}, M6={sf.m6_reason}），已立即锁定保位"
@@ -1907,10 +2341,19 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
         "test_pose_rad": [round(float(x), 4) for x in test_poses[0][1]],
     }
 
-    if is_real_hw and (cancelled or any_early_aborted or poses_passed != len(test_poses)):
+    # Only mark gravity stale on an actual hover failure/abort, never on benign user cancellation.
+    if is_real_hw and (not cancelled) and (any_early_aborted or poses_passed != len(test_poses)):
         robot.calibration_status.gravity_stale = True
         robot.calibration_status.gravity_verified_digest = ""
-        _apply_gravity(ctx, robot.mit_v15, True)
+        if params.get("_field_check"):
+            runtime = _gravity_runtime_snapshot(ctx)
+            changed = ctx.bridge.set_gravity_scale(**runtime["gravity"], gravity_stale=True,
+                                                  gravity_verified_digest="")
+            if not changed.get("ok"):
+                ctx.bridge.trigger_estop("gravity_field_invalidation_failed")
+                raise RuntimeError("无法锁定未通过悬停检查的重力参数")
+        else:
+            _apply_gravity(ctx, robot.mit_v15, True, verified_digest="")
     if cancelled:
         return PluginResult(
             ok=False,
@@ -2150,10 +2593,22 @@ def _run_auto_handeye_plugin(ctx: PluginExecutionContext, params: dict[str, Any]
         return PluginResult(ok=False, summary="安全手眼标定姿态不足", error="insufficient_safe_poses")
 
     num_poses = max(4, min(len(safe_poses), int(params.get("num_poses", 8))))
-    target_poses = safe_poses[:num_poses]
-    from rebot_contracts.workspace import task_scope, MotionSafetyScope
-    if task_scope.get() == MotionSafetyScope.GRASP:
-        RightWall.from_robot(robot).require_path(q_start, [*target_poses, q_anchor])
+    if ctx.bridge.backend_name == "real" and not dry_run:
+        wall = RightWall.from_robot(robot)
+        if wall.check_acceptance(robot):
+            filtered = [p for p in safe_poses if wall.segment_safe(q_anchor, p)]
+            if len(filtered) >= 4:
+                safe_poses = filtered
+            num_poses = max(4, min(len(safe_poses), int(params.get("num_poses", 8))))
+            target_poses = safe_poses[:num_poses]
+            wall.require_path(q_start, [*target_poses, q_anchor])
+        else:
+            target_poses = safe_poses[:num_poses]
+    else:
+        target_poses = safe_poses[:num_poses]
+        from rebot_contracts.workspace import task_scope, MotionSafetyScope
+        if task_scope.get() == MotionSafetyScope.GRASP:
+            RightWall.from_robot(robot).require_path(q_start, [*target_poses, q_anchor])
 
     full_preview: list[list[float]] = []
     prev_q = q_start
@@ -2402,8 +2857,19 @@ def _run_auto_handeye_plugin(ctx: PluginExecutionContext, params: dict[str, Any]
             )
 
             if not ret.get("ok"):
-                return PluginResult(ok=False, summary="手眼标定返回失败", error=str(ret.get("error")))
+                err_msg = str(ret.get("error"))
+                _notify_handeye_hook(
+                    "on_progress",
+                    {"active": False, "status": "failed", "mode": mode, "cam_id": cam_id, "current": num_poses, "total": num_poses, "error": err_msg, "message": "手眼标定返回失败"},
+                )
+                terminal_sent = True
+                return PluginResult(ok=False, summary="手眼标定返回失败", error=err_msg)
         else:
+            _notify_handeye_hook(
+                "on_progress",
+                {"active": False, "status": "cancelled", "mode": mode, "cam_id": cam_id, "current": len(aruco_samples), "total": num_poses, "error": "cancelled", "message": "手眼标定已取消"},
+            )
+            terminal_sent = True
             return PluginResult(ok=False, summary="已取消", error="cancelled")
         is_real_mode = (ctx.bridge.backend_name == "real") or (not ctx.bridge.mock_sensors)
         if len(aruco_samples) >= 4:
@@ -2487,7 +2953,8 @@ def _run_auto_handeye_plugin(ctx: PluginExecutionContext, params: dict[str, Any]
                 if ctx.bridge.backend_name != "real":
                     robot.calibration_status.handeye_stale = False
             elif not bind_handeye(ctx.profile, he_res):
-                robot.calibration_status.handeye_stale = True
+                if he_res.mode == "eye_in_hand":
+                    robot.calibration_status.handeye_stale = True
             elif he_res.mode == "eye_in_hand":
                 robot.calibration_status.handeye_stale = False
             try:
@@ -2495,6 +2962,10 @@ def _run_auto_handeye_plugin(ctx: PluginExecutionContext, params: dict[str, Any]
             except Exception:
                 pass
             save_profile_snapshot(ctx.profile, tag=f"auto_handeye_{mode}_{cam_id}")
+            try:
+                ctx.persist_profile()
+            except Exception:
+                pass
 
         t_mat = he_res.transform_4x4
         eval_dict = he_res.evaluation or {}
@@ -2751,6 +3222,9 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
     ]
     ids: list[str] = []
     for manifest, fn in specs:
-        registry.register(CallablePlugin(manifest, fn))
+        plugin = CallablePlugin(manifest, fn)
+        if manifest.id == "calibration.auto_gravity_friction":
+            plugin.prepare = _prepare_gravity_graph
+        registry.register(plugin)
         ids.append(manifest.id)
     return ids

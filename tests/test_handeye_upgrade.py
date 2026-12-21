@@ -464,3 +464,135 @@ def test_auto_handeye_start_cancel_fk_guard_and_failure_cleanup(tmp_path: Path, 
             ctx.bridge.read_camera = orig_read_cam
     finally:
         ctx.stop()
+
+
+def test_handeye_gravity_stale_gates_drag_auto_wizard_and_react_graph(tmp_path: Path, monkeypatch) -> None:
+    """Strict V13 safety order: gravity_stale blocks drag/auto with HTTP 400, wizard stays accurate, ReAct clears stale graph."""
+    from types import SimpleNamespace
+    from rebot_agent.react_engine import EmbodiedReActEngine
+    from rebot_contracts import ExecutionMode
+
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
+    ctx = ReBotGatewayContext(profile_path=DEFAULT_PROFILE_PATH, backend="mock", mock_sensors=True)
+    ctx.start()
+    try:
+        client = TestClient(create_gateway_app(ctx))
+        orig_backend = ctx.bridge.backend_name
+        orig_safety_fn = ctx.bridge.get_safety_status
+        orig_grav_stale = ctx.profile.primary_robot().calibration_status.gravity_stale
+        orig_enter = ctx.enter_handeye_drag
+        try:
+            # 1. RuntimeError from L0/enter_handeye_drag -> HTTP 400 (never 500)
+            def _boom() -> dict:
+                raise RuntimeError("当前装配重力补偿待复核，仅允许受保护的重力验证")
+
+            ctx.enter_handeye_drag = _boom  # type: ignore[method-assign]
+            r_rt = client.post("/api/calib/handeye/drag/enter")
+            assert r_rt.status_code == 400
+            assert "重力补偿待复核" in r_rt.json()["detail"]
+            ctx.enter_handeye_drag = orig_enter  # type: ignore[method-assign]
+
+            # 2. On real backend with gravity_stale=True: drag/enter and REAL_AUTO auto_start -> 400, REAL_DRY_RUN -> 200
+            ctx.bridge.backend_name = "real"
+            ctx.profile.primary_robot().calibration_status.gravity_stale = True
+
+            def _real_stale_sf():
+                sf = orig_safety_fn()
+                return sf.model_copy(
+                    update={"motors_enabled": True, "estop_latched": False, "m6_fault_latched": False, "gravity_stale": True}
+                )
+
+            ctx.bridge.get_safety_status = _real_stale_sf  # type: ignore[method-assign]
+
+            sess = ctx.get_handeye_session()
+            assert sess["gravity_stale"] is True
+            assert sess["assembly_bound"] is False
+
+            r_drag = client.post("/api/calib/handeye/drag/enter")
+            assert r_drag.status_code == 400
+            assert "gravity_stale=True" in r_drag.json()["detail"]
+
+            r_auto = client.post(
+                "/api/calib/handeye/auto_start",
+                json={"mode": "eye_in_hand", "cam_id": "wrist_rgbd", "execution_mode": "REAL_AUTO"},
+            )
+            assert r_auto.status_code == 400
+            assert "gravity_stale=True" in r_auto.json()["detail"]
+
+            r_dry = client.post(
+                "/api/calib/handeye/auto_start",
+                json={"mode": "eye_in_hand", "cam_id": "wrist_rgbd", "execution_mode": "REAL_DRY_RUN"},
+            )
+            assert r_dry.status_code == 200
+
+            # 3. Hand-eye wizard with unbound shared calibration must NOT claim "可直接复用，无需重复标定"
+            import rebot_calib_plugins as _rcp
+
+            monkeypatch.setattr(
+                _rcp,
+                "load_shared_handeye",
+                lambda mode, cam_id: {
+                    "calibrated": True,
+                    "grade": "ACCEPTABLE",
+                    "residual_pos_rmse_m": 0.00304,
+                    "timestamp_utc": "20261215T073632Z",
+                },
+            )
+            w_res = ctx.agent.tool_registry.execute(
+                "open_calibration_wizard",
+                {"wizard_type": "hand_eye", "stage": "calibrate", "cam_id": "wrist_rgbd", "mode": "eye_in_hand"},
+                execution_mode=ExecutionMode.REAL_AUTO,
+            )
+            assert w_res.ok is True
+            det_reply = str(w_res.data.get("deterministic_reply") or "")
+            assert "可直接复用" not in det_reply
+            assert "未绑定当前装配" in det_reply
+            assert "gravity_stale=True" in det_reply
+            assert "40 cm" in det_reply
+            assert any(f.get("name") == "重力门禁" for f in (w_res.card.fields if w_res.card else []))
+
+            # 4. ReAct clears stale last_graph when a later deterministic wizard card has proposed_graph=None
+            import time
+
+            engine = EmbodiedReActEngine(ctx.agent, ctx.agent.tool_registry, max_steps=3)
+            orig_llm = ctx.agent.llm_router.chat_with_tools_stream
+            try:
+                ctx.agent.llm_router.chat_with_tools_stream = lambda **kw: SimpleNamespace(  # type: ignore[method-assign]
+                    backend_used="mock",
+                    failover_reason="",
+                    thinking="",
+                    error="",
+                    content="",
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="tc1",
+                            name="open_calibration_wizard",
+                            arguments={"wizard_type": "gravity_friction"},
+                            raw_arguments="",
+                        ),
+                        SimpleNamespace(
+                            id="tc2",
+                            name="open_calibration_wizard",
+                            arguments={"wizard_type": "hand_eye"},
+                            raw_arguments="",
+                        ),
+                    ],
+                )
+                turn = engine.run(
+                    "重新规划",
+                    turn_id="turn_replan_test",
+                    execution_mode=ExecutionMode.REAL_AUTO,
+                    t0=time.perf_counter(),
+                )
+                assert turn.proposed_graph is None
+                assert turn.matched_skill == ""
+                assert turn.approval_card is not None and turn.approval_card.card_id.startswith("wizard_he_")
+            finally:
+                ctx.agent.llm_router.chat_with_tools_stream = orig_llm  # type: ignore[method-assign]
+        finally:
+            ctx.enter_handeye_drag = orig_enter  # type: ignore[method-assign]
+            ctx.bridge.backend_name = orig_backend
+            ctx.bridge.get_safety_status = orig_safety_fn
+            ctx.profile.primary_robot().calibration_status.gravity_stale = orig_grav_stale
+    finally:
+        ctx.stop()

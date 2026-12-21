@@ -88,6 +88,7 @@ class MuJoCoSelfCollisionChecker:
         safety_cfg: Any | None = None,
         collision_tol_m: float = 0.005,
         joint_margin_rad: float = 0.06,
+        for_runtime: bool = False,
     ) -> None:
         self.dyn = dyn
         self.safety_cfg = safety_cfg
@@ -99,6 +100,22 @@ class MuJoCoSelfCollisionChecker:
         q_max_raw = np.asarray(getattr(dyn, "q_max", [2.6, 3.14, 3.14, 1.57, 1.57, 2.6]), dtype=np.float64)
         self.q_lo = np.maximum(q_min_raw + self.joint_margin_rad, np.array([-1.4, 0.06, 0.06, -1.50, -1.45, -1.60]))
         self.q_hi = np.minimum(q_max_raw - self.joint_margin_rad, np.array([1.4, 2.45, 2.45, 1.50, 1.45, 1.60]))
+        if for_runtime:
+            # Relax only artificial planning-crop margins for measured low-Kp sag;
+            # physical limits, right-wall margin, base keepout, and mesh collisions stay strict.
+            self.q_lo = np.maximum(q_min_raw + 0.015, self.q_lo - 0.14)
+            self.q_hi = np.minimum(q_max_raw - 0.015, self.q_hi + 0.14)
+            x_min, x_max, y_min, y_max, z_min, z_max, max_r, link3_z_min = self.bounds
+            self.bounds = (
+                max(0.04, x_min - 0.04),
+                x_max + 0.06,
+                y_min - 0.03,
+                y_max + 0.05,
+                max(0.05, z_min - 0.05),
+                z_max + 0.05,
+                max_r + 0.06,
+                max(0.08, link3_z_min - 0.05),
+            )
 
         self.has_mujoco = False
         self._mj: Any = None
@@ -394,6 +411,7 @@ def _lhs_samples(n: int, lo: np.ndarray, hi: np.ndarray, rng: np.random.Generato
 def build_static_safe_tour(
     dyn: Any,
     *,
+    wall_margin_m: float = 0.0,
     mjcf_path: str | Path | None = None,
     num_poses: int = 40,
     safety_cfg: Any | None = None,
@@ -404,6 +422,9 @@ def build_static_safe_tour(
     """Generate wide-workspace MuJoCo-collision-checked D-optimal 2-opt tour with CPQR gravity rank check."""
     n_target = int(np.clip(int(num_poses), 6, 100))
     checker = MuJoCoSelfCollisionChecker(dyn, mjcf_path, safety_cfg=safety_cfg)
+    # Reserve buffer beyond the L0 35 mm soft-brake zone so calibration waypoints do not stall.
+    base_margin = max(checker.wall.margin, wall_margin_m)
+    checker.wall.margin = base_margin + 0.045 if base_margin > 0.0 else 0.045
     q_lo, q_hi = checker.q_lo, checker.q_hi
     q_center = np.clip(np.array([0.00, 0.58, 0.68, 0.15, 0.00, 0.00], dtype=np.float64), q_lo, q_hi)
     rng = np.random.default_rng(seed)
@@ -695,6 +716,7 @@ def _synthesize_split_trajectory(
 def generate_fourier_excitation_trajectories(
     dyn: Any,
     *,
+    wall_margin_m: float = 0.0,
     mjcf_path: str | Path | None = None,
     safety_cfg: Any | None = None,
     q_home: np.ndarray | None = None,
@@ -709,6 +731,9 @@ def generate_fourier_excitation_trajectories(
 ) -> dict[str, Any]:
     """Generate C2-continuous multi-segment Fourier train/val excitation trajectories with collision preflight."""
     checker = MuJoCoSelfCollisionChecker(dyn, mjcf_path, safety_cfg=safety_cfg)
+    # Reserve buffer beyond the L0 35 mm soft-brake zone so calibration waypoints do not stall.
+    base_margin = max(checker.wall.margin, wall_margin_m)
+    checker.wall.margin = base_margin + 0.045 if base_margin > 0.0 else 0.045
     lo, hi = checker.q_lo, checker.q_hi
     q0 = np.clip(
         np.array([0.0, 0.58, 0.68, 0.15, 0.0, 0.0], dtype=np.float64) if q_home is None else np.asarray(q_home, dtype=np.float64),
@@ -1517,6 +1542,8 @@ def import_param_id_npz(
     d = np.load(p, allow_pickle=True)
     asset_hash = str(getattr(dyn, "asset_hash", "") or "")
     npz_hash = str(d["compiled_hash"].item()) if "compiled_hash" in d else ""
+    if asset_hash and npz_hash and npz_hash != asset_hash:
+        raise ValueError(f"辨识文件装配版本 {npz_hash} 与当前版本 {asset_hash} 不一致，请切换装配或重新辨识")
 
     static_cols: list[int] = []
     static_params: list[float] = []

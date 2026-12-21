@@ -32,16 +32,28 @@ HARD_MOTOR_PEAK_TAU_NM = (36.0, 36.0, 36.0, 14.0, 14.0, 14.0)
 
 
 class AssemblySpec(BaseModel):
+    model_config = {"allow_inf_nan": False}
     arm_base: str = "b601_rs_core"
     end_effector: str = "soft_gripper_tpu"
     wrist_mount: str = "gemini305_case_v3"
+    camera_model: str | None = None  # None infers the original single-camera preset.
     # Optional measured overrides. A missing transform uses the paired mount preset.
     wrist_xyz_m: tuple[float, float, float] | None = None
     wrist_rpy_rad: tuple[float, float, float] | None = None
+    camera_mass_kg: float | None = Field(default=None, ge=0.001, le=1)
+    mount_mass_kg: float | None = Field(default=None, ge=0.001, le=1)
     wrist_mass_kg: float | None = Field(default=None, gt=0, le=2)
     v13_finger_mass_kg: float = Field(default=0.050, gt=0, le=0.3)
     tactile_pads: str | None = "sen0705_tactile_pads"
     custom_attachments: list[dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def mass_sources(self) -> tuple[str, str]:
+        """Mount and camera provenance, derived so it cannot contradict the overrides."""
+        if self.wrist_mass_kg is not None:
+            return ("按总重分摊", "按总重分摊")
+        return ("实测" if self.mount_mass_kg is not None else "CAD 估算",
+                "实测" if self.camera_mass_kg is not None else "标称")
 
 
 class MotorConfig(BaseModel):

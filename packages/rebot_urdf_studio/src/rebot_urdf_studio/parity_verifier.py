@@ -21,6 +21,7 @@ class ParityReport:
     max_gravity_err_nm: float
     limit_mismatches: list[str]
     thresholds: dict[str, float]
+    max_inertia_err_kg_m2: float = 0.0
 
 
 def _rot_angle_error_rad(R1: np.ndarray, R2: np.ndarray) -> float:
@@ -78,7 +79,9 @@ def verify_urdf_mjcf_parity(
 
     max_pos_err = 0.0
     max_rot_err = 0.0
-    max_grav_err = 0.0
+    max_grav_err = max_inertia_err = 0.0
+    mass_mat = np.empty((mj_model.nv, mj_model.nv))
+    optical = [name for name in ("cam_color_optical", "cam_depth_optical") if pin_model.existFrame(name)]
 
     for q6 in test_configs:
         q_pin = np.zeros(pin_model.nq)
@@ -100,6 +103,19 @@ def verify_urdf_mjcf_parity(
 
         max_pos_err = max(max_pos_err, float(np.linalg.norm(oMf.translation - mj_pos)))
         max_rot_err = max(max_rot_err, _rot_angle_error_rad(oMf.rotation, mj_rot))
+        for name in optical:
+            frame = pin_data.oMf[pin_model.getFrameId(name)]
+            site = mj_data.site("site_" + name)
+            max_pos_err = max(max_pos_err, float(np.linalg.norm(frame.translation - site.xpos)))
+            max_rot_err = max(max_rot_err, _rot_angle_error_rad(frame.rotation, site.xmat.reshape(3, 3)))
+        # Compare rigid-body inertia only. MJCF also models reflected motor inertia.
+        try:
+            mujoco.mj_fullM(mj_model, mj_data, mass_mat)
+        except TypeError:  # MuJoCo < 3.5
+            mujoco.mj_fullM(mj_model, mass_mat, mj_data.qM)
+        pin_arm = pin.crba(pin_model, pin_data, q_pin)[np.ix_(pin_v_idx, pin_v_idx)]
+        mj_arm = mass_mat[np.ix_(mj_v_idx, mj_v_idx)] - np.diag(mj_model.dof_armature[mj_v_idx])
+        max_inertia_err = max(max_inertia_err, float(np.max(np.abs(pin_arm - mj_arm))))
         max_grav_err = max(max_grav_err, float(np.max(np.abs(g_pin - g_mj))))
 
     passed = (
@@ -107,6 +123,7 @@ def verify_urdf_mjcf_parity(
         and max_pos_err <= pos_tol_m
         and max_rot_err <= rot_tol_rad
         and max_grav_err <= grav_tol_nm
+        and max_inertia_err <= 1e-4
     )
     return ParityReport(
         passed=passed,
@@ -115,5 +132,11 @@ def verify_urdf_mjcf_parity(
         max_fk_rot_err_rad=max_rot_err,
         max_gravity_err_nm=max_grav_err,
         limit_mismatches=limit_mismatches,
-        thresholds={"pos_tol_m": pos_tol_m, "rot_tol_rad": rot_tol_rad, "grav_tol_nm": grav_tol_nm},
+        max_inertia_err_kg_m2=max_inertia_err,
+        thresholds={
+            "inertia_tol_kg_m2": 1e-4,
+            "pos_tol_m": pos_tol_m,
+            "rot_tol_rad": rot_tol_rad,
+            "grav_tol_nm": grav_tol_nm,
+        },
     )

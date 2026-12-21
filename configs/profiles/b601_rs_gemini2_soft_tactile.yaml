@@ -1,13 +1,16 @@
 profile_id: b601_rs_gemini2_soft_tactile
 version: 2026.12.07-r1
-description: B601-RS + Soft TPU Gripper + Orbbec Gemini 2 (V1 Mount, 0.320kg) + Dual
+description: B601-RS + Soft TPU Gripper + Orbbec Gemini 2 (V1 Mount, ~137.67g) + Dual
   SEN0705 Tactile
 assembly:
   arm_base: b601_rs_core
   end_effector: soft_gripper_tpu
   wrist_mount: gemini2_v1_mount
+  camera_model: orbbec_gemini2
   wrist_xyz_m: null
   wrist_rpy_rad: null
+  camera_mass_kg: null
+  mount_mass_kg: null
   wrist_mass_kg: null
   v13_finger_mass_kg: 0.05
   tactile_pads: sen0705_tactile_pads
@@ -26,10 +29,10 @@ robots:
   tactile_hz: 50.0
   urdf_variant: soft_gripper
   assets:
-    urdf: /home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_1d5135464121/robot_assembled.urdf
-    mjcf: /home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_1d5135464121/model.xml
+    urdf: /home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_57632c1dff8d/robot_assembled.urdf
+    mjcf: /home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_57632c1dff8d/model.xml
     tcp_frame: gripper_end
-    compiled_hash: 1d5135464121
+    compiled_hash: 57632c1dff8d
   home_joints_rad:
   - -0.63969
   - 0.45215
@@ -116,17 +119,17 @@ robots:
     gravity_ff_enable: true
     gravity_ff_scale:
     - 0.0
-    - 1.0
-    - 1.0117
-    - 1.1231
-    - 1.002
+    - 0.65
+    - 0.8
+    - 0.8
+    - 0.0
     - 0.0
     gravity_ff_bias_nm:
     - 0.0
     - 0.0
     - 0.0
     - 0.0
-    - 0.0604
+    - 0.0
     - 0.0
     gravity_ff_max_nm:
     - 0.0
@@ -135,11 +138,11 @@ robots:
     - 2.5
     - 2.0
     - 1.0
-    gravity_payload_mass_kg: 0.32
+    gravity_payload_mass_kg: 0.1376690962530328
     gravity_payload_com_link6_m:
-    - 0.05600000000000001
-    - -0.011
-    - 0.095
+    - 0.055748255397156575
+    - -0.0007086526479022243
+    - 0.07708628707690485
     gravity_payload_delta_inertial:
     - 0.0
     - 0.0
@@ -252,11 +255,12 @@ robots:
   mit_presets: {}
   calibration_status:
     gravity_stale: true
+    gravity_verified_digest: ''
     handeye_stale: true
     tactile_stale: true
     mit_gains_stale: true
     gripper_stale: true
-    last_updated_utc: '2026-12-18T14:12:56Z'
+    last_updated_utc: '2026-12-20T07:37:23Z'
 cameras:
 - cam_id: wrist_rgbd
   mount_slot: wrist

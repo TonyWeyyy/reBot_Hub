@@ -62,3 +62,13 @@ mobile:
   require_swipe_approval_risk: ["L2_REAL_MOTION", "L3_CONTACT_OR_CALIB"]
   max_6d_step_m: 0.025
   max_6d_rot_rad: 0.15
+
+teach:
+  paths_dir: "${REBOT_ASSETS_ROOT:-/home/tony/wey/rebot_assets}/teach_paths"
+  enable_evdev: true
+  default_fps: 20.0
+  toggle_key: "KEY_SPACE"
+  finish_key: "KEY_ENTER"
+  gripper_key: "KEY_G"
+  gripper_dwell_s: 0.6
+  sync_canonical_store: true

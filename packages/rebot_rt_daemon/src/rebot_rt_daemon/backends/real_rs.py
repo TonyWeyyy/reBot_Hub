@@ -87,6 +87,7 @@ class RealB601RSBackend(ArmBackend):
         self._feedback_ids: tuple[int, ...] = ()
         self._feedback_mono = 0.
         self._last_reply_time: float | None = None
+        self._last_reply_mono: float | None = None
         self._passive = self._snapshot(False, {})
         self._last_fallback_poll_mono = 0.0
 
@@ -112,8 +113,23 @@ class RealB601RSBackend(ArmBackend):
         return len(self.feedback_ids) == 7 and bool(self._last_complete_poll)
 
     @property
+    def feedback_sample_time(self) -> float:
+        """Monotonic time of the oldest axis in the latest complete sample."""
+        if not self.can_feedback_fresh:
+            return 0.
+        if not self.enabled:
+            return self._last_complete_poll
+        if self._watch is None:
+            return 0.
+        return min(self._watch._mono_rx.values(), default=0.)
+
+    @property
     def last_reply_time(self) -> float | None:
         return self._last_reply_time
+
+    @property
+    def last_reply_mono(self) -> float | None:
+        return self._last_reply_mono
 
     def _snapshot(self, valid, faults):
         return BackendFeedback(
@@ -425,6 +441,7 @@ class RealB601RSBackend(ArmBackend):
                 self._feedback_mono = now
                 if self._feedback_ids:
                     self._last_reply_time = max(self._watch.rx[mid] for mid in self._feedback_ids)
+                    self._last_reply_mono = now
                 if len(self._feedback_ids) != 7:
                     hw_faults["stale_feedback"] = 1
                 if hw_faults:

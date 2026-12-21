@@ -169,6 +169,10 @@ def test_agent_full_voice_and_text_task_coverage(tmp_path: Path, monkeypatch) ->
     gw_ctx.voice.tts.enabled = False
     # Exercise the deterministic habit/approval route even if Ollama is running.
     gw_ctx.llm_router.active_backend = "mock"
+    from rebot_core import TeachPathStore
+
+    gw_ctx.teach.path_store = TeachPathStore(tmp_path / "teach_paths")
+    gw_ctx.teach._default_enable_evdev = False
     gw_ctx.start()
     try:
         time.sleep(0.15)
@@ -235,13 +239,23 @@ def test_agent_full_voice_and_text_task_coverage(tmp_path: Path, monkeypatch) ->
         assert r_re["agent_turn"]["reflex_action"] == "mcap_record_stop"
         assert gw_ctx.recorder.is_recording is False
 
-        # 6. Kinesthetic free-teach -> waypoint -> stop/save -> list -> replay -> LeRobot export
-        assert client.post("/api/agent/chat", json={"message": "开始拖动示教", "execution_mode": "SIM_RUN"}).json()["reflex_action"] == "teach_start"
+        # 6. Kinesthetic interactive drag-teach -> toggle -> waypoint -> stop (naming) -> save -> list -> propose replay -> approve -> LeRobot export
+        r_ts = client.post("/api/agent/chat", json={"message": "开始拖动示教", "execution_mode": "SIM_RUN"}).json()
+        assert r_ts["reflex_action"] == "teach_start"
+        assert r_ts["approval_card"]["card_type"] == "TeachPathCard"
+        assert gw_ctx.teach.status_dict()["state"] == "armed"
+        assert client.post("/api/teach/session/toggle", json={"source": "web_ui"}).json()["ok"] is True
         time.sleep(0.15)
         assert client.post("/api/agent/chat", json={"message": "记录关键点", "execution_mode": "SIM_RUN"}).json()["reflex_action"] == "teach_waypoint"
         assert client.post("/api/agent/chat", json={"message": "停止示教", "execution_mode": "SIM_RUN"}).json()["reflex_action"] == "teach_stop"
+        assert gw_ctx.teach.status_dict()["state"] == "naming"
+        r_save = client.post("/api/agent/chat", json={"message": "命名为 网关测试路径", "execution_mode": "SIM_RUN"}).json()
+        assert r_save["reflex_action"] == "teach_save", r_save
         assert client.post("/api/agent/chat", json={"message": "查看示教列表", "execution_mode": "SIM_RUN"}).json()["reflex_action"] == "teach_list"
-        r_rep = client.post("/api/agent/chat", json={"message": "回放示教轨迹", "execution_mode": "SIM_RUN"}).json()
+        r_prop = client.post("/api/agent/chat", json={"message": "运行示教路径 网关测试路径", "execution_mode": "SIM_RUN"}).json()
+        assert r_prop["reflex_action"] == "teach_replay_proposed", r_prop
+        assert r_prop["approval_card"]["card_type"] == "TeachPathCard"
+        r_rep = client.post("/api/agent/chat", json={"message": "确认执行", "execution_mode": "SIM_RUN"}).json()
         assert r_rep["reflex_action"] == "teach_replay", r_rep
         assert client.post("/api/agent/chat", json={"message": "导出 LeRobot v3.0 数据集", "execution_mode": "SIM_RUN"}).json()["reflex_action"] == "mlops_export"
 

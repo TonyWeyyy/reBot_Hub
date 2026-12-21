@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Camera, CheckCircle2, Crosshair, Download, Hand, Play, RotateCcw, Scale, Sliders, Upload } from "lucide-react";
 import type { ConfirmDialogOptions } from "@rebot/ui-kit";
 import type {
@@ -14,6 +14,14 @@ import type {
 import { HandEyeLiveMonitor } from "./HandEyeLiveMonitor";
 
 interface GuidedCalibrationCenterProps {
+  wallReady?: boolean;
+  motorsEnabled?: boolean;
+  estopLatched?: boolean;
+  m6Latched?: boolean;
+  onSafeHomeDisable?: () => void;
+  onClearEstop?: () => void;
+  onOpenWall?: () => void;
+  onOpenTwin?: () => void;
   client: ReBotClient;
   executionMode: ExecutionMode;
   backend?: string;
@@ -27,6 +35,8 @@ interface GuidedCalibrationCenterProps {
   onRunAutoGraph?: (graph: HybridTaskGraphSpec) => Promise<void>;
   onConfirm?: (options: ConfirmDialogOptions) => Promise<boolean>;
   onHandEyeSessionUpdate?: (next: HandEyeSessionState) => void;
+  dynStep?: 0 | 1 | 2;
+  onDynStepChange?: (step: 0 | 1 | 2) => void;
 }
 
 const DEFAULT_CAMERA_OPTIONS: Record<HandEyeMode, Array<{ cam_id: string; label: string }>> = {
@@ -53,6 +63,14 @@ function formatApiErr(err: unknown): string {
 
 export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = ({
   client,
+  wallReady,
+  motorsEnabled = false,
+  estopLatched = false,
+  m6Latched = false,
+  onSafeHomeDisable,
+  onClearEstop,
+  onOpenWall,
+  onOpenTwin,
   executionMode,
   backend = "mujoco",
   robotId = "b601_rs_primary",
@@ -65,7 +83,11 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
   onRunAutoGraph,
   onConfirm,
   onHandEyeSessionUpdate,
+  dynStep: dynStepProp,
+  onDynStepChange,
 }) => {
+  const wallPending = backend === "real" && !wallReady;
+  const wallBlocked = wallPending && executionMode !== "REAL_DRY_RUN";
   const [freshness, setFreshness] = useState<CalibrationFreshness | null>(null);
   const [isMockSensors, setIsMockSensors] = useState<boolean>(true);
   const [busy, setBusy] = useState("");
@@ -74,8 +96,77 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
   const [tactileMsg, setTactileMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [gravityMsg, setGravityMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [stage1Preset, setStage1Preset] = useState<"quick" | "standard" | "thorough">("standard");
+  const [gravityPlanStatus, setGravityPlanStatus] = useState<Awaited<ReturnType<ReBotClient["getGravityPlanStatus"]>>>();
+  type GravityPreviewReport = Partial<Awaited<ReturnType<ReBotClient["previewGravityPlan"]>>> & {
+    report_digest: string;
+    num_poses: number;
+    rank: number;
+    condition: number;
+    visits: number;
+    probes: number;
+    steps_total: number;
+    min_clearance_mm?: number;
+    min_prediction_mm?: number;
+    spot_steps?: Array<{ index: number; label: string; clearance_mm?: number }>;
+  };
+  const [gravityReport, setGravityReport] = useState<GravityPreviewReport>();
+  const [gravityChecks, setGravityChecks] = useState([false, false]);
+  const [gravityPlanBusy, setGravityPlanBusy] = useState(false);
+  const [gravityPlanError, setGravityPlanError] = useState("");
+  const [fieldProgress, setFieldProgress] = useState({ next: 0, label: "", complete: false });
+  const fieldSession = useRef<{ num_poses: number; report_digest: string } | null>(null);
+  const gravityCount = stage1Preset === "thorough" ? 80 : stage1Preset === "quick" ? 20 : 40;
+  const gravityReleased = Boolean(gravityPlanStatus?.presets[String(gravityCount)]);
+  const refreshGravityPlanStatus = useCallback(async () => {
+    if (backend !== "real") return;
+    try {
+      const s = await client.getGravityPlanStatus();
+      setGravityPlanStatus(s);
+    } catch {
+      setGravityPlanStatus(undefined);
+    }
+  }, [client, backend]);
+  useEffect(() => {
+    if (backend !== "real") return;
+    let active = true;
+    const refresh = () => void client.getGravityPlanStatus().then((s) => {
+      if (active) setGravityPlanStatus(s);
+    }).catch(() => { if (active) setGravityPlanStatus(undefined); });
+    refresh();
+    const timer = window.setInterval(refresh, 10000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [client, backend, refreshKey]);
+  useEffect(() => {
+    const activeReport = gravityPlanStatus?.active_reports?.[String(gravityCount)];
+    if (activeReport) {
+      setGravityReport((prev) => (prev?.report_digest === activeReport.report_digest && prev.motion ? prev : {
+        ...activeReport,
+        signature: gravityPlanStatus?.signature ?? "",
+        version: gravityPlanStatus?.version ?? "",
+        first_label: activeReport.next_label,
+      }));
+      fieldSession.current = { num_poses: gravityCount, report_digest: activeReport.report_digest };
+      setFieldProgress({
+        next: activeReport.next_step,
+        label: activeReport.next_label,
+        complete: activeReport.complete,
+      });
+    } else if (fieldSession.current && fieldSession.current.num_poses !== gravityCount) {
+      fieldSession.current = null;
+      setGravityReport(undefined);
+      setGravityChecks([false, false]);
+      setGravityPlanError("");
+      setFieldProgress({ next: 0, label: "", complete: false });
+    }
+  }, [stage1Preset, gravityCount, gravityPlanStatus]);
   const [dynMsg, setDynMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [dynStep, setDynStep] = useState<0 | 1 | 2>(0);
+  const [dynStepLocal, setDynStepLocal] = useState<0 | 1 | 2>(0);
+  const dynStep = dynStepProp ?? dynStepLocal;
+  const setDynStep = (next: 0 | 1 | 2 | ((prev: 0 | 1 | 2) => 0 | 1 | 2)) => {
+    const resolved = typeof next === "function" ? next(dynStep) : next;
+    setDynStepLocal(resolved);
+    onDynStepChange?.(resolved);
+  };
   const [dynStatus, setDynStatus] = useState<GravityCompTestStatus | null>(null);
   const [fricScalePct, setFricScalePct] = useState<number>(0);
   const [npzImportPath, setNpzImportPath] = useState<string>("");
@@ -93,9 +184,11 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
   const [arucoByCam, setArucoByCam] = useState<Record<string, number>>({});
   const [savedHandeye, setSavedHandeye] = useState<Record<string, HandEyeCalibSummary>>({});
 
+  const [assembly, setAssembly] = useState<Awaited<ReturnType<ReBotClient["getCalibrationStatus"]>>>();
   const load = useCallback(async () => {
     try {
       const res = await client.getCalibrationStatus();
+      setAssembly(res);
       setFreshness(res.calibration_status);
       setLevels(res.v13_levels);
       setTouchStep(res.tactile_step || "tare");
@@ -233,7 +326,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                       });
                       onHandEyeSessionUpdate?.(r.handeye_session);
                     } catch (err) {
-                      setTactileMsg({ ok: false, text: `打开手眼实时画面失败: ${formatApiErr(err)}` });
+                      setHandeyeMsg({ ok: false, text: `打开手眼实时画面失败: ${formatApiErr(err)}` });
                     }
                   }}
                 >
@@ -250,6 +343,29 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
               <span className={`rb-pill rb-mono ${freshness.handeye_stale ? "rb-pill-warn" : "rb-pill-ok"}`}>
                 手眼 {freshness.handeye_stale ? "待标" : "OK"}
               </span>
+              {(estopLatched || m6Latched) && onClearEstop && (
+                <button
+                  type="button"
+                  className="rb-btn rb-btn-danger"
+                  style={{ padding: "3px 9px", fontSize: 11 }}
+                  onClick={onClearEstop}
+                  title={estopLatched ? "解除急停锁存" : "清除 M6 故障锁存"}
+                >
+                  <RotateCcw size={11} />
+                  {estopLatched ? "复位急停" : "清除 M6 故障"}
+                </button>
+              )}
+              {motorsEnabled && !estopLatched && !m6Latched && onSafeHomeDisable && (
+                <button
+                  type="button"
+                  className="rb-btn"
+                  style={{ padding: "3px 9px", fontSize: 11 }}
+                  onClick={onSafeHomeDisable}
+                  title="经安全路径低速归零并自动失能电机"
+                >
+                  安全归位并失能
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -273,11 +389,17 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
               <td>{id.slice(0,2)}</td><td>{l.touch}</td><td>{l.raw.join(" / ")}</td>
               <td className={l.limited ? "rb-text-warn" : ""}>{l.effective.join(" / ")} {l.limited && "受限"}</td>
             </tr>)}</tbody></table>}
-          <span className="rb-muted" style={{fontSize: 11.5}}>
-            {isMockSensors ? "模拟采样，不验证真机触觉。" : "请确保电机失能、机械臂有支撑，按提示核验。"}
-          </span>
+          {!freshness?.tactile_stale && touchStep === "done" ? (
+            <span className="rb-text-ok" style={{ fontSize: 11.5, fontWeight: 500 }}>
+              已标定生效 · 支持重启与偶发串口抖动自动恢复
+            </span>
+          ) : (
+            <span className="rb-muted" style={{ fontSize: 11.5 }}>
+              {isMockSensors ? "模拟采样，不验证真机触觉。" : "请确保电机失能、机械臂有支撑，按 1/3→2/3→3/3 提示核验。"}
+            </span>
+          )}
           <button
-            className="rb-btn"
+            className={!freshness?.tactile_stale && touchStep === "done" ? "rb-btn" : "rb-btn rb-btn-primary"}
             disabled={Boolean(busy)}
             onClick={async () => {
               setBusy("tactile");
@@ -306,12 +428,20 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
             }}
           >
             <CheckCircle2 size={12} />
-            {busy === "tactile" ? "采集中..." : touchStep === "left" ? "核验左指尖" : touchStep === "right" ? "核验右指尖" : "执行触觉空载归零"}
+            {busy === "tactile"
+              ? "采集中..."
+              : touchStep === "left"
+              ? "2/3 核验左指尖"
+              : touchStep === "right"
+              ? "3/3 核验右指尖"
+              : !freshness?.tactile_stale && touchStep === "done"
+              ? "重新执行触觉归零与双指核验"
+              : "1/3 执行触觉空载归零"}
           </button>
           {(touchStep === "left" || touchStep === "right") && (
             <button
               className="rb-mini-btn"
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || gravityPlanBusy}
               onClick={() => { setTouchStep("tare"); setTactileMsg(null); }}
             >
               重新从空载归零开始
@@ -324,6 +454,126 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
           )}
         </div>
 
+        {assembly && <div className="rb-sparkline-box" style={{fontSize: 12, lineHeight: 1.7}}>
+          <strong>辨识与重力补偿 · 装配 {assembly.assembly_hash}</strong>
+          {assembly.wrist ? <>
+            <div>{assembly.wrist.camera} · {assembly.wrist.mount}</div>
+            <div>腕部相机组件 {(assembly.wrist.mass_kg*1000).toFixed(2)} g（机身{assembly.wrist.camera_source}，支架{assembly.wrist.mount_source}）</div>
+            <div>组合质心 XYZ [{assembly.wrist.com_m.map(v => (v*1000).toFixed(2)).join(", ")}] mm · link6 坐标系</div>
+            <div className="rb-muted">质量已包含在模型中。换装后请核对实物，复核重力、动力学、手眼、MIT 增益和专项工作空间。</div>
+          </> : "未安装腕部相机"}
+        </div>}
+        {wallPending && <div className="rb-sparkline-box" style={{fontSize: 12}}>
+          右侧 340 mm 现场验收待完成。可先做 Dry-Run 预演或动态离线预检。
+          <button className="rb-btn" type="button" onClick={onOpenWall}>查看验收要求</button>
+        </div>}
+        {backend === "real" && <div className="rb-sparkline-box" style={{fontSize: 12, gap: 8}}>
+          <strong>重力标定路径预检与放行 · {gravityCount} 姿态</strong>
+          <div className={gravityReleased ? "rb-text-ok" : "rb-text-danger"}>
+            {gravityReleased ? "当前装配与规划版本已放行，可启动阶段一辨识" : "自动标定锁定，完成离线预检与确认即可放行（无需逐段手点 200+ 步）"}
+          </div>
+          <button className="rb-btn" type="button" disabled={gravityPlanBusy || wallPending}
+            onClick={async () => {
+              setGravityPlanBusy(true); setGravityPlanError("");
+              setGravityChecks([false, false]);
+              try {
+                if (fieldSession.current) {
+                  await client.cancelGravityPlan(fieldSession.current).catch(() => {});
+                  fieldSession.current = null;
+                }
+                const report = await client.previewGravityPlan(gravityCount);
+                fieldSession.current = {num_poses: gravityCount, report_digest: report.report_digest};
+                setGravityReport(report);
+                setFieldProgress({ next: 0, label: report.first_label, complete: report.steps_total === 0 });
+                await refreshGravityPlanStatus();
+              }
+              catch (err) { setGravityPlanError(formatApiErr(err)); }
+              finally { setGravityPlanBusy(false); }
+            }}>{gravityPlanBusy ? "预检计算中…" : "执行离线路径与碰撞预检"}</button>
+          {gravityReport && <div style={{display: "flex", flexDirection: "column", gap: 6}}>
+            <div>
+              秩 {gravityReport.rank}/10 · 条件数 {gravityReport.condition} · {gravityReport.visits} 次双向停靠
+              {gravityReport.min_clearance_mm !== undefined && gravityReport.min_prediction_mm !== undefined && (
+                <> · 最小右墙净距 <b>{gravityReport.min_clearance_mm} mm</b> · 最小停止预测余量 <b>{gravityReport.min_prediction_mm} mm</b></>
+              )}
+            </div>
+            <div className="rb-muted">完整预检轨迹已同步至「3D 数字孪生」影子预览，可随时切换查看，返回后预检报告不会丢失。</div>
+            <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+              {onOpenTwin && (
+                <button className="rb-btn" type="button" onClick={onOpenTwin}>查看 3D 轨迹预览</button>
+              )}
+              {gravityReport.motion && (
+                <button className="rb-btn" type="button" onClick={() => {
+                  const url = URL.createObjectURL(new Blob([JSON.stringify(gravityReport, null, 2)], {type: "application/json"}));
+                  const a = document.createElement("a"); a.href = url; a.download = "gravity-plan-report.json"; a.click();
+                  URL.revokeObjectURL(url);
+                }}>下载路径报告</button>
+              )}
+              <button className="rb-btn" type="button" disabled={gravityPlanBusy} onClick={async () => {
+                try {
+                  await client.cancelGravityPlan({num_poses: gravityCount, report_digest: gravityReport.report_digest});
+                  fieldSession.current = null;
+                  setGravityReport(undefined);
+                  setGravityChecks([false, false]);
+                  setFieldProgress({ next: 0, label: "", complete: false });
+                  setGravityPlanError("已取消本次预检。");
+                  await refreshGravityPlanStatus();
+                } catch (err) { setGravityPlanError(formatApiErr(err)); }
+              }}>取消预检</button>
+            </div>
+            {["已在离线报告 / 3D 数字孪生核对无自碰撞且右墙余量充足", "已确认现场 0.6 m 净空、七轴反馈正常且物理/键盘急停就绪"].map((label, i) =>
+              <label key={label} style={{display: "block", cursor: "pointer"}}>
+                <input type="checkbox" checked={gravityChecks[i]} onChange={(e) =>
+                  setGravityChecks(prev => prev.map((v, j) => j === i ? e.target.checked : v))} /> {label}
+              </label>)}
+            <button className="rb-btn rb-btn-primary" type="button" disabled={gravityPlanBusy || !gravityChecks.every(Boolean)}
+              onClick={async () => {
+                setGravityPlanBusy(true); setGravityPlanError("");
+                try {
+                  await client.acceptGravityPlan({
+                    num_poses: gravityCount,
+                    report_digest: gravityReport.report_digest,
+                    boundary_verified: gravityChecks[0],
+                    feedback_verified: gravityChecks[1],
+                    hover_verified: true,
+                  });
+                  fieldSession.current = null;
+                  setGravityReport(undefined);
+                  setGravityChecks([false, false]);
+                  setFieldProgress({ next: 0, label: "", complete: false });
+                  await refreshGravityPlanStatus();
+                } catch (err) { setGravityPlanError(formatApiErr(err)); }
+                finally { setGravityPlanBusy(false); }
+              }}>确认放行，解锁阶段一辨识</button>
+            {gravityReport.steps_total > 0 && (
+              <details style={{borderTop: "1px dashed var(--rb-border)", paddingTop: 6, marginTop: 2}}>
+                <summary style={{cursor: "pointer", fontSize: 11.5}}>
+                  可选：真机抽检 {gravityReport.steps_total} 个边界极值点（非必选，需使能） · {fieldProgress.next}/{gravityReport.steps_total}
+                </summary>
+                <div style={{marginTop: 6, display: "flex", flexDirection: "column", gap: 6}}>
+                  <div className="rb-muted" style={{fontSize: 11.5}}>
+                    {fieldProgress.complete ? "全部边界极值点抽检完成。" : `下一抽检点：${fieldProgress.label}（系统会从当前实测姿态安全过渡）`}
+                  </div>
+                  {!fieldProgress.complete && (
+                    <button className="rb-btn" type="button" disabled={gravityPlanBusy}
+                      onClick={async () => {
+                        setGravityPlanBusy(true); setGravityPlanError("");
+                        try {
+                          const r = await client.gravityPlanStep({num_poses: gravityCount,
+                            report_digest: gravityReport.report_digest, step_index: fieldProgress.next});
+                          setFieldProgress({next: r.next_step, label: r.next_label, complete: r.complete});
+                        } catch (err) {
+                          setGravityPlanError(formatApiErr(err));
+                          await refreshGravityPlanStatus();
+                        } finally { setGravityPlanBusy(false); }
+                      }}>抽检下一边界点</button>
+                  )}
+                </div>
+              </details>
+            )}
+          </div>}
+          {gravityPlanError && <div className="rb-text-danger">{gravityPlanError}</div>}
+        </div>}
         {/* 2. Stage-1 Static Gravity & Base Regressor SysID */}
         <div className="rb-sparkline-box" style={{ flex: "1 1 auto", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -359,7 +609,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                 type="button"
                 className="rb-btn rb-btn-primary"
                 style={{ flex: 1, justifyContent: "center" }}
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || wallBlocked || (backend === "real" && executionMode !== "REAL_DRY_RUN" && !gravityReleased)}
                 onClick={async () => {
                   const poseCount = stage1Preset === "thorough" ? 80 : stage1Preset === "quick" ? 20 : 40;
                   if (backend === "real" && executionMode !== "REAL_DRY_RUN" && onConfirm) {
@@ -444,10 +694,18 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                 try {
                   const res = await client.calibrateGravity();
                   if (res.calibration_status) setFreshness(res.calibration_status);
-                  setGravityMsg({
-                    ok: true,
-                    text: `完成 · RMSE ${res.residual_rmse_nm.toFixed(4)} Nm · J2 scale=${res.gravity_scale[1]?.toFixed(3)}`,
-                  });
+                  const rExt = res as { applied_to_rt?: boolean; requires_hover_validation?: boolean };
+                  if (rExt.applied_to_rt === false || rExt.requires_hover_validation) {
+                    setGravityMsg({
+                      ok: false,
+                      text: `仅完成离线拟合（RMSE ${res.residual_rmse_nm.toFixed(4)} Nm · J2 scale=${res.gravity_scale[1]?.toFixed(3)}），尚未写入真机 RT，需完成「阶段一自动辨识 + 悬停验证」后才会生效`,
+                    });
+                  } else {
+                    setGravityMsg({
+                      ok: true,
+                      text: `完成 · RMSE ${res.residual_rmse_nm.toFixed(4)} Nm · J2 scale=${res.gravity_scale[1]?.toFixed(3)}`,
+                    });
+                  }
                 } catch (err) {
                   setGravityMsg({ ok: false, text: formatApiErr(err) });
                 } finally {
@@ -495,7 +753,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                       graph_id: `dyn_sdp_preflight_${Date.now().toString(36)}`,
                       version: "1.0",
                       robot_id: robotId,
-                      execution_mode: executionMode,
+                      execution_mode: backend === "real" ? "REAL_DRY_RUN" : executionMode,
                       global_safety: { cbf_enabled: false, tactile_guard: false, max_speed_rad_s: 0.35 },
                       nodes: [
                         {
@@ -524,7 +782,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                 type="button"
                 className="rb-btn"
                 style={{ flex: "1 1 130px", justifyContent: "center" }}
-                disabled={Boolean(busy) || dynStep < 1 || executionMode === "REAL_DRY_RUN"}
+                disabled={Boolean(busy) || wallBlocked || dynStep < 1 || executionMode === "REAL_DRY_RUN"}
                 title={executionMode === "REAL_DRY_RUN" ? "请先退出 REAL_DRY_RUN 后再执行真机半速试跑" : "需先完成 ① 离线安全预检"}
                 onClick={async () => {
                   if (backend === "real" && onConfirm) {
@@ -576,7 +834,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                 type="button"
                 className="rb-btn"
                 style={{ flex: "1 1 150px", justifyContent: "center" }}
-                disabled={Boolean(busy) || dynStep < 2 || executionMode === "REAL_DRY_RUN"}
+                disabled={Boolean(busy) || wallBlocked || dynStep < 2 || executionMode === "REAL_DRY_RUN"}
                 title={executionMode === "REAL_DRY_RUN" ? "请先切换非 Dry-Run 模式" : "需先完成 ① 预检与 ② 半速试跑"}
                 onClick={async () => {
                   if (backend === "real" && onConfirm) {
@@ -884,7 +1142,16 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
             <button
               type="button"
               className="rb-btn rb-btn-primary"
-              disabled={Boolean(busy) || effectiveSession.auto_running}
+              disabled={
+                Boolean(busy) ||
+                effectiveSession.auto_running ||
+                (backend === "real" && Boolean(freshness?.gravity_stale || effectiveSession.gravity_stale))
+              }
+              title={
+                backend === "real" && Boolean(freshness?.gravity_stale || effectiveSession.gravity_stale)
+                  ? "当前装配重力补偿待复核（gravity_stale=True），L0 暂禁真机自动多视角标定；请先完成重力验证，或使用「3D 预演」/失能人工托举手动采帧"
+                  : undefined
+              }
               onClick={async () => {
                 if (backend === "real" && onConfirm) {
                   const ok = await onConfirm({
@@ -1040,7 +1307,11 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
               type="button"
               className="rb-btn rb-btn-primary"
               style={{ flex: 1, justifyContent: "center" }}
-              disabled={Boolean(busy)}
+              disabled={
+                Boolean(busy) ||
+                (!isMockSensors &&
+                  ((arucoByCam[handeyeCamId] ?? liveArucoByCam?.[handeyeCamId] ?? 0) < 4))
+              }
               onClick={async () => {
                 setBusy("handeye");
                 setHandeyeMsg(null);

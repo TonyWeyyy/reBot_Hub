@@ -77,8 +77,11 @@ class EmbodiedReActEngine:
             active_ctrls.append("palm_v14(运行中)")
         if twin is not None and hasattr(twin, "status_dict") and twin.status_dict().get("active"):
             active_ctrls.append("twin_v15(运行中)")
-        if teach is not None and hasattr(teach, "status_dict") and teach.status_dict().get("active"):
-            active_ctrls.append("free_teach(运行中)")
+        if teach is not None and hasattr(teach, "status_dict"):
+            tst = teach.status_dict()
+            t_state = str(tst.get("state") or "idle")
+            if t_state != "idle" or tst.get("active"):
+                active_ctrls.append(f"free_teach(state={t_state})")
 
         scales = [round(float(x), 3) for x in mit.gravity_ff_scale]
         ag_snap = orch.engine.snapshot() if hasattr(orch, "engine") and orch.engine is not None else {}
@@ -119,6 +122,7 @@ class EmbodiedReActEngine:
             "   - 若用户要求**开启重力补偿测试 / 手动拖动感受重力补偿 / 测试是否还会下坠 / 验证重力补偿效果**，必须调用 `open_calibration_wizard(wizard_type=\"gravity_comp_test\")` 生成**重力补偿手动拖拽测试向导卡片**，并依据工具返回的 `guide_intro` 与 `guide_steps` 输出清晰的功能简介和 5 步操作步骤；**绝不可重复触发 `gravity_friction` 标定扫动**。\n"
             "   - 仅当用户显式指定「全自动悬停 / 5秒定点悬停」时，才调用 `open_calibration_wizard(wizard_type=\"gravity_comp_auto_hover\")`。\n"
             "   - **手眼标定三阶段引导**：当用户要求手眼标定但未同时指明具体相机和眼在手上/眼在手外时，调用 `open_calibration_wizard(wizard_type=\"hand_eye\")` 且**不要擅自填充 `cam_id` 或 `mode`**，让系统依次与用户确认「相机型号」→「眼在手上 / 眼在手外」→「标定向导（自动放板于机械臂正前方约 40cm 桌面 / 手动重力拖动）」。\n"
+            "   - **拖动示教与指定路径回放**：当用户想拖动示教路径时调用 `start_drag_teach_session`（锁死待命并弹出 `TeachPathCard`，按 `Space` 开始/暂停锁死、`G` 开合夹爪、`Enter` 结束命名）；当处于 `naming` 状态且用户给出名称时调用 `save_drag_teach_path`（重名需询问覆盖或改名）；当用户查看已保存路径时调用 `list_teach_paths`；当用户要求运行/回放指定名称示教路径时调用 `propose_teach_path_replay` 预检并弹出回放卡片。\n"
             "   - **智能视觉抓取与观测位姿交互**：当用户表达「启动视觉抓取 / 视觉抓取桌面物体 / 帮我抓取桌面某物」时，调用 `open_visual_grasp_wizard`（默认 `pose_choice='ask'`）弹出交互卡片并自动展开右侧五联监控——**绝不强行先回 HOME**：若尚未记录默认观测位姿，才引导用户通过 `manage_visual_grasp_pose(action='enter_drag')` 手扶自由拖动摆好观测位姿并用 `record_and_detect` 锁定记录并识别；若已有默认观测位姿（`has_observation_pose=True`），当用户说「开始抓取 / 执行抓取 / 抓取 <物体>」时，必须调用 `manage_visual_grasp_pose(action='execute_grasp', target=...)` 直接执行抓取，**严禁再误调用 `enter_drag` 重新进入自由拖动**！仅当用户明确说「开始拖动 / 重新拖动 / 设新位姿」时才可调用 `enter_drag`；若用户明确说「用默认位姿抓 XX / 沿用默认位姿」则传 `pose_choice='use_default'` 或调用 `manage_visual_grasp_pose(action='use_default_and_detect')`。当用户要求调整 `threshold` / 增删改识别类别 / 切换 `OBB / GraspNet / AnyGrasp` 时，调用 `configure_visual_grasp`（中文类别请自动转为简洁英文小写，如 `水杯->cup`）。\n"
             "4. **铁律（严禁空口声称已生成卡片）**：仅输出文字绝不会在界面弹出任何审批/向导卡片！只要本轮需要为用户提供操作卡片（如标定、悬停自测、技能执行），**必须在本轮实际调用对应工具**（如 `open_calibration_wizard` / `propose_skill_execution`）。一旦卡片工具返回成功，禁止重复调用任何工具，直接给出简洁中文说明即可。\n"
             "5. **禁止输出重复文本或伪造卡片**：只输出一次最终简洁说明，**严禁在正文里手写 `[安全审批卡片]`、编造不存在的快捷键（如 `Ctrl+S`、`Esc`、`Enter`）或未测量的系数数值**——真实交互卡片由系统自动附着在消息下方。"
@@ -345,6 +349,10 @@ class EmbodiedReActEngine:
                     _emit({"type": "card", "card": last_card.model_dump(mode="json")})
                     if isinstance(tres.data, dict) and isinstance(tres.data.get("deterministic_reply"), str) and tres.data["deterministic_reply"].strip():
                         deterministic_final_reply = tres.data["deterministic_reply"].strip()
+                        if tres.proposed_graph is None:
+                            last_graph = None
+                            if not tres.data.get("skill"):
+                                matched_skill = ""
                 if isinstance(tres.data, dict) and tres.data.get("open_panel"):
                     open_panel = str(tres.data["open_panel"])
                 if tc.name == "propose_skill_execution" and tres.ok and tres.data.get("skill"):

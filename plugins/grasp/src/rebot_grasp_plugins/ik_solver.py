@@ -107,7 +107,8 @@ class ChainedPinocchioIK:
 
         mjcf = resolve_asset_path(robot.assets.mjcf)
         self._model = _collision_model(str(mjcf), mjcf.stat().st_mtime_ns)
-        self.wall = _workspace_model(str(mjcf), mjcf.stat().st_mtime_ns, tuple(robot.joint_offset_rad))
+        from rebot_contracts.workspace import RightWall
+        self.wall = RightWall.from_robot(robot)
         try:
             self.wall.check_acceptance(robot)
         except Exception:
@@ -118,6 +119,45 @@ class ChainedPinocchioIK:
         self._jaws = [self._model.joint(n).qposadr[0] for n in ("joint7", "joint_left", "joint_right")]
         self.last_collision = ""
 
+    def _dock_unfold_clear(self, a: np.ndarray, b: np.ndarray) -> bool:
+        """Allow unfolding straight up from the mechanical folded dock when initial dock steps have
+        only the sub-2 mm link2/link5 convex-hull graze and all subsequent steps are fully clear."""
+        if not (abs(float(a[1])) < 0.05 and abs(float(a[2])) < 0.05 and float(b[1]) > 0.06 and float(b[2]) > 0.06):
+            return False
+        n = max(1, int(np.ceil(np.max(np.abs(b - a)) / 0.02)))
+        m, d = self._model, self._data
+        pts = np.linspace(a, b, n + 1)
+        first_clear_idx: int | None = None
+        with self._mj_lock:
+            for idx, q in enumerate(pts):
+                if abs(float(q[1])) >= 0.05 and abs(float(q[2])) >= 0.05:
+                    first_clear_idx = idx
+                    break
+                d.qpos[self._arm] = q + self.dyn.joint_offset
+                for gap in (0.0, 0.025, 0.05):
+                    d.qpos[self._jaws] = gap
+                    mujoco.mj_fwdPosition(m, d)
+                    for contact in d.contact:
+                        if contact.dist <= 0:
+                            pair = {m.body(m.geom_bodyid[g]).name for g in contact.geom}
+                            if pair != {"link2", "link5"} or float(contact.dist) < -0.002:
+                                return False
+        if first_clear_idx is None:
+            return False
+        if self.self_collision_free(pts[first_clear_idx], b):
+            self.last_collision = ""
+            return True
+        return False
+
+    def path_collision_free(self, a, b) -> bool:
+        """Self-collision check with folded-dock upward unfold sub-2mm hull-graze exemption."""
+        a_arr, b_arr = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+        if not np.isfinite([a_arr, b_arr]).all():
+            return False
+        if self.self_collision_free(a_arr, b_arr):
+            return True
+        return self._dock_unfold_clear(a_arr, b_arr)
+
     def segment_clear(self, start, end) -> bool:
         """Sample the same joint-space segment as smoothstep, including both endpoints."""
         a, b = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
@@ -126,7 +166,7 @@ class ChainedPinocchioIK:
         if not self.wall.segment_safe(a, b):
             self.last_collision = "right_wall"
             return False
-        return self.self_collision_free(a, b)
+        return self.path_collision_free(a, b)
 
     def self_collision_free(self, a, b) -> bool:
         """Geometry only. The caller is responsible for its task's workspace."""

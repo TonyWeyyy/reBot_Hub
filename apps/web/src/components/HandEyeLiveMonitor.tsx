@@ -69,6 +69,8 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
   const camId = session.cam_id || (session.mode === "eye_to_hand" ? "front_rgb" : "wrist_rgbd");
   const isEth = session.mode === "eye_to_hand";
   const isAuto = session.workflow_mode === "auto";
+  const gravityGated = backend === "real" && Boolean(session.gravity_stale);
+  const unboundShared = backend === "real" && Boolean(session.saved_shared) && session.assembly_bound === false;
   const liveDet = session.live_detection;
   const lastResult = session.last_result;
   const evalData = lastResult?.evaluation;
@@ -162,6 +164,24 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
         </span>
       </div>
 
+      {gravityGated && (
+        <div className="rb-sdui-inline-status is-warn">
+          <ShieldAlert size={12} style={{ flexShrink: 0 }} />
+          <span>
+            当前装配重力补偿待复核（gravity_stale=True），L0 暂禁真机自由拖动与自动多视角运动。请先完成受保护的重力补偿验证，或先失能电机、人工托举摆姿后直接点击「采集样本」完成手动标定。
+          </span>
+        </div>
+      )}
+
+      {unboundShared && (
+        <div className="rb-sdui-inline-status is-warn">
+          <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+          <span>
+            检测到历史共享标定，但未绑定当前装配/相机（assembly_bound=False），真机手掌追踪与视觉抓取无法直接复用；请重新采集 ≥4 组样本并求解绑定。
+          </span>
+        </div>
+      )}
+
       {/* Auto Calibration Progress & Terminal Failure/Cancel Banner */}
       {session.auto_progress && (session.auto_running || session.auto_progress.active) && (
         <div className="rb-he-progress">
@@ -222,14 +242,20 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
                 <button
                   type="button"
                   className="rb-btn rb-btn-primary"
-                  disabled={Boolean(busy)}
+                  disabled={Boolean(busy) || gravityGated}
+                  title={
+                    gravityGated
+                      ? "当前装配重力补偿待复核（gravity_stale=True），暂禁真机自动多视角标定；请先完成重力验证或使用「3D 预演」/失能手动采帧"
+                      : undefined
+                  }
                   onClick={() =>
                     void runAction("auto", async () => {
                       if (backend === "real" && onConfirmStartAuto) {
                         const ok = await onConfirmStartAuto();
                         if (!ok) return;
                       }
-                      const targetExecMode: ExecutionMode = backend === "real" ? "REAL_AUTO" : "SIM_RUN";
+                      const targetExecMode: ExecutionMode =
+                        backend === "real" ? (executionMode === "REAL_STEP" ? "REAL_STEP" : "REAL_AUTO") : "SIM_RUN";
                       const r = await client.startAutoHandEye({
                         mode: session.mode,
                         cam_id: camId,
@@ -283,7 +309,12 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
               <button
                 type="button"
                 className="rb-btn rb-btn-primary"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || gravityGated}
+                title={
+                  gravityGated
+                    ? "当前装配重力补偿待复核（gravity_stale=True），暂禁真机自由拖动；请先完成重力验证，或失能后人工托举摆姿并点击「采集样本」"
+                    : undefined
+                }
                 onClick={() =>
                   void runAction("drag_on", async () => {
                     const r = await client.enterHandEyeDrag();
@@ -341,7 +372,12 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
         <button
           type="button"
           className="rb-btn rb-btn-primary"
-          disabled={Boolean(busy) || session.sample_count < 4}
+          disabled={
+            Boolean(busy) ||
+            (backend === "real"
+              ? (session.valid_count ?? session.sample_count) < 4
+              : session.sample_count < 4)
+          }
           onClick={() =>
             void runAction("solve", async () => {
               const res = await client.solveHandEye({

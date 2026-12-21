@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RightWallAcceptance } from "./RightWallAcceptance";
 import { createPortal } from "react-dom";
 import {
   Activity,
@@ -41,9 +42,10 @@ interface MotorStudioViewProps {
   safety?: SafetyStatus;
   real?: boolean;
   client: ReBotClient;
+  onOpenCalibration?: () => void;
 }
 
-export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety, real }) => {
+export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety, real, onOpenCalibration }) => {
   const [status, setStatus] = useState<MotorStudioStatus | null>(null);
   const [catalog, setCatalog] = useState<MotorStudioCatalog | null>(null);
   const [viewMode, setViewMode] = useState<"arm" | "general">("arm");
@@ -120,7 +122,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
       }
     } catch (err) {
       setStatus(null);
-      setErrMsg(`加载电机总线状态失败: ${String(err)}`);
+      setErrMsg(`加载电机总线状态失败: ${formatApiErr(err)}`);
     }
   }, [client]);
 
@@ -367,7 +369,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
       URL.revokeObjectURL(url);
       setBannerMsg(`已导出 7 关节参数表：${res.filename}`);
     } catch (err) {
-      setErrMsg(`导出 TSV 失败: ${String(err)}`);
+      setErrMsg(`导出 TSV 失败: ${formatApiErr(err)}`);
     } finally {
       setBusy("");
     }
@@ -432,7 +434,13 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               (safety.motion_safety_scope === "normal" ? "专项保护未启用" : "监测中") : "专项边界待验收")}</span>
           {real && <span>重力参数 · {safety.gravity_stale ? "待验证" : "已验证"}</span>}
         </div>
-        <details open={Boolean(safety.right_guard_reason || (real && !safety.right_wall_verified))} style={{ marginTop: 8, fontSize: 12 }}>
+        {real && <RightWallAcceptance key={safety.right_wall_signature} client={client} safety={safety} onOpenCalibration={onOpenCalibration} />}
+        {safety.right_guard_details && Object.keys(safety.right_guard_details).length > 0 &&
+          <details style={{marginTop: 8, fontSize: 12}}>
+            <summary>最近保护触发详情</summary>
+            <pre style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{JSON.stringify(safety.right_guard_details, null, 2)}</pre>
+          </details>}
+        <details open={Boolean(safety.right_guard_reason)} style={{ marginTop: 8, fontSize: 12 }}>
           <summary>装配标识与越界恢复</summary>
           {safety.right_wall_signature && <code style={{overflowWrap:"anywhere"}}>{safety.right_wall_signature}</code>}
           <p>底座中心朝工作台前方，右侧为 −Y。触及边界后禁止自动归位。由现场人员隔离危险、可靠支撑机械臂，
@@ -858,7 +866,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                   setSelectedKey(r.motor.key);
                   setBannerMsg(`已添加手动调试卡片 ${r.motor.vendor} ${r.motor.can_id_hex}`);
                 } catch (err) {
-                  setErrMsg(`添加失败: ${String(err)}`);
+                  setErrMsg(`添加失败: ${formatApiErr(err)}`);
                 }
               }}
             >
@@ -939,6 +947,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                   <button
                     type="button"
                     className="rb-mini-btn"
+                    disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                     onClick={() => void runAction("refresh", m)}
                     title="刷新该电机遥测状态"
                   >
@@ -947,6 +956,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                   <button
                     type="button"
                     className="rb-mini-btn"
+                    disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                     onClick={() => {
                       setSelectedKey(m.key);
                       setZeroConfirmed(false);
@@ -973,19 +983,19 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               {selectedMotor.model} · CAN {selectedMotor.can_id_hex} / Master {selectedMotor.master_id_hex}）
             </span>
             <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
-              <button type="button" className="rb-mini-btn" disabled={Boolean(busy)} onClick={() => void runAction("ping")} title="发送 CAN Ping 读取电机在线状态与 MCU 芯片 ID">
+              <button type="button" className="rb-mini-btn" disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))} onClick={() => void runAction("ping")} title="发送 CAN Ping 读取电机在线状态与 MCU 芯片 ID">
                 Ping
               </button>
-              <button type="button" className="rb-mini-btn" disabled={Boolean(busy)} onClick={() => void runAction("refresh")}>
+              <button type="button" className="rb-mini-btn" disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))} onClick={() => void runAction("refresh")}>
                 刷新状态
               </button>
-              <button type="button" className="rb-mini-btn" disabled={Boolean(busy)} onClick={() => void runAction("fault_report")}>
+              <button type="button" className="rb-mini-btn" disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))} onClick={() => void runAction("fault_report")}>
                 查故障码
               </button>
-              <button type="button" className="rb-mini-btn" disabled={Boolean(busy)} onClick={() => void runAction("clear_fault")}>
+              <button type="button" className="rb-mini-btn" disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))} onClick={() => void runAction("clear_fault")}>
                 清除故障
               </button>
-              <button type="button" className="rb-mini-btn" disabled={Boolean(busy)} onClick={() => void runAction("store_params")}>
+              <button type="button" className="rb-mini-btn" disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))} onClick={() => void runAction("store_params")}>
                 保存 Flash
               </button>
               <button
@@ -1003,7 +1013,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               <button
                 type="button"
                 className="rb-btn rb-btn-ok"
-                disabled={Boolean(busy) || real}
+                disabled={Boolean(busy) || real || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                 onClick={() => void runAction("enable")}
                 title="单独使能该电机（请确认机械臂处于安全支撑姿态）"
               >
@@ -1013,14 +1023,14 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               <button
                 type="button"
                 className="rb-btn"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                 onClick={() => void runAction("stop")}
                 title="发送零速度阻尼停止帧"
               >
                 <Square size={11} />
                 急停阻尼
               </button>
-              <button type="button" className="rb-btn rb-btn-danger" disabled={Boolean(busy)} onClick={() => void runAction("disable")}>
+              <button type="button" className="rb-btn rb-btn-danger" disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))} onClick={() => void runAction("disable")}>
                 <Square size={11} />
                 失能停止
               </button>
@@ -1208,7 +1218,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                         .toUpperCase()}（Ping 校验: ${r.verified ? "PASS" : "未响应"}）`
                     );
                   } catch (err) {
-                    setErrMsg(`改写 CAN ID 失败: ${String(err)}`);
+                    setErrMsg(`改写 CAN ID 失败: ${formatApiErr(err)}`);
                   } finally {
                     setBusy("");
                   }
@@ -1523,7 +1533,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                             `已恢复 B601-RS 安全出厂默认参数（更新 ${r.updated_count} 项，跳过未变 ${r.skipped_count} 项）`
                           );
                         } catch (err) {
-                          setErrMsg(`写入默认参数失败: ${String(err)}`);
+                          setErrMsg(`写入默认参数失败: ${formatApiErr(err)}`);
                         } finally {
                           setBusy("");
                         }
@@ -1541,7 +1551,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                             `TSV 差异导入完成：写入并保存 ${res.updated_count} 项差异参数，跳过未变化 ${res.skipped_count} 项。`
                           );
                         } catch (err) {
-                          setErrMsg(`导入 TSV 失败: ${String(err)}`);
+                          setErrMsg(`导入 TSV 失败: ${formatApiErr(err)}`);
                         } finally {
                           setBusy("");
                         }

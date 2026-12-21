@@ -3859,6 +3859,40 @@ html[data-rebot-theme="crystal"] .rb-prism-rim::before {
   gap: 6px;
   padding-top: 2px;
 }
+.rb-teach-console {
+  border-color: var(--accent-border);
+  gap: 10px;
+}
+.rb-teach-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--text-2);
+  padding: 6px 10px;
+  border-radius: var(--r-xs);
+  background: var(--bg-well);
+}
+.rb-teach-alert {
+  font-size: 11px;
+  color: var(--warn, #d97706);
+  padding: 6px 10px;
+  border-radius: var(--r-xs);
+  background: var(--bg-well);
+  border: 1px solid var(--warn-border, #f59e0b);
+}
+.rb-teach-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--bg-well);
+  overflow: hidden;
+}
+.rb-teach-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
 
 /* ── Beginner QuickStart Modal & Dismissible Tip Banner ─────────────────── */
 .rb-tip-banner {

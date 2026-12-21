@@ -302,3 +302,113 @@ def test_tactile_reconnect_log_throttled_and_optional_camera_info(monkeypatch: p
     ok_logs = [e for e in logged if e[1] == "tactile_reconnected"]
     assert len(fail_logs) == 1 and fail_logs[0][2] == "WARNING"
     assert len(ok_logs) == 1 and ok_logs[0][2] == "INFO"
+
+
+def test_v13_tactile_restore_and_single_frame_glitch_tolerance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+    import yaml
+    from rebot_contracts import load_profile, v13
+    from rebot_sensor_daemon.tactile.sen0705_rs485 import SEN0705TactileDriver
+
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
+    profile = load_profile(Path("configs/profiles/b601_rs_workstation.yaml"))
+    robot = profile.primary_robot()
+    robot.calibration_status.tactile_stale = False
+    calib_dir = tmp_path / "calibrations" / robot.robot_id
+    calib_dir.mkdir(parents=True, exist_ok=True)
+    raw_l = np.full((4, 8), 12.5, dtype=np.float32)
+    raw_r = np.full((4, 8), 7.25, dtype=np.float32)
+    (calib_dir / "tactile_l1_l6_latest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "robot_id": robot.robot_id,
+                "model": "V13.1",
+                "report_sha256": v13.DIGEST,
+                "serials": list(v13.SERIALS),
+                "gains": list(v13.GAINS),
+                "baseline_left_4x8": np.zeros((4, 8)).tolist(),
+                "baseline_right_4x8": np.zeros((4, 8)).tolist(),
+                "raw_baseline_left_4x8": raw_l.tolist(),
+                "raw_baseline_right_4x8": raw_r.tolist(),
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    daemon = ReBotSensorDaemon(profile, force_mock=False)
+    driver = SEN0705TactileDriver(left_port="/dev/nonexistent_l", right_port="/dev/nonexistent_r")
+    driver.require_v13 = True
+    assert daemon._restore_persisted_tactile_calibration(driver, strict=True) is True
+    assert daemon._verified_pair is True
+    assert daemon._pair_stage == "done"
+    assert not robot.calibration_status.tactile_stale
+    assert np.allclose(driver._baseline_l, raw_l)
+    assert np.allclose(driver._baseline_r, raw_r)
+
+    # Simulate single-frame partial read glitch followed by normal frame, then disconnect + reconnect.
+    frames_out: list[object] = []
+    reads = [(True, True), (True, False), (True, True), (False, False)]
+    idx = {"i": 0}
+    pressure = np.zeros((4, 8), dtype=np.float32)
+    driver._ser_left = object()
+    driver._ser_right = object()
+    driver._has_ever_read = True
+    reopened = {"count": 0}
+
+    def fake_open() -> None:
+        reopened["count"] += 1
+        driver._ser_left = object()
+        driver._ser_right = object()
+        driver._consecutive_failures = 0
+
+    def fake_read() -> tuple[np.ndarray, np.ndarray]:
+        i = idx["i"]
+        idx["i"] += 1
+        if i >= len(reads):
+            daemon._stop_evt.set()
+            return pressure, pressure
+        drv_ok, pair_ok = reads[i]
+        driver.last_pair_complete = pair_ok
+        driver._consecutive_failures = 0 if drv_ok else driver._max_consecutive_failures
+        return pressure, pressure
+
+    monkeypatch.setattr(driver, "open", fake_open)
+    monkeypatch.setattr(driver, "read_raw_arrays", fake_read)
+
+    class _CaptureChan:
+        def write(self, frame: object) -> None:
+            frames_out.append(frame)
+
+    daemon._tactile_opened = True
+    daemon._tactile_retry_interval_s = 0.01
+    daemon._tactile_loop(driver, _CaptureChan())  # type: ignore[arg-type]
+
+    assert frames_out[0].sensor_ok is True and frames_out[0].v13_verified is True  # type: ignore[attr-defined]
+    assert frames_out[1].sensor_ok is False and frames_out[1].v13_verified is False  # type: ignore[attr-defined]
+    assert frames_out[2].sensor_ok is True and frames_out[2].v13_verified is True  # type: ignore[attr-defined]
+    assert daemon._verified_pair is True
+    assert not robot.calibration_status.tactile_stale
+    assert reopened["count"] == 1
+
+    # Reconnect after a real disconnect restores verified state & baselines.
+    daemon._stop_evt.clear()
+    driver._consecutive_failures = driver._max_consecutive_failures
+    driver._baseline_l.fill(0.0)
+    driver._baseline_r.fill(0.0)
+    idx["i"] = 0
+
+    def fake_read_once() -> tuple[np.ndarray, np.ndarray]:
+        driver.last_pair_complete = True
+        driver._consecutive_failures = 0
+        daemon._stop_evt.set()
+        return pressure, pressure
+
+    monkeypatch.setattr(driver, "read_raw_arrays", fake_read_once)
+    daemon._tactile_opened = True
+    daemon._tactile_loop(driver, _CaptureChan())  # type: ignore[arg-type]
+    assert reopened["count"] == 2
+    assert daemon._verified_pair is True
+    assert not robot.calibration_status.tactile_stale
+    assert np.allclose(driver._baseline_l, raw_l)
+    assert np.allclose(driver._baseline_r, raw_r)

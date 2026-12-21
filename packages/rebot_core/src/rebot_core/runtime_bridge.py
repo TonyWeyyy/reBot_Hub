@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from rebot_contracts import (
@@ -169,7 +169,24 @@ class HubRuntimeBridge:
             prof = self.profile
             assets = prof.primary_robot().assets
             compiled = None
-            if self.backend_name in ("mujoco", "real") or not (Path(assets.urdf).is_file() and Path(assets.mjcf).is_file()):
+            manifest_stale = False
+            urdf_p = Path(assets.urdf)
+            mjcf_p = Path(assets.mjcf)
+            if urdf_p.is_file() and mjcf_p.is_file():
+                try:
+                    import json as _json
+                    mf = _json.loads(urdf_p.with_name("threejs_manifest.json").read_text())
+                    if mf.get("assembly_hash") != assets.compiled_hash:
+                        manifest_stale = True
+                except (OSError, ValueError):
+                    manifest_stale = True
+            else:
+                manifest_stale = True
+            need_rebuild = (
+                manifest_stale
+                or (prof.assembly.wrist_mount != "none" and not prof.assembly.camera_model)
+            )
+            if need_rebuild:
                 from rebot_urdf_studio import build_and_sync_profile
 
                 res = build_and_sync_profile(prof)
@@ -418,7 +435,7 @@ class HubRuntimeBridge:
         return None
 
     def read_camera(
-        self, cam_id: str = "wrist_rgbd", *, max_age_s: float | None = None
+        self, cam_id: str = "wrist_rgbd", *, max_age_s: float | None = None, include_depth: bool = True
     ) -> tuple[np.ndarray, np.ndarray | None, CameraFrameMeta] | None:
         if self.sensor_daemon is not None:
             if cam_id in self.sensor_daemon.camera_warming or self.sensor_daemon.camera_switching(cam_id):
@@ -426,16 +443,46 @@ class HubRuntimeBridge:
             ring = self.sensor_daemon.cam_rings.get(cam_id)
             if ring is not None:
                 try:
-                    return ring.read_latest(max_age_s=max_age_s)
+                    return ring.read_latest(max_age_s=max_age_s, include_depth=include_depth)
                 except (TypeError, ValueError, BufferError):
                     return None
         ring = self._cam_rings.get(cam_id)
         if ring is not None:
             try:
-                return ring.read_latest(max_age_s=max_age_s)
+                return ring.read_latest(max_age_s=max_age_s, include_depth=include_depth)
             except (TypeError, ValueError, BufferError):
                 return None
         return None
+
+    @property
+    def shm_prefix(self) -> str:
+        return self._shm_prefix
+
+    def bump_hb_seq(self, min_next: int) -> int:
+        with self._cmd_lock:
+            target = max(self._hb_seq + 1, int(min_next))
+            self._hb_seq = target
+            return target
+
+    def release_camera_exclusive(self, cam_id: str, timeout_s: float = 3.0) -> Any:
+        if self.sensor_daemon is not None and hasattr(self.sensor_daemon, "release_camera_exclusive"):
+            return self.sensor_daemon.release_camera_exclusive(cam_id, timeout_s=timeout_s)
+        return None
+
+    def restore_camera_exclusive(self, cam_id: str) -> bool:
+        if self.sensor_daemon is not None and hasattr(self.sensor_daemon, "restore_camera_exclusive"):
+            return bool(self.sensor_daemon.restore_camera_exclusive(cam_id))
+        return True
+
+    def is_camera_exclusively_released(self, cam_id: str) -> bool:
+        if self.sensor_daemon is not None and hasattr(self.sensor_daemon, "is_camera_exclusively_released"):
+            return bool(self.sensor_daemon.is_camera_exclusively_released(cam_id))
+        return False
+
+    def wait_for_camera_frame(self, cam_id: str, last_seq: int, timeout_s: float = 0.015) -> int:
+        if self.sensor_daemon is not None and hasattr(self.sensor_daemon, "wait_for_camera_frame"):
+            return int(self.sensor_daemon.wait_for_camera_frame(cam_id, last_seq, timeout_s=timeout_s))
+        return 0
 
     def read_camera_fused(
         self,
@@ -501,16 +548,15 @@ class HubRuntimeBridge:
                 return None
         return None
 
-    def rebind_cameras(self, cameras: list[Any], *, skip_manual_bind: bool = False) -> dict[str, Any]:
+    def rebind_cameras(self, cameras: list[Any], *, skip_manual_bind: bool = False,
+                       reuse_unchanged: bool = False) -> dict[str, Any]:
         """Hot-rebind live camera drivers & SHM rings in ReBotSensorDaemon without gateway restart."""
         if self.sensor_daemon is not None and hasattr(self.sensor_daemon, "rebind_cameras"):
-            res = self.sensor_daemon.rebind_cameras(cameras, skip_manual_bind=skip_manual_bind)
-            # Prune stale camera metas from belief store
-            active = set(self.active_camera_ids())
+            res = self.sensor_daemon.rebind_cameras(cameras, skip_manual_bind=skip_manual_bind,
+                                                     reuse_unchanged=reuse_unchanged)
+            # Even a retained stream may now have a different camera-to-TCP transform.
             with self.belief._lock:
-                for cid in list(self.belief.camera_metas.keys()):
-                    if cid not in active:
-                        self.belief.camera_metas.pop(cid, None)
+                self.belief.camera_metas.clear()
             return res
         return {"ok": False, "error": "sensor_daemon_not_embedded"}
 
@@ -556,6 +602,54 @@ class HubRuntimeBridge:
                                     active_mode=ControlMode.DISCONNECTED, estop_latched=True,
                                     estop_source="rt_rpc_unreachable")
             return SafetyStatus(robot_id=self.robot_id, rt_connected=False)
+
+    def commission_right_wall(self, record: dict) -> SafetyStatus:
+        if self.backend_name != "real":
+            raise RuntimeError("仅真机版可提交现场验收")
+        if self.rt_daemon is not None:
+            status = self.rt_daemon.commission_right_wall(record)
+        elif self._rpc_client is not None:
+            status = self._rpc_status({"op": "commission_right_wall", "record": record})
+        else:
+            raise RuntimeError("实时服务未连接")
+        if not status.right_wall_verified or status.right_wall_signature != record["signature"]:
+            raise RuntimeError("实时服务未确认当前装配的验收记录，请刷新核对")
+        self.belief.update_safety(status)
+        return status
+
+    def start_right_wall_brake_probe(self, stroke_rad: float = 0.24, speed_rad_s: float = 0.45) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.start_right_wall_brake_probe(stroke_rad=stroke_rad, speed_rad_s=speed_rad_s)
+        if self._rpc_client is not None:
+            try:
+                return self._rpc_client.call({
+                    "op": "start_right_wall_brake_probe",
+                    "stroke_rad": float(stroke_rad),
+                    "speed_rad_s": float(speed_rad_s),
+                })
+            except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                return {"ok": False, "error": f"实时服务通讯失败: {exc}"}
+        return {"ok": False, "error": "实时服务未连接"}
+
+    def get_right_wall_brake_probe(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_right_wall_brake_probe()
+        if self._rpc_client is not None:
+            try:
+                return self._rpc_client.call({"op": "get_right_wall_brake_probe"})
+            except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                return {"ok": False, "active": False, "done": False, "aborted": False, "reason": f"rpc_error: {exc}"}
+        return {"ok": False, "active": False, "done": False, "aborted": False, "reason": "disconnected"}
+
+    def stop_right_wall_brake_probe(self, reason: str = "stopped_by_caller") -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.stop_right_wall_brake_probe(reason)
+        if self._rpc_client is not None:
+            try:
+                return self._rpc_client.call({"op": "stop_right_wall_brake_probe", "reason": str(reason)})
+            except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                return {"ok": False, "active": False, "done": False, "aborted": False, "reason": f"rpc_error: {exc}"}
+        return {"ok": False, "active": False, "done": False, "aborted": False, "reason": "disconnected"}
 
     def enable_motors(self) -> SafetyStatus:
         if self.rt_daemon is not None:
@@ -661,6 +755,13 @@ class HubRuntimeBridge:
             return self._rpc_client.call({"op": "motor_telemetry"})
         return {"ok": False, "error": "no_rt_backend"}
 
+    def get_calibration_runtime(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_calibration_runtime()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "get_calibration_runtime"})
+        return {"ok": False, "error": "no_rt_backend"}
+
     def set_mit_gains(self, kp: list[float], kd_near: list[float], kd_far: list[float]) -> dict[str, Any]:
         if self.rt_daemon is not None:
             self.rt_daemon.set_mit_gains(kp, kd_near, kd_far)
@@ -680,6 +781,7 @@ class HubRuntimeBridge:
         max_dev_rad: float = 0.09,
         kp_probe: list[float] | None = None,
         kd_probe: list[float] | None = None,
+        expected_safety_epoch: int | None = None,
     ) -> dict[str, Any]:
         qt = [float(x) for x in q_target[:6]]
         if self.rt_daemon is not None:
@@ -692,6 +794,7 @@ class HubRuntimeBridge:
                 max_dev_rad=float(max_dev_rad),
                 kp_probe=kp_probe,
                 kd_probe=kd_probe,
+                expected_safety_epoch=expected_safety_epoch,
             )
         if self._rpc_client is not None:
             payload: dict[str, Any] = {
@@ -702,6 +805,7 @@ class HubRuntimeBridge:
                 "settle_timeout_s": float(settle_timeout_s),
                 "capture_s": float(capture_s),
                 "max_dev_rad": float(max_dev_rad),
+                "expected_safety_epoch": expected_safety_epoch,
             }
             if kp_probe is not None:
                 payload["kp_probe"] = [float(x) for x in kp_probe[:6]]
@@ -825,6 +929,14 @@ class HubRuntimeBridge:
             return self._rpc_client.call({"op": "gripper_force_release"})
         return {"ok": False, "error": "no_rt_backend"}
 
+    def set_gripper_target(self, target_deg: float) -> dict[str, Any]:
+        val = float(target_deg)
+        if self.rt_daemon is not None:
+            return self.rt_daemon.set_gripper_target(val)
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "set_gripper_target", "target_deg": val})
+        return {"ok": False, "error": "no_rt_backend"}
+
     def assembly_update(self, action: str, profile: HardwareProfile | None = None):
         if self.rt_daemon is not None:
             result = self.rt_daemon.assembly_update(action, profile)
@@ -875,6 +987,8 @@ class HubRuntimeBridge:
         gravity_static_base_offset_nm: list[float] | None = None,
         gravity_static_base_hash: str | None = None,
         gravity_stale: bool | None = None,
+        gravity_verified_digest: str | None = None,
+        expected_safety_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Hot-reload calibrated gravity_ff_scale, bounded bias, payload delta, static delta, and static_base_v2 into L0 RT daemon."""
         svals = [float(x) for x in gravity_static_delta] if gravity_static_delta is not None else None
@@ -897,12 +1011,15 @@ class HubRuntimeBridge:
                 gravity_static_base_offset_nm=sb_off,
                 gravity_static_base_hash=gravity_static_base_hash,
                 gravity_stale=gravity_stale,
+                gravity_verified_digest=gravity_verified_digest,
+                expected_safety_epoch=expected_safety_epoch,
             )
         if self._rpc_client is not None:
             payload: dict[str, Any] = {
                 "op": "set_gravity_scale",
                 "gravity_ff_scale": vals,
                 "gravity_stale": gravity_stale,
+                "expected_safety_epoch": expected_safety_epoch,
             }
             if bvals is not None:
                 payload["gravity_ff_bias_nm"] = bvals
@@ -921,6 +1038,8 @@ class HubRuntimeBridge:
                 payload["gravity_static_base_offset_nm"] = sb_off
             if gravity_static_base_hash is not None:
                 payload["gravity_static_base_hash"] = str(gravity_static_base_hash)
+            if gravity_verified_digest is not None:
+                payload["gravity_verified_digest"] = str(gravity_verified_digest)
             return self._rpc_client.call(payload)
         return {"ok": False, "error": "no_rt_backend"}
 
@@ -938,19 +1057,24 @@ class HubRuntimeBridge:
         if self.sensor_daemon is not None:
             self.sensor_daemon.reload_handeye(cam_id)
 
-    def set_free_teach(self, active: bool, *, holder: str = "kinesthetic_teach") -> SafetyStatus:
+    def set_free_teach(self, active: bool, *, holder: str = "kinesthetic_teach", require_enabled: bool = False,
+                       expected_safety_epoch: int | None = None) -> SafetyStatus:
         """Enter or exit L0 zero-stiffness gravity-compensated FREE_TEACH mode."""
         if active:
             st_cur = self.get_safety_status()
             if not st_cur.motors_enabled:
+                if require_enabled:
+                    raise RuntimeError("电机已失能，禁止自动使能")
                 self.enable_motors()
-            lease = self.acquire_motion_lease(holder, ControlMode.FREE_TEACH, auto_enable_in_sim=True)
+            lease = self.acquire_motion_lease(holder, ControlMode.FREE_TEACH, auto_enable_in_sim=True,
+                                              expected_safety_epoch=expected_safety_epoch)
             self._free_teach_lease_id = lease.lease_id
             st = self.get_safety_status()
         else:
             ft_lid = getattr(self, "_free_teach_lease_id", None)
+            # A missing ID must never mean "release whichever controller is active".
+            st = self.release_motion_lease(ft_lid) if ft_lid else self.get_safety_status()
             self._free_teach_lease_id = None
-            st = self.release_motion_lease(ft_lid)
         self.belief.update_safety(st)
         return st
 
@@ -970,8 +1094,13 @@ class HubRuntimeBridge:
                 self.update_cartesian_impedance(config, recenter=False)
             lease = self.acquire_motion_lease(holder, ControlMode.CARTESIAN_IMPEDANCE, auto_enable_in_sim=True)
             self._cart_imp_lease_id = lease.lease_id
-            if config:
-                self.update_cartesian_impedance(config, recenter=False)
+            try:
+                if config:
+                    self.update_cartesian_impedance(config, recenter=False)
+            except Exception:
+                self._cart_imp_lease_id = None
+                self.release_motion_lease(lease.lease_id)
+                raise
             st = self.get_safety_status()
         else:
             imp_lid = getattr(self, "_cart_imp_lease_id", None)
@@ -1031,8 +1160,13 @@ class HubRuntimeBridge:
                 self.update_tcp_pivot(config, recenter=False)
             lease = self.acquire_motion_lease(holder, ControlMode.TCP_PIVOT, auto_enable_in_sim=True)
             self._tcp_pivot_lease_id = lease.lease_id
-            if config:
-                self.update_tcp_pivot(config, recenter=False)
+            try:
+                if config:
+                    self.update_tcp_pivot(config, recenter=False)
+            except Exception:
+                self._tcp_pivot_lease_id = None
+                self.release_motion_lease(lease.lease_id)
+                raise
             st = self.get_safety_status()
         else:
             piv_lid = getattr(self, "_tcp_pivot_lease_id", None)
@@ -1118,6 +1252,7 @@ class HubRuntimeBridge:
         mode: ControlMode,
         *,
         auto_enable_in_sim: bool = True,
+        expected_safety_epoch: int | None = None,
     ) -> LeaseInfo:
         from rebot_contracts.workspace import motion_scope, MotionSafetyScope
         st = self.get_safety_status()
@@ -1133,7 +1268,8 @@ class HubRuntimeBridge:
             self.enable_motors()
         if self.rt_daemon is not None:
             try:
-                lease = self.rt_daemon.acquire_lease(holder, mode, motion_scope(holder))
+                lease = self.rt_daemon.acquire_lease(holder, mode, motion_scope(holder),
+                                                      expected_safety_epoch=expected_safety_epoch)
             except RuntimeError as exc:
                 msg = str(exc)
                 if "Lease currently held by " in msg:
@@ -1142,7 +1278,9 @@ class HubRuntimeBridge:
             self.leases.acquire(holder, mode, lease_id=lease.lease_id, force=True)
             return lease
         if self._rpc_client is not None:
-            resp = self._rpc_client.call({"op": "acquire_lease", "holder": holder, "mode": int(mode), "scope": motion_scope(holder).value})
+            resp = self._rpc_client.call({"op": "acquire_lease", "holder": holder, "mode": int(mode),
+                                          "scope": motion_scope(holder).value,
+                                          "expected_safety_epoch": expected_safety_epoch})
             if not resp.get("ok"):
                 err_msg = str(resp.get("error", "acquire_lease failed"))
                 if "Lease currently held by " in err_msg:
@@ -1250,43 +1388,81 @@ class HubRuntimeBridge:
         dt_s: float = 0.02,
         dry_run: bool = False,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+        waypoint_intervals_s: list[float] | None = None,
         wait_for_arrival: bool = True,
         arrival_tol_rad: float = 0.05,
         wait_in_mock: bool = False,
         require_arrival: bool = False,
         check_gripper_arrival: bool = True,
         send_vel_ff: bool = False,
+        validate_stop_preview: bool = False,
+        expected_safety_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Stream smooth joint waypoints to L0 paced by physical speed limits and wait for convergence before releasing lease."""
         if not q_waypoints:
             return {"ok": True, "steps": 0, "dry_run": dry_run, "arrived": True, "final_joint_err_rad": 0.0}
 
-        try:
-            from rebot_contracts.workspace import RightWall, motion_scope, MotionSafetyScope
-            protected = motion_scope(holder) != MotionSafetyScope.NORMAL
-            robot = self.profile.primary_robot()
-            key = RightWall.config_key(robot)
-            if protected and getattr(self, "_wall_key", None) != key:
-                # The RT instance owns its acceptance state. Reading the commissioning
-                # record in a planner must never clear that state during a live cycle.
-                self._right_wall = RightWall.from_robot(robot)
-                self._wall_key = key
-            if protected and self.backend_name == "real" and not dry_run and not self._right_wall.check_acceptance(robot):
-                raise ValueError("右侧边界未完成现场验收")
-            start = self.read_joint_state()
-            if self.backend_name == "real" and not dry_run and (start is None or not start.motors_enabled
-                    or not 0 <= time.monotonic_ns() - start.monotonic_ns <= 100_000_000):
-                raise ValueError("缺少实测起点")
-            if protected:
+        def safety_abort(steps):
+            status = self.get_safety_status()
+            return {"ok": False, "steps": steps, "arrived": False, "error": "estop_or_m6_latched",
+                    "safety": {"reason": status.estop_source or status.m6_reason,
+                               "details": status.right_guard_details}}
+
+        def epoch_changed():
+            return (expected_safety_epoch is not None and
+                    self.get_safety_status().safety_fault_epoch != expected_safety_epoch)
+
+        def epoch_abort(steps):
+            return {"ok": False, "steps": steps, "arrived": False, "error": "safety_epoch_changed"}
+
+        from rebot_contracts.workspace import RightWall, motion_scope, MotionSafetyScope
+        protected = motion_scope(holder) != MotionSafetyScope.NORMAL
+        start = self.read_joint_state()
+        if self.backend_name == "real" and not dry_run and (start is None or not start.motors_enabled
+                or not 0 <= time.monotonic_ns() - start.monotonic_ns <= 100_000_000):
+            return {"ok": False, "arrived": False, "steps": 0, "error": "缺少实测起点"}
+        if protected:
+            try:
+                robot = self.profile.primary_robot()
+                key = RightWall.config_key(robot)
+                if getattr(self, "_wall_key", None) != key:
+                    # The RT instance owns its acceptance state. Reading the commissioning
+                    # record in a planner must never clear that state during a live cycle.
+                    self._right_wall = RightWall.from_robot(robot)
+                    self._wall_key = key
+                if self.backend_name == "real" and not dry_run and not self._right_wall.check_acceptance(robot):
+                    raise ValueError(f"{self._right_wall.acceptance_reason}。请到电机与总线核对现场验收")
                 self._right_wall.require_path(start.q_act_rad if start else self.belief.joint_state.q_act_rad, q_waypoints)
-        except Exception as exc:
-            return {"ok": False, "arrived": False, "steps": 0, "error": f"right_wall: {exc}"}
+                if validate_stop_preview:
+                    prev = start.q_act_rad if start else self.belief.joint_state.q_act_rad
+                    points = np.asarray(q_waypoints, dtype=float)[:, :6]
+                    # Smooth interpolation follows one straight joint-space leg.
+                    # Check that full leg so the stopping lead is not clipped at
+                    # each tiny waypoint. Arbitrary paths retain per-point checks.
+                    axis = points[-1] - points[0]
+                    length2 = float(axis @ axis)
+                    u = (points - points[0]) @ axis / length2 if length2 > 1e-16 else np.zeros(len(points))
+                    straight = (np.max(np.abs(points - (points[0] + u[:, None] * axis))) <= 2e-5
+                                and np.all(np.diff(u) >= -1e-8))
+                    preview_points = [points[0], points[-1]] if straight and len(points) > 1 else points
+                    for point in preview_points:
+                        preview = self._right_wall.preview_calibration_segment(prev, point[:6], max_speed_rad_s)
+                        if not preview["ok"]:
+                            return {"ok": False, "steps": 0, "arrived": False,
+                                    "error": "right_wall_stop", "stop_preview": preview}
+                        prev = point[:6]
+            except Exception as exc:
+                return {"ok": False, "arrived": False, "steps": 0, "error": f"right_wall: {exc}"}
         self.belief.set_shadow_trajectory(q_waypoints)
         if dry_run:
             return {"ok": True, "steps": len(q_waypoints), "dry_run": True, "arrived": True, "final_joint_err_rad": 0.0}
 
         speed_cap = max(0.05, min(float(max_speed_rad_s), 1.0))
-        lease = self.acquire_motion_lease(holder, mode)
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "steps": 0, "arrived": False, "error": "cancelled"}
+        lease = self.acquire_motion_lease(holder, mode, expected_safety_epoch=expected_safety_epoch)
         executed = 0
         arrived = False
         last_joint_err = float("inf")
@@ -1303,40 +1479,104 @@ class HubRuntimeBridge:
             q_prev = np.asarray(st0.q_act_rad, dtype=np.float64) if st0 is not None else np.asarray(q_waypoints[0][:6], dtype=np.float64)
             try:
                 if protected:
-                    self._right_wall.require_path(q_prev, q_waypoints)
+                    # The path was already checked above. Recheck the new first leg
+                    # only, so long recordings cannot starve the 200 ms watchdog.
+                    self._right_wall.require_path(q_prev, q_waypoints[:1] if holder == "teach_replay" else q_waypoints)
             except ValueError as exc:
                 return {"ok": False, "steps": 0, "arrived": False, "error": str(exc)}
+            grip_prev = float(st0.gripper_deg) if st0 is not None else float(gripper_deg[0] if grip_seq else gripper_deg)
             last_q = q_waypoints[-1][:6]
             last_g = float(gripper_deg[-1] if grip_seq else gripper_deg)
+
+            def hold_while_paused():
+                # Freeze a single measured pose. Following new measurements
+                # on every heartbeat lets the target drift with the arm.
+                hold_cmd = None
+                while pause_event is not None and pause_event.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if epoch_changed():
+                        return epoch_abort(executed)
+                    measured = self.read_joint_state()
+                    if measured is None or (self.backend_name == "real" and (
+                        not measured.motors_enabled
+                        or not 0 <= time.monotonic_ns() - measured.monotonic_ns <= 100_000_000
+                    )):
+                        return {"ok": False, "steps": executed, "arrived": False, "error": "missing_joint_state"}
+                    if measured.estop_latched or measured.m6_fault_latched:
+                        return safety_abort(executed)
+                    if self.get_safety_status().active_lease.lease_id != lease.lease_id:
+                        return {"ok": False, "steps": executed, "arrived": False, "error": "lease_lost"}
+                    if hold_cmd is None:
+                        hold_cmd = RTCommandPacket(
+                            robot_id=self.robot_id, lease_id=lease.lease_id, mode=mode,
+                            q_des_rad=list(measured.q_act_rad[:6]), dq_des_rad_s=[0.0] * 6,
+                            gripper_deg=float(measured.gripper_deg), max_speed_rad_s=speed_cap,
+                            cbf_enabled=bool(cbf_enabled), tactile_guard_enabled=bool(tactile_guard_enabled),
+                            tactile_force_tier=str(tactile_force_tier), exempt_grasp_center_m=exempt_center_m,
+                            armed=True,
+                        )
+                    self.send_rt_command(hold_cmd)
+                    if cancel_event is None:
+                        time.sleep(dt_s)
+                    elif cancel_event.wait(dt_s):
+                        break
+                return None
 
             for idx, q in enumerate(q_waypoints):
                 if cancel_event is not None and cancel_event.is_set():
                     break
+                if waypoint_intervals_s is not None and self.get_safety_status().active_lease.lease_id != lease.lease_id:
+                    return {"ok": False, "steps": executed, "arrived": False, "error": "lease_lost"}
                 q_arr = np.asarray(q[:6], dtype=np.float64)
                 g_cur = float(gripper_deg[min(idx, len(gripper_deg) - 1)] if grip_seq else gripper_deg)
                 seg_disp = float(np.max(np.abs(q_arr - q_prev)))
                 substeps = 1 if is_fast_mock else max(1, int(np.ceil(seg_disp / max(speed_cap * dt_s, 1e-4))))
+                period = dt_s
+                if waypoint_intervals_s is not None:
+                    duration = max(0.005, waypoint_intervals_s[idx], seg_disp / speed_cap,
+                                   abs(g_cur - grip_prev) / 360.0)
+                    substeps = max(1, int(np.ceil(duration / dt_s)))
+                    period = duration / substeps
                 # Never truncate interpolation: that would violate the commanded speed.
                 dq_sub = (
-                    np.clip((q_arr - q_prev) / max(substeps * dt_s, 1e-3), -speed_cap, speed_cap)
+                    np.clip((q_arr - q_prev) / max(substeps * period, 1e-3), -speed_cap, speed_cap)
                     if send_vel_ff
                     else np.zeros(6, dtype=np.float64)
                 )
                 for s_i in range(1, substeps + 1):
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    st = self.get_safety_status()
-                    if st.estop_latched or st.m6_fault_latched:
-                        return {"ok": False, "steps": executed, "arrived": False, "error": "estop_or_m6_latched"}
+                    if epoch_changed():
+                        return epoch_abort(executed)
                     alpha = s_i / float(substeps)
                     q_interp = (1.0 - alpha) * q_prev + alpha * q_arr
+                    if pause_event is not None and pause_event.is_set():
+                        failure = hold_while_paused()
+                        if failure:
+                            return failure
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    js_chk = self.read_joint_state()
+                    if waypoint_intervals_s is not None and self.backend_name == "real" and (
+                        js_chk is None or not js_chk.motors_enabled
+                        or not 0 <= time.monotonic_ns() - js_chk.monotonic_ns <= 100_000_000
+                    ):
+                        return {"ok": False, "steps": executed, "arrived": False, "error": "missing_joint_state"}
+                    if js_chk is not None:
+                        if js_chk.estop_latched or js_chk.m6_fault_latched:
+                            return safety_abort(executed)
+                    else:
+                        st = self.get_safety_status()
+                        if st.estop_latched or st.m6_fault_latched:
+                            return safety_abort(executed)
                     cmd = RTCommandPacket(
                         robot_id=self.robot_id,
                         lease_id=lease.lease_id,
                         mode=mode,
                         q_des_rad=[float(v) for v in q_interp],
                         dq_des_rad_s=[float(v) for v in dq_sub],
-                        gripper_deg=g_cur,
+                        gripper_deg=grip_prev + alpha * (g_cur - grip_prev) if waypoint_intervals_s is not None else g_cur,
                         max_speed_rad_s=speed_cap,
                         cbf_enabled=bool(cbf_enabled),
                         tactile_guard_enabled=bool(tactile_guard_enabled),
@@ -1346,10 +1586,21 @@ class HubRuntimeBridge:
                     )
                     self.send_rt_command(cmd)
                     executed += 1
-                    time.sleep(dt_s)
+                    if cancel_event is None:
+                        time.sleep(period)
+                    elif cancel_event.wait(period):
+                        break
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                grip_prev = g_cur
                 q_prev = q_arr
                 last_q = [float(v) for v in q_arr]
                 last_g = g_cur
+                if on_progress is not None:
+                    try:
+                        on_progress(idx + 1, len(q_waypoints))
+                    except Exception:
+                        pass
 
             # Hold lease streaming final target until physical arm settles near goal (prevents premature lease drop!)
             if wait_for_arrival and not is_fast_mock and (cancel_event is None or not cancel_event.is_set()):
@@ -1358,10 +1609,23 @@ class HubRuntimeBridge:
                 while time.monotonic() < settle_deadline:
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    st_saf = self.get_safety_status()
-                    if st_saf.estop_latched or st_saf.m6_fault_latched:
-                        return {"ok": False, "steps": executed, "arrived": False, "error": "estop_or_m6_latched"}
+                    if epoch_changed():
+                        return epoch_abort(executed)
+                    if pause_event is not None and pause_event.is_set():
+                        paused_at = time.monotonic()
+                        failure = hold_while_paused()
+                        if failure:
+                            return failure
+                        settle_deadline += time.monotonic() - paused_at
+                        continue
                     js = self.read_joint_state()
+                    if js is not None:
+                        if js.estop_latched or js.m6_fault_latched:
+                            return safety_abort(executed)
+                    else:
+                        st_saf = self.get_safety_status()
+                        if st_saf.estop_latched or st_saf.m6_fault_latched:
+                            return safety_abort(executed)
                     if self.backend_name == "real" and (js is None or not js.motors_enabled
                             or not 0 <= time.monotonic_ns() - js.monotonic_ns <= 100_000_000):
                         return {"ok": False, "steps": executed, "arrived": False, "error":"missing_joint_state"}

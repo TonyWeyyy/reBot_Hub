@@ -3,6 +3,14 @@
 from .belief_store import BeliefStore
 from .kinesthetic_teach import KinestheticTeachManager
 from .mcap_recorder import MCAPBlackboxRecorder, MCAPBlackboxReplayer
+from .teach_keyboard import TeachEvdevKeyListener
+from .teach_path_store import (
+    TaughtPathFile,
+    TaughtPathFrame,
+    TaughtPathMeta,
+    TeachPathStore,
+    sanitize_path_name,
+)
 from .plugin_registry import (
     BasePlugin,
     CallablePlugin,
@@ -40,12 +48,18 @@ __all__ = [
     "PluginExecutionContext",
     "PluginRegistry",
     "PluginResult",
+    "TaughtPathFile",
+    "TaughtPathFrame",
+    "TaughtPathMeta",
+    "TeachEvdevKeyListener",
+    "TeachPathStore",
     "VALID_ACTION_MODES",
     "VALID_GRASP_ALGORITHMS",
     "VALID_MOTION_SPEEDS",
     "VISION_GRASP_SPEED_PRESETS",
     "VisionGraspConfigStore",
     "resolve_motion_speed_profile",
+    "sanitize_path_name",
     "VramSlot",
     "VramSlotManager",
     "WorkerManager",

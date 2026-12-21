@@ -43,6 +43,8 @@ import type {
   PluginManifest,
   RLSummary,
   SkillItem,
+  TaughtPathMeta,
+  TeachReplayPreview,
   TeleopDeviceItem,
   TeleopHardwareProbe,
   TwinPoseFrame,
@@ -54,6 +56,28 @@ import type {
   WorkerSpecItem,
   WorldWatcherStatus,
 } from "./types";
+
+export type WallBrakeProbeStatus = {
+  ok: boolean;
+  active: boolean;
+  done: boolean;
+  aborted: boolean;
+  reason?: string;
+  phase?: string;
+  signature?: string;
+  direction?: number;
+  stroke_deg?: number;
+  v_peak_rad_s?: number;
+  stop_time_ms?: number;
+  stop_dist_deg?: number;
+  max_loop_dt_ms?: number;
+  measured_latency_ms?: number;
+  measured_decel_rad_s2?: number;
+  recommended_latency_s?: number;
+  recommended_min_decel_rad_s2?: number;
+  min_clearance_mm?: number;
+  error?: string;
+};
 
 export class ReBotClient {
   readonly baseUrl: string;
@@ -101,6 +125,7 @@ export class ReBotClient {
       profile_id: string;
       description: string;
       assembly: Record<string, string>;
+      wrist: WristSummary | null;
       cameras: Array<{ cam_id: string; driver: string; role: string }>;
       calibration_status: Record<string, boolean>;
       active: boolean;
@@ -123,6 +148,7 @@ export class ReBotClient {
       max_fk_pos_err_m: number;
       max_fk_rot_err_rad: number;
       max_gravity_err_nm: number;
+      max_inertia_err_kg_m2?: number;
       configs_tested: number;
     };
     snapshot_path: string;
@@ -196,7 +222,7 @@ export class ReBotClient {
 
   robotCommand(
     op: "enable" | "disable" | "safe_home" | "estop" | "clear_estop",
-    opts?: { confirm_viscous_disable?: boolean }
+    opts?: { confirm_viscous_disable?: boolean; disable_on_done?: boolean }
   ): Promise<Record<string, unknown>> {
     if (op === "estop" || op === "disable" || op === "safe_home") {
       this.clearTwinSession();
@@ -205,7 +231,8 @@ export class ReBotClient {
     if (op === "disable" && opts?.confirm_viscous_disable !== undefined) {
       init.body = JSON.stringify({ confirm_viscous_disable: opts.confirm_viscous_disable });
     }
-    return this.req(`/api/robot/${op}`, init);
+    const qs = op === "safe_home" && opts?.disable_on_done ? "?disable_on_done=true" : "";
+    return this.req(`/api/robot/${op}${qs}`, init);
   }
 
   robotJog(deltaQRad: number[], executionMode: ExecutionMode): Promise<Record<string, unknown>> {
@@ -612,15 +639,22 @@ export class ReBotClient {
     return this.req("/api/teleop/arm", { method: "POST", body: JSON.stringify(payload) });
   }
 
+  previewWrist(payload: Parameters<ReBotClient["assembleUrdf"]>[0]): Promise<{wrist: WristSummary | null}> {
+    return this.req("/api/urdf/wrist_preview", {method: "POST", body: JSON.stringify(payload)});
+  }
+
   getUrdfComponents(): Promise<{
     ok: boolean;
     active_profile_id: string;
-    assembly: { end_effector: string; wrist_mount: string; tactile_pads: string | null;
+    wrist: WristSummary | null;
+    mount_models: {id: string; drivers: string[]; angle: number; origin_mm: number[]; source: string; volume_cm3: number}[];
+    assembly: { camera_model: string | null; camera_mass_kg: number | null; mount_mass_kg: number | null;
+      end_effector: string; wrist_mount: string; tactile_pads: string | null;
       v13_finger_mass_kg: number; wrist_mass_kg: number | null;
       wrist_xyz_m: number[] | null; wrist_rpy_rad: number[] | null; custom_attachments?: CustomCadAttachment[] };
     calibration_status: CalibrationFreshness;
     components: UrdfComponentSpec[];
-    camera_models: {driver: string; label: string; mount: string}[];
+    camera_models: {driver: string; label: string; mount: string; mass_g: number}[];
     assembly_hash: string;
   }> {
     return this.req("/api/urdf/components");
@@ -630,6 +664,8 @@ export class ReBotClient {
     end_effector?: string;
     wrist_mount?: string;
     camera_model?: string;
+    camera_mass_kg?: number | null;
+    mount_mass_kg?: number | null;
     wrist_mass_kg?: number | null;
     v13_finger_mass_kg?: number;
     wrist_xyz_m?: number[] | null;
@@ -649,6 +685,7 @@ export class ReBotClient {
       max_fk_pos_err_m: number;
       max_fk_rot_err_rad: number;
       max_gravity_err_nm: number;
+      max_inertia_err_kg_m2?: number;
       configs_tested: number;
     };
     recommended_calibrations: string[];
@@ -685,6 +722,35 @@ export class ReBotClient {
   }
 
   // ── Native MotorBridge Studio Diagnostics, Calibration & Registers ─────
+  previewWallStart(): Promise<{
+    signature: string; clearance_mm: number; limiting_link: string; margin_mm: number;
+    measured_margin: boolean; wall_clear: boolean; collision: string;
+    q_act_deg?: number[]; folded_start_hint?: boolean;
+    wall_limit_mm?: number; brake_probe_clearance_ok?: boolean;
+    brake_probe_direction?: number; brake_probe_hint?: string;
+  }> {
+    return this.req("/api/motors/right_wall/preview", { method: "POST" });
+  }
+
+  startWallBrakeProbe(): Promise<WallBrakeProbeStatus> {
+    return this.req("/api/motors/right_wall/brake_probe/start", { method: "POST" });
+  }
+
+  getWallBrakeProbeStatus(): Promise<WallBrakeProbeStatus> {
+    return this.req("/api/motors/right_wall/brake_probe/status");
+  }
+
+  stopWallBrakeProbe(): Promise<WallBrakeProbeStatus> {
+    return this.req("/api/motors/right_wall/brake_probe/stop", { method: "POST" });
+  }
+
+  submitWallAcceptance(record: {
+    signature: string; minus_y_confirmed: boolean; envelope_confirmed: boolean; loaded_stop_verified: boolean;
+    margin_m: number; latency_s: number; min_decel_rad_s2: number;
+  }): Promise<{ok: boolean; signature: string}> {
+    return this.req("/api/motors/right_wall/acceptance", { method: "POST", body: JSON.stringify(record) });
+  }
+
   bringupCan(confirm_reconfigure = false): Promise<{ ok: boolean; message: string }> {
     return this.req("/api/motors/can/bringup", { method: "POST", body: JSON.stringify({ confirm_reconfigure }) });
   }
@@ -862,6 +928,8 @@ export class ReBotClient {
   }
 
   getCalibrationStatus(): Promise<{
+    wrist: WristSummary | null;
+    assembly_hash: string;
     v13_levels?: Record<string, {raw: number[]; effective: number[]; touch: number; limited: boolean}> | null;
     tactile_step?: string;
     ok: boolean;
@@ -905,6 +973,57 @@ export class ReBotClient {
     calibration_status: CalibrationFreshness;
   }> {
     return this.req(`/api/calib/tactile?step=${encodeURIComponent(step)}`, { method: "POST" });
+  }
+
+  getGravityPlanStatus(): Promise<{
+    version: string;
+    signature: string;
+    presets: Record<string, boolean>;
+    real: boolean;
+    active_reports?: Record<string, {
+      report_digest: string;
+      num_poses: number;
+      rank: number;
+      condition: number;
+      visits: number;
+      probes: number;
+      min_clearance_mm: number;
+      min_prediction_mm: number;
+      steps_total: number;
+      next_step: number;
+      next_label: string;
+      complete: boolean;
+      spot_steps?: Array<{ index: number; label: string; clearance_mm?: number }>;
+    }>;
+  }> {
+    return this.req("/api/calib/gravity_plan/status");
+  }
+
+  previewGravityPlan(num_poses: 20 | 40 | 80): Promise<{
+    report_digest: string; signature: string; num_poses: number; version: string;
+    rank: number; condition: number; visits: number; probes: number;
+    min_clearance_mm?: number; min_prediction_mm?: number; shadow_pushed?: boolean;
+    spot_steps?: Array<{ index: number; label: string; clearance_mm?: number }>;
+    home_rad: number[]; motion: Record<string, unknown>; steps_total: number; first_label: string;
+  }> {
+    return this.req("/api/calib/gravity_plan/preview", { method: "POST", body: JSON.stringify({ num_poses }) });
+  }
+
+  gravityPlanStep(payload: { num_poses: number; report_digest: string; step_index: number }): Promise<{
+    ok: boolean; next_step: number; steps_total: number; complete: boolean; next_label: string;
+  }> {
+    return this.req("/api/calib/gravity_plan/step", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  cancelGravityPlan(payload: { num_poses: number; report_digest: string }): Promise<{ ok: boolean }> {
+    return this.req("/api/calib/gravity_plan/cancel", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  acceptGravityPlan(payload: {
+    num_poses: number; report_digest: string;
+    boundary_verified: boolean; feedback_verified: boolean; hover_verified?: boolean;
+  }): Promise<{ ok: boolean }> {
+    return this.req("/api/calib/gravity_plan/acceptance", { method: "POST", body: JSON.stringify(payload) });
   }
 
   calibrateGravity(): Promise<{
@@ -1040,6 +1159,166 @@ export class ReBotClient {
     return this.req("/api/teach/replay", {
       method: "POST",
       body: JSON.stringify(payload || { speed_scale: 1.0, execution_mode: "SIM_RUN" }),
+    });
+  }
+
+  openTeachSession(payload?: {
+    fps?: number;
+    enable_evdev?: boolean;
+  }): Promise<{ ok: boolean; free_teach: FreeTeachStatus }> {
+    return this.req("/api/teach/session/open", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  toggleTeachSession(source = "web_ui"): Promise<{
+    ok: boolean;
+    debounced?: boolean;
+    transition?: string;
+    free_teach: FreeTeachStatus;
+  }> {
+    return this.req("/api/teach/session/toggle", {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    });
+  }
+
+  toggleTeachGripper(source = "web_ui"): Promise<{
+    ok: boolean;
+    debounced?: boolean;
+    action?: string;
+    target_deg?: number;
+    error?: string;
+    free_teach: FreeTeachStatus;
+  }> {
+    return this.req("/api/teach/session/gripper", {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    });
+  }
+
+  finishTeachSession(source = "web_ui"): Promise<{
+    ok: boolean;
+    needs_name?: boolean;
+    error?: string;
+    detail?: string;
+    frame_count?: number;
+    duration_s?: number;
+    gripper_events?: number;
+    paths_dir?: string;
+    free_teach: FreeTeachStatus;
+  }> {
+    return this.req("/api/teach/session/finish", {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    });
+  }
+
+  saveTeachPath(payload: {
+    name: string;
+    overwrite?: boolean;
+    description?: string;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    name?: string;
+    path?: TaughtPathMeta;
+    file_path?: string;
+    existing?: TaughtPathMeta;
+    canonical_episode_id?: string;
+    canonical_warning?: string;
+    mlops?: MLOpsSummary;
+    free_teach: FreeTeachStatus;
+  }> {
+    return this.req("/api/teach/session/save", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  discardTeachSession(): Promise<{ ok: boolean; free_teach: FreeTeachStatus }> {
+    return this.req("/api/teach/session/discard", { method: "POST" });
+  }
+
+  listTeachPaths(): Promise<{ ok: boolean; paths_dir: string; paths: TaughtPathMeta[] }> {
+    return this.req("/api/teach/paths");
+  }
+
+  previewTeachPath(name: string, speedScale = 1.0): Promise<TeachReplayPreview> {
+    return this.req(`/api/teach/paths/${encodeURIComponent(name)}/preview?speed_scale=${encodeURIComponent(String(speedScale))}`);
+  }
+
+  deleteTeachPath(name: string): Promise<{ ok: boolean; name: string; paths_dir?: string; error?: string }> {
+    return this.req(`/api/teach/paths/${encodeURIComponent(name)}`, { method: "DELETE" });
+  }
+
+  renameTeachPath(
+    name: string,
+    payload: { new_name: string; overwrite?: boolean; description?: string }
+  ): Promise<{
+    ok: boolean;
+    old_name?: string;
+    name?: string;
+    file_path?: string;
+    paths_dir?: string;
+    meta?: TaughtPathMeta;
+    error?: string;
+    detail?: string;
+  }> {
+    return this.req(`/api/teach/paths/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  cancelTeachApproval(cardId: string): Promise<{ ok: boolean }> {
+    return this.req(`/api/teach/approvals/${encodeURIComponent(cardId)}/cancel`, { method: "POST" });
+  }
+
+  replayTeachPath(payload: {
+    card_id?: string;
+    revision?: string;
+    name: string;
+    speed_scale?: number;
+    execution_mode?: ExecutionMode;
+    background?: boolean;
+  }): Promise<{
+    ok: boolean;
+    started?: boolean;
+    name?: string;
+    waypoints_replayed?: number;
+    dry_run?: boolean;
+    error?: string;
+    detail?: string;
+    free_teach?: FreeTeachStatus;
+  }> {
+    return this.req("/api/teach/paths/replay", {
+      method: "POST",
+      body: JSON.stringify({ background: true, ...payload }),
+    });
+  }
+
+  toggleTeachReplayPause(source = "web_ui"): Promise<{
+    ok: boolean;
+    paused?: boolean;
+    debounced?: boolean;
+    free_teach: FreeTeachStatus;
+  }> {
+    return this.req("/api/teach/replay/toggle_pause", {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    });
+  }
+
+  stopTeachReplay(source = "web_ui"): Promise<{
+    ok: boolean;
+    stopped?: boolean;
+    free_teach: FreeTeachStatus;
+  }> {
+    return this.req("/api/teach/replay/stop", {
+      method: "POST",
+      body: JSON.stringify({ source }),
     });
   }
 
@@ -1931,4 +2210,15 @@ export class ReBotClient {
       ws?.close();
     };
   }
+}
+
+export interface WristSummary {
+  camera: string;
+  mount: string;
+  mass_kg: number;
+  mount_mass_kg: number;
+  camera_mass_kg: number;
+  mount_source: string;
+  camera_source: string;
+  com_m: number[];
 }

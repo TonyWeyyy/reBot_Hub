@@ -16,6 +16,10 @@ class Gemini2CameraDriver(Gemini305CameraDriver):
         super().__init__(cfg, align_to_color=align_to_color, latest_only=latest_only)
         self._restore_mode = None
         self._restoring = False
+        self._restore_exposure: list[tuple[object, str, object]] = []
+        self._exposure_device = None
+        self._exposure_checked = False
+        self._exposure_check_samples: list[float] = []
         self.fallback_reason = ""
 
     def open(self):
@@ -24,10 +28,129 @@ class Gemini2CameraDriver(Gemini305CameraDriver):
         self._settle_until = time.monotonic() + .10
         self._settle_pairs = 0
 
+    def _apply_palm_exposure(self, device) -> None:
+        """Disable auto-exposure FPS drop and cap max exposure <= 12 ms for 60 fps palm mode."""
+        self._restore_exposure = []
+        self._exposure_device = None
+        self._exposure_checked = False
+        self._exposure_check_samples = []
+        if device is None or not callable(getattr(device, "is_property_supported", None)):
+            return
+        try:
+            from pyorbbecsdk import OBPropertyID, OBPermissionType
+        except Exception:
+            return
+        rw_perm = getattr(OBPermissionType, "PERMISSION_READ_WRITE", None)
+
+        def _supported(prop_id) -> bool:
+            try:
+                if rw_perm is not None:
+                    return bool(device.is_property_supported(prop_id, rw_perm))
+                return bool(device.is_property_supported(prop_id))
+            except TypeError:
+                try:
+                    return bool(device.is_property_supported(prop_id))
+                except Exception:
+                    return False
+            except Exception:
+                return False
+
+        prio_id = getattr(OBPropertyID, "OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT", None)
+        if prio_id is not None and _supported(prio_id):
+            try:
+                old_prio = int(device.get_int_property(prio_id))
+                if old_prio != 0:
+                    device.set_int_property(prio_id, 0)
+                    self._restore_exposure.append((prio_id, "int", old_prio))
+            except Exception:
+                pass
+
+        ae_id = getattr(OBPropertyID, "OB_PROP_COLOR_AUTO_EXPOSURE_BOOL", None)
+        if ae_id is not None and _supported(ae_id):
+            try:
+                old_ae = bool(device.get_bool_property(ae_id))
+                if not old_ae:
+                    device.set_bool_property(ae_id, True)
+                    self._restore_exposure.append((ae_id, "bool", old_ae))
+            except Exception:
+                pass
+
+        max_exp_id = getattr(OBPropertyID, "OB_PROP_COLOR_AE_MAX_EXPOSURE_INT", None)
+        max_exp_applied = False
+        exp_meta: dict[str, object] = {"mode": "default"}
+        if max_exp_id is not None and _supported(max_exp_id):
+            try:
+                old_max = int(device.get_int_property(max_exp_id))
+                rng = device.get_int_property_range(max_exp_id)
+                rng_min = int(rng.min)
+                rng_max = int(rng.max)
+                cap = 12000 if rng_max >= 10000 else (120 if rng_max >= 500 else rng_max)
+                cap = max(rng_min, min(rng_max, cap))
+                max_exp_applied = True
+                if old_max > cap:
+                    device.set_int_property(max_exp_id, cap)
+                    self._restore_exposure.append((max_exp_id, "int_max_exp", old_max))
+                exp_meta = {"mode": "ae_max_cap", "cap": cap, "prev": old_max}
+            except Exception:
+                pass
+
+        if not max_exp_applied:
+            exp_id = getattr(OBPropertyID, "OB_PROP_COLOR_EXPOSURE_INT", None)
+            if ae_id is not None and exp_id is not None and _supported(ae_id) and _supported(exp_id):
+                try:
+                    old_ae = bool(device.get_bool_property(ae_id))
+                    old_exp = int(device.get_int_property(exp_id))
+                    rng = device.get_int_property_range(exp_id)
+                    rng_min = int(rng.min)
+                    rng_max = int(rng.max)
+                    target_exp = 8000 if rng_max >= 10000 else (80 if rng_max >= 500 else 8)
+                    target_exp = max(rng_min, min(rng_max, target_exp))
+                    device.set_bool_property(ae_id, False)
+                    device.set_int_property(exp_id, target_exp)
+                    self._restore_exposure.append((exp_id, "int_manual_exp", old_exp))
+                    self._restore_exposure.append((ae_id, "bool_manual_fallback", old_ae))
+                    exp_meta = {"mode": "manual_fallback", "target": target_exp, "prev": old_exp}
+                except Exception:
+                    pass
+
+        self._hw_info["palm_exposure"] = exp_meta
+        if self._restore_exposure:
+            self._exposure_device = device
+
+    def _restore_palm_exposure(self, *, only_max_exp: bool = False) -> None:
+        device = self._exposure_device
+        if not self._restore_exposure or device is None:
+            if not only_max_exp:
+                self._restore_exposure = []
+                self._exposure_device = None
+            return
+        remaining: list[tuple[object, str, object]] = []
+        for prop_id, kind, old_val in self._restore_exposure:
+            if only_max_exp and kind not in ("int_max_exp", "int_manual_exp", "bool_manual_fallback"):
+                remaining.append((prop_id, kind, old_val))
+                continue
+            try:
+                if kind in ("bool", "bool_manual_fallback"):
+                    device.set_bool_property(prop_id, bool(old_val))
+                else:
+                    device.set_int_property(prop_id, int(old_val))
+            except Exception:
+                pass
+        self._restore_exposure = remaining
+        if not remaining:
+            self._exposure_device = None
+
     def read_frame(self):
         previous = self._last_color_id, self._last_depth_id
         frame = super().read_frame()
         if self._settle_pairs >= 3:
+            if self.palm_fast and not self._exposure_checked and frame is not None:
+                self._exposure_check_samples.append(float(frame.rgb[::8, ::8].mean()))
+                if len(self._exposure_check_samples) >= 5:
+                    avg_bri = sum(self._exposure_check_samples) / len(self._exposure_check_samples)
+                    if avg_bri < 25.0:
+                        self._restore_palm_exposure(only_max_exp=True)
+                    self._exposure_checked = True
             return frame
         if frame is None or not self.depth_new or frame.depth_m is None:
             self._settle_pairs = 0
@@ -42,6 +165,7 @@ class Gemini2CameraDriver(Gemini305CameraDriver):
 
     def _stop_and_restore(self):
         try:
+            self._restore_palm_exposure()
             super().close()
             if self._restore_mode:
                 device, previous = self._restore_mode
@@ -60,6 +184,10 @@ class Gemini2CameraDriver(Gemini305CameraDriver):
                     raise RuntimeError("此型号保持原相机配置")
                 if not self.cfg.serial or self.hardware_info().get("serial") != self.cfg.serial:
                     raise RuntimeError("未绑定相机序列号")
+                if self._pipeline is None:
+                    self.open()
+                if self._pipeline is None:
+                    raise RuntimeError("相机管道未就绪")
                 device = self._pipeline.get_device()
                 previous = device.get_depth_work_mode()
                 modes = device.get_depth_work_mode_list()
@@ -75,6 +203,11 @@ class Gemini2CameraDriver(Gemini305CameraDriver):
                     raise RuntimeError("高速工作模式切换失败")
                 self.palm_fast = True
                 self.open()
+                try:
+                    live_dev = self._pipeline.get_device() if self._pipeline is not None else device
+                except Exception:
+                    live_dev = device
+                self._apply_palm_exposure(live_dev)
                 self.fallback_reason = ""
                 return
             except Exception as exc:

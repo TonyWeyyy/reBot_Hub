@@ -20,4 +20,4 @@ dependencies = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-rebot_urdf_studio = ["v13/*.stl"]
+rebot_urdf_studio = ["v13/*.stl", "mounts/*.stl", "mounts/*.json", "mounts/source/*"]

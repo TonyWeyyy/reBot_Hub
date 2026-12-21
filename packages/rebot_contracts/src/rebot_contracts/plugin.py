@@ -60,6 +60,7 @@ class UICardSchema(BaseModel):
         "ApprovalCard",
         "CalibrationWizardCard",
         "VisualGraspCard",
+        "TeachPathCard",
         "ParameterTunerCard",
         "JobProgressCard",
         "TrainingMonitorCard",

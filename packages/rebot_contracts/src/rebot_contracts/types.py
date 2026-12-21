@@ -238,6 +238,7 @@ class SafetyStatus(BaseModel):
     motors_enabled: bool = False
     estop_latched: bool = False
     estop_source: str = ""
+    safety_fault_epoch: int = 0
     m6_fault_latched: bool = False
     m6_reason: str = ""
     watchdog_tripped: bool = False
@@ -259,9 +260,12 @@ class SafetyStatus(BaseModel):
     predicted_clearance_m: float | None = None
     limiting_link: str = ""
     right_guard_reason: str = ""
+    right_guard_details: dict[str, Any] = Field(default_factory=dict)
     right_wall_signature: str = ""
     motion_safety_scope: str = "normal"
     right_wall_verified: bool = False
+    right_wall_reason: str = ""
+    right_wall_measurements: dict[str, float] | None = None
     gravity_stale: bool = False
     max_mos_temp_c: float = 25.0
     thermal_speed_scale: float = 1.0

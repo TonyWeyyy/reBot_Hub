@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -175,6 +176,10 @@ class ReBotAgentOrchestrator:
         self._on_estop = on_estop
         self.hub_log_dir = hub_log_dir
         self.pending_graphs: dict[str, HybridTaskGraphSpec] = {}
+        self._approval_lock = threading.RLock()
+        self.pending_teach_replay: dict[str, Any] | None = None
+        self._last_pending_approval_kind: str = ""
+        self._pending_duplicate_teach_name: str = ""
         self._ops: dict[str, Any] = {}
         self.tool_registry = EmbodiedToolRegistry(self)
         self.react_engine = EmbodiedReActEngine(self, self.tool_registry)
@@ -213,8 +218,47 @@ class ReBotAgentOrchestrator:
             if val is not None:
                 self._ops[key] = val
 
+    def clear_teach_approval(self, card_id: str | None = None) -> bool:
+        with self._approval_lock:
+            pending = self.pending_teach_replay
+            if not pending or (card_id is not None and pending["card_id"] != card_id):
+                return False
+            self.pending_teach_replay = None
+            self._last_pending_approval_kind = ""
+            return True
+
+    def register_teach_approval(self, card_id, plan, mode):
+        with self._approval_lock:
+            self.pending_teach_replay = {
+                "card_id": card_id, "name": plan["path"]["name"],
+                "speed_scale": plan["speed_scale"], "execution_mode": mode,
+                "revision": plan["revision"], "epoch": self.bridge.get_safety_status().safety_fault_epoch,
+                "generation": self._ops["teach"].generation,
+            }
+            self._last_pending_approval_kind = "teach_replay"
+
+    def run_teach_approval(self, card_id, mode, *, speed_scale=None, name=None):
+        with self._approval_lock:
+            pending = self.pending_teach_replay
+            if not pending or pending["card_id"] != card_id:
+                return {"ok": False, "error": "approval_expired", "detail": "审批已失效，请重新选择示教路径"}
+            self.clear_teach_approval(card_id)
+        teach = self._ops["teach"]
+        sf = self.bridge.get_safety_status()
+        if (sf.estop_latched or sf.m6_fault_latched or sf.safety_fault_epoch != pending["epoch"]
+                or teach.generation != pending["generation"] or mode != pending["execution_mode"]
+                or (name is not None and name != pending["name"])):
+            return {"ok": False, "error": "approval_changed", "detail": "控制状态或执行模式已改变，请重新预检"}
+        return teach.replay_named_path(
+            pending["name"], expected_revision=pending["revision"], execution_mode=mode,
+            speed_scale=pending["speed_scale"] if speed_scale is None else speed_scale,
+            background=self.bridge.backend_name != "mock" or name is not None,
+        )
+
     def _register_pending_graph(self, graph: HybridTaskGraphSpec) -> None:
+        self.clear_teach_approval()
         self.pending_graphs[graph.graph_id] = graph
+        self._last_pending_approval_kind = "graph"
         while len(self.pending_graphs) > 32:
             oldest_key = next(iter(self.pending_graphs))
             self.pending_graphs.pop(oldest_key, None)
@@ -391,6 +435,7 @@ class ReBotAgentOrchestrator:
         # E-Stop ALWAYS fires (fail-safe: never suppressed by phrasing)
         if any(tok in low for tok in REFLEX_ESTOP_TOKENS):
             st = self.bridge.trigger_estop(source="agent_reflex")
+            self.clear_teach_approval()
             self.engine.cancel()
             if self._on_estop is not None:
                 try:
@@ -402,11 +447,19 @@ class ReBotAgentOrchestrator:
         if _has_non_action_marker(low):
             return None
         if any(tok in low for tok in REFLEX_CLEAR_ESTOP_TOKENS):
-            st = self.bridge.clear_estop()
+            try:
+                st = self.bridge.clear_estop()
+            except RuntimeError as exc:
+                return "clear_estop_failed", f"急停暂时无法复位：{exc}"
             return "clear_estop", f"已复位急停锁存（当前模式={st.active_mode.name}）。"
         if any(tok in low for tok in REFLEX_HOME_TOKENS) and not any(ex in low for ex in _REFLEX_HOME_EXCLUSIONS):
             self.engine.cancel()
-            st = self.bridge.safe_home(disable_on_done=False)
+            try:
+                st = self.bridge.safe_home(disable_on_done=False)
+            except RuntimeError as exc:
+                return "safe_home_failed", f"安全回零未启动：{exc}"
+            if st.estop_latched:
+                return "safe_home_failed", f"安全回零已触发保护急停：{st.estop_source}"
             return "safe_home", f"已触发 L0 安全回零（模式={st.active_mode.name}）。"
         if any(tok in low for tok in ("退出重力补偿", "关闭重力补偿", "停止重力补偿", "锁定重力补偿", "结束重力补偿")):
             calib_ops = self._ops.get("calib_ops")
@@ -598,12 +651,29 @@ class ReBotAgentOrchestrator:
                     reply = f"CAN 总线 ({ch}) 扫描完成：来源={res.get('source')}，检测到 {res.get('detected_count', 0)} 个电机。{res.get('hint', '')}"
                 return _make_resp(reply, action="motor_diagnostics", extra=res)
 
-        if any(k in low for k in ("查看示教", "示教列表", "有哪些示教", "示教记录")):
+        _teach_list_hit = any(k in low for k in ("查看示教", "示教列表", "有哪些示教", "示教记录")) or (
+            "示教路径" in low and not any(v in low for v in ("运行", "执行", "回放", "重跑", "开始", "删除", "命名为", "保存为"))
+        )
+        if _teach_list_hit:
+            teach = self._ops.get("teach")
+            if teach is not None and hasattr(teach, "list_named_paths"):
+                named = teach.list_named_paths()
+                pdir = str(teach.path_store.root_dir)
+                if named:
+                    preview = "、".join(
+                        f"`{p['name']}` ({p.get('frame_count', 0)}帧, {p.get('duration_s', 0)}s)"
+                        for p in named[:8]
+                    )
+                    return _make_resp(
+                        f"已保存 {len(named)} 条命名示教路径（目录：`{pdir}`）：{preview}。说「运行示教路径 <名称>」即可预览并回放。",
+                        action="teach_list",
+                        extra={"paths_dir": pdir, "paths": named},
+                    )
             mlops = self._ops.get("mlops")
             if mlops is not None:
                 eps = mlops.store.list_episodes()
                 if not eps:
-                    return _make_resp("当前暂无已保存的拖动示教轨迹，你可以说「开始拖动示教」来录制第一条演示。", action="teach_list")
+                    return _make_resp("当前暂无已保存的拖动示教路径，你可以说「开始拖动示教」来录制第一条。", action="teach_list")
                 preview = "、".join(f"`{e.episode_id}` ({e.task}, {e.frame_count}帧)" for e in eps[:6])
                 return _make_resp(f"已保存 {len(eps)} 条示教轨迹：{preview}。说「回放示教轨迹」即可回放最新一条。", action="teach_list")
 
@@ -620,8 +690,29 @@ class ReBotAgentOrchestrator:
         if is_neg_or_q:
             return None
 
-        # ── 3. Hands-Free Verbal Approval / Rejection of Pending Graph ──
-        if self.pending_graphs and any(tok in low for tok in _APPROVE_TOKENS):
+        # ── 3. Hands-Free Verbal Approval / Rejection of Most Recent Pending Action ──
+        pending = self.pending_teach_replay
+        decision = low.strip(" 。！!.")
+        if pending and decision in (*_REJECT_TOKENS, "取消回放", "取消示教回放", "取消"):
+            self.clear_teach_approval(pending["card_id"])
+            return _make_resp(f"已取消回放示教路径 `{pending['name']}`。", action="teach_replay_cancelled")
+        if pending and decision in _APPROVE_TOKENS:
+            mode = execution_mode
+            if self.bridge.backend_name == "real" and mode == ExecutionMode.SIM_RUN:
+                mode = ExecutionMode.REAL_DRY_RUN
+            result = self.run_teach_approval(pending["card_id"], mode)
+            if not result.get("ok"):
+                return _make_resp(f"无法回放示教路径：{result.get('detail') or result.get('error')}",
+                                  action="teach_replay_failed", extra=result)
+            if result.get("dry_run"):
+                msg = f"已生成 `{pending['name']}` 的 3D 影子预演，未发送运动指令。"
+            elif result.get("started"):
+                msg = f"已启动示教路径 `{pending['name']}`，Space 暂停或继续，Esc 中止。"
+            else:
+                msg = f"已完成示教路径 `{pending['name']}` 的回放。"
+            return _make_resp(msg, action="teach_replay", extra=result)
+
+        if self.pending_graphs and self._last_pending_approval_kind == "graph" and any(tok in low for tok in _APPROVE_TOKENS):
             latest_gid = list(self.pending_graphs.keys())[-1]
             pending_g = self.pending_graphs[latest_gid]
             if (
@@ -634,7 +725,14 @@ class ReBotAgentOrchestrator:
                     action="approve_blocked_motors_disabled",
                     extra={"graph_id": latest_gid},
                 )
-            res = self.approve_and_run(latest_gid, execution_mode=execution_mode)
+            try:
+                res = self.approve_and_run(latest_gid, execution_mode=execution_mode)
+            except (ValueError, RuntimeError) as exc:
+                return _make_resp(
+                    f"待执行任务图 `{latest_gid}` 暂无法启动：{exc}",
+                    action="approve_blocked",
+                    extra={"graph_id": latest_gid, "open_panel": "motors" if "right_wall" in str(exc) else "graph"},
+                )
             return _make_resp(
                 f"已口头批准并启动任务图 `{pending_g.graph_id}`（{len(pending_g.nodes)} 节点，模式=`{execution_mode.value}`，run_id=`{res['run_id']}`）。运行中随时可说「暂停任务」或「立刻急停」。",
                 action="approve_pending_graph",
@@ -653,7 +751,10 @@ class ReBotAgentOrchestrator:
                     "⚠️ 当前处于 **实机 48V 模式**。请确认机械臂周围 0.6 m 内无人员与障碍物，然后说出 **「确认使能实机电机」** 完成上电使能。",
                     action="enable_motors_confirm_required",
                 )
-            st = self.bridge.enable_motors()
+            try:
+                st = self.bridge.enable_motors()
+            except RuntimeError as exc:
+                return _make_resp(f"电机使能失败：{exc}", action="enable_motors_failed")
             return _make_resp(
                 f"电机已使能（后端=`{self.bridge.backend_name}`，模式=`{st.active_mode.name}`）。无抱闸安全守护与 `Pause`/`F12` 急停已激活。",
                 action="enable_motors",
@@ -661,9 +762,15 @@ class ReBotAgentOrchestrator:
 
         if any(k in low for k in ("失能电机", "关闭电机", "电机下电", "关闭使能", "disable motor")):
             self.engine.cancel()
-            st = self.bridge.safe_home(disable_on_done=True)
+            try:
+                st = self.bridge.disable_motors(confirm_viscous_disable=False)
+            except RuntimeError as exc:
+                return _make_resp(
+                    f"当前无法直接自动失能：{exc}",
+                    action="disable_motors_confirm_required",
+                )
             return _make_resp(
-                f"已执行防坠臂安全停靠并关闭电机使能（当前模式=`{st.active_mode.name}`，使能=`{st.motors_enabled}`）。",
+                f"已执行安全停靠并失能电机（当前模式=`{st.active_mode.name}`，使能=`{st.motors_enabled}`）。",
                 action="disable_motors",
             )
 
@@ -685,7 +792,7 @@ class ReBotAgentOrchestrator:
                     extra=info,
                 )
 
-        # ── 6. Kinesthetic Free-Teach & Replay ──
+        # ── 6. Kinesthetic Free-Teach & Named-Path Replay ──
         teach = self._ops.get("teach")
         vg_ops_cur = self._ops.get("vision_grasp_ops")
         vg_sess_cur = (
@@ -693,7 +800,9 @@ class ReBotAgentOrchestrator:
             if vg_ops_cur is not None and hasattr(vg_ops_cur, "get_vision_grasp_session")
             else {}
         )
-        teach_active = bool(teach.status_dict().get("active", False)) if teach is not None and hasattr(teach, "status_dict") else False
+        teach_st_cur = teach.status_dict() if (teach is not None and hasattr(teach, "status_dict")) else {}
+        teach_state_cur = str(teach_st_cur.get("state") or "idle")
+        teach_active = bool(teach_st_cur.get("active", False)) or teach_state_cur in ("armed", "recording", "paused", "naming")
         vg_owns_drag = (
             bool(vg_sess_cur.get("pose_drag_active", False))
             or (bool(vg_sess_cur.get("active", False)) and not teach_active)
@@ -701,17 +810,92 @@ class ReBotAgentOrchestrator:
             or ("观测" in low)
         ) and not any(k in low for k in ("示教", "轨迹", "关键点", "teach", "lerobot"))
         if teach is not None and not vg_owns_drag:
-            if any(k in low for k in ("开始拖动", "开始示教", "拖动示教", "零力拖动", "进入拖动", "start teach")):
-                st = teach.start(task="voice_teach_demo")
+            # 6a. Handle custom naming while session is in 'naming' state
+            if teach_state_cur == "naming":
+                if any(k in low for k in ("取消保存", "放弃示教", "不要了", "丢弃")):
+                    res = teach.discard_session()
+                    self._pending_duplicate_teach_name = ""
+                    return _make_resp("已放弃本次示教草稿并回到空闲状态。", action="teach_discard", extra=res)
+                if any(k in low for k in ("覆盖保存", "确认覆盖", "直接覆盖")) and self._pending_duplicate_teach_name:
+                    dup_name = self._pending_duplicate_teach_name
+                    res = teach.save_named_path(dup_name, overwrite=True)
+                    self._pending_duplicate_teach_name = ""
+                    if res.get("ok"):
+                        meta = res.get("path") or {}
+                        return _make_resp(
+                            f"已覆盖保存示教路径 `{meta.get('name', dup_name)}` 至 `{res.get('file_path', '')}`。",
+                            action="teach_save",
+                            extra=res,
+                        )
+                    return _make_resp(f"覆盖保存失败：{res.get('error')}", action="teach_save_failed", extra=res)
+                m_name = re.search(r"(?:命名为|保存为|存为|叫作?|路径名[为是]?|名字[叫为是]?)\s*[:：]?\s*[\"“'‘]?([^\"”'’。！!，,]+)", text.strip())
+                if m_name:
+                    raw_nm = m_name.group(1).strip()
+                    try:
+                        res = teach.save_named_path(raw_nm, overwrite=False)
+                    except (ValueError, RuntimeError) as exc:
+                        return _make_resp(f"路径名无效：{exc}", action="teach_save_failed")
+                    if not res.get("ok") and res.get("error") == "name_exists":
+                        self._pending_duplicate_teach_name = str(res.get("name") or raw_nm)
+                        return _make_resp(
+                            f"示教路径 `{self._pending_duplicate_teach_name}` 已存在。请说「覆盖保存」，或换一个名字（如「命名为 新名称」）。",
+                            action="teach_save_conflict",
+                            extra=res,
+                        )
+                    if res.get("ok"):
+                        self._pending_duplicate_teach_name = ""
+                        meta = res.get("path") or {}
+                        return _make_resp(
+                            f"已保存示教路径 `{meta.get('name', raw_nm)}`（{meta.get('frame_count', 0)} 帧，{meta.get('duration_s', 0)}s）至 `{res.get('file_path', '')}`。之后随时可说「运行示教路径 {meta.get('name', raw_nm)}」自动复现。",
+                            action="teach_save",
+                            extra=res,
+                        )
+
+            # 6b. Start interactive drag-teach session (locked 'armed' state + TeachPathCard)
+            if not any(k in low for k in ("停止", "结束", "退出", "回放", "运行", "取消", "放弃")) and any(k in low for k in ("开始拖动示教", "开始拖动", "开始示教", "拖动示教", "示教一条路径", "我要示教", "零力拖动", "进入拖动", "start teach")):
+                try:
+                    st = teach.open_session()
+                except (ValueError, RuntimeError) as exc:
+                    return _make_resp(f"无法开启拖动示教：{exc}", action="teach_start_failed")
+                self.clear_teach_approval()
+                self._pending_duplicate_teach_name = ""
+                card = self.tool_registry.build_teach_session_card(st)
+                ev_hint = "全局键盘监听已开启（窗口失焦也可用）" if st.get("evdev_active") else "当前使用界面内快捷键（点击按钮或聚焦窗口即可）"
                 return _make_resp(
-                    "已进入**重力补偿拖动示教模式**并开始记录轨迹（20 Hz 同步采关节+夹爪+触觉+图像）。拖动完成后说「停止示教」自动保存，途中可说「记录关键点」。",
+                    f"已进入**拖动示教待命状态**（机械臂已锁死保位，`{ev_hint}`）：\n"
+                    "- 按 **`Space`**：开始拖动 / 暂停锁死 / 继续拖动\n"
+                    "- 按 **`G`**：切换夹爪张开/闭合（暂停时按会自动原地录制 0.6s 夹爪动作）\n"
+                    f"- 按 **`Enter`**：结束示教并输入自定义路径名称保存（目录：`{st.get('paths_dir', '')}`）\n"
+                    "- 按 **`F12` / `Pause`**：随时硬件级急停",
                     action="teach_start",
-                    extra=st,
+                    extra={"free_teach": st},
+                    approval_card=card,
                 )
+
             if any(k in low for k in ("记录关键点", "标记关键点", "打标关键点", "mark waypoint")):
                 res = teach.mark_waypoint(label="voice_keyframe")
                 return _make_resp(f"已记录示教关键点 #{res.get('waypoint_count', 1)}。", action="teach_waypoint", extra=res)
-            if any(k in low for k in ("停止示教", "结束示教", "保存示教", "停止拖动", "退出拖动", "stop teach")):
+
+            if any(k in low for k in ("停止示教", "结束示教", "结束拖动示教", "保存示教", "停止拖动", "退出拖动", "stop teach")):
+                if teach_state_cur in ("armed", "recording", "paused") and not bool(getattr(teach, "_legacy_mode", False)):
+                    try:
+                        res = teach.finish_session(source="agent")
+                    except RuntimeError as exc:
+                        return _make_resp(f"无法结束示教：{exc}", action="teach_stop_failed")
+                    if not res.get("ok"):
+                        return _make_resp(
+                            f"示教已结束但未录到有效帧：{res.get('detail') or res.get('error')}",
+                            action="teach_stop",
+                            extra=res,
+                        )
+                    return _make_resp(
+                        f"已结束示教并锁死机械臂（共 {res.get('frame_count', 0)} 帧，{res.get('duration_s', 0)}s）。请在卡片中输入名称保存，或直接说「命名为 <你的路径名>」。",
+                        action="teach_stop",
+                        extra=res,
+                    )
+                if not teach_st_cur.get("legacy_mode"):
+                    return _make_resp("请保存或放弃当前草稿。" if teach_state_cur == "naming" else "没有正在录制的示教。",
+                                      action="teach_stop")
                 res = teach.stop_and_save()
                 ep_info = res.get("episode") or {}
                 ep_id = ep_info.get("episode_id") or res.get("episode_id", "")
@@ -721,10 +905,47 @@ class ReBotAgentOrchestrator:
                     action="teach_stop",
                     extra=res,
                 )
+
+            # 6c. Named path replay proposal (with exact/fuzzy matching + RightWall check + TeachPathCard)
+            m_rep = re.search(
+                r"(?:运行|执行|回放|重跑)\s*(?:示教)?(?:路径|轨迹)\s*[:：]?\s*[\"“'‘]?([^\"”'’。！!，,]+)",
+                text.strip(),
+            ) or re.search(
+                r"把\s*[\"“'‘]?([^\"”'’。！!，,]+?)(?:的)?(?:示教)?(?:路径|轨迹)?\s*(?:再)?(?:自动)?(?:跑|运行|执行|回放)(?:一遍|一次)",
+                text.strip(),
+            ) or re.search(
+                r"再跑一遍\s*[\"“'‘]?([^\"”'’。！!，,]+)",
+                text.strip(),
+            )
+            if m_rep:
+                cand_q = m_rep.group(1).strip()
+                if cand_q and cand_q not in ("轨迹", "示教", "示教轨迹", "示教路径", "演示"):
+                    tres = self.tool_registry._propose_teach_path_replay({"path_name": cand_q}, execution_mode)
+                    if tres.ok and tres.card is not None:
+                        return _make_resp(
+                            f"{tres.summary}\n可点击卡片中的「3D 影子预演」或「批准并运行」，也可以直接说 **「确认执行」**。",
+                            action="teach_replay_proposed",
+                            extra=tres.data,
+                            approval_card=tres.card,
+                        )
+                    return _make_resp(tres.summary, action="teach_replay_failed", extra=tres.data)
+
             if any(k in low for k in ("回放示教", "回放轨迹", "回放演示", "复现示教", "replay teach", "replay episode")):
+                named_list = teach.list_named_paths() if hasattr(teach, "list_named_paths") else []
+                if named_list:
+                    latest_name = str(named_list[0]["name"])
+                    tres = self.tool_registry._propose_teach_path_replay({"path_name": latest_name}, execution_mode)
+                    if tres.ok and tres.card is not None:
+                        return _make_resp(
+                            f"{tres.summary}\n可点击「3D 影子预演」或「批准并运行」，也可直接说 **「确认执行」**。",
+                            action="teach_replay_proposed",
+                            extra=tres.data,
+                            approval_card=tres.card,
+                        )
+                    return _make_resp(tres.summary, action="teach_replay_failed", extra=tres.data)
                 replay_mode = (
                     ExecutionMode.REAL_DRY_RUN
-                    if (self.bridge.backend_name == "real" and execution_mode == ExecutionMode.SIM_RUN)
+                    if self.bridge.backend_name == "real"
                     else execution_mode
                 )
                 res = teach.replay_episode(execution_mode=replay_mode)
@@ -2070,7 +2291,7 @@ class ReBotAgentOrchestrator:
         t0: float,
     ) -> AgentTurnResponse | None:
         low = message.strip().lower()
-        if not self.pending_graphs or _has_non_action_marker(low):
+        if not self.pending_graphs or self._last_pending_approval_kind != "graph" or _has_non_action_marker(low):
             return None
         if any(tok in low for tok in _APPROVE_TOKENS):
             latest_gid = list(self.pending_graphs.keys())[-1]
@@ -2435,6 +2656,23 @@ class ReBotAgentOrchestrator:
             self.memory.append_turn("assistant", reply, {"tier": "reflex", "action": action})
             return self._log_turn(message, execution_mode, resp)
 
+        # Resolve the most recently presented teach approval before an older
+        # pending graph can consume the same spoken confirmation.
+        low = message.strip().lower()
+        if (
+            self.pending_teach_replay is not None
+            and self._last_pending_approval_kind == "teach_replay"
+            and not _has_non_action_marker(low)
+            and low.strip(" 。！!.") in (*_APPROVE_TOKENS, *_REJECT_TOKENS, "取消回放", "取消示教回放", "取消")
+        ):
+            teach_resp = self._handle_operational_command(
+                message, execution_mode, turn_id=turn_id, t0=t0
+            )
+            if teach_resp is not None:
+                if on_event is not None:
+                    on_event({"type": "token", "delta": teach_resp.reply})
+                return self._log_turn(message, execution_mode, teach_resp)
+
         verbal_resp = self._check_pending_graph_verbal_decision(
             message, execution_mode, turn_id=turn_id, t0=t0
         )
@@ -2558,30 +2796,54 @@ class ReBotAgentOrchestrator:
             else self.skill_loader.match_habit_skill(message)
         )
         if matched is not None and matched.has_workflow:
+            from .tool_registry import check_graph_right_wall_block
+
             wf = self.skill_loader.load_workflow(matched.name)
             graph = self._customize_graph_for_instruction(wf, message, execution_mode, skill_name=matched.name)
+            wall_blocked, wall_reason = check_graph_right_wall_block(self, graph)
+            eff_mode = ExecutionMode.REAL_DRY_RUN if wall_blocked else execution_mode
+            if wall_blocked:
+                graph.execution_mode = eff_mode
             self._register_pending_graph(graph)
-            is_real_dry = getattr(self.bridge, "backend_name", "") == "real" and execution_mode == ExecutionMode.REAL_DRY_RUN
-            card_actions = (
-                ["approve_run_real", "approve_run_sim", "cancel"]
-                if (is_real_dry and matched.name in {"palm_vision_tracking", "auto_gravity_friction_calib", "gravity_comp_test", "auto_handeye_calibration", "calibrate_and_autotune"})
-                else ["approve_run", "edit_in_graph", "cancel"]
-            )
+            is_real_dry = getattr(self.bridge, "backend_name", "") == "real" and eff_mode == ExecutionMode.REAL_DRY_RUN
+            card_fields: list[dict[str, Any]] = [
+                {"name": "graph_id", "value": graph.graph_id},
+                {"name": "skill", "value": matched.name},
+                {"name": "mode", "value": eff_mode.value},
+                {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in graph.nodes]},
+            ]
+            if wall_blocked:
+                card_actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
+                card_fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
+                card_summary = (
+                    f"命中 Habit 技能 `{matched.name}`（{len(graph.nodes)} 节点，已锁定模式={eff_mode.value}）。"
+                    f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已禁止；"
+                    "可点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
+                )
+            else:
+                card_actions = (
+                    ["approve_run_real", "approve_run_sim", "edit_in_graph", "cancel"]
+                    if (is_real_dry and matched.name in {"palm_vision_tracking", "auto_gravity_friction_calib", "gravity_comp_test", "auto_handeye_calibration", "calibrate_and_autotune"})
+                    else ["approve_run", "edit_in_graph", "cancel"]
+                )
+                card_summary = f"命中 Habit 技能 `{matched.name}`（{len(graph.nodes)} 节点，模式={eff_mode.value}）。可先在任务图编辑参数/开关 CBF，或直接审批执行。"
             card = UICardSchema(
                 card_id=f"approve_{graph.graph_id}",
                 card_type="ApprovalCard",
                 title=f"技能任务图就绪: {matched.title}",
-                summary=f"命中 Habit 技能 `{matched.name}`（{len(graph.nodes)} 节点，模式={execution_mode.value}）。可先在任务图编辑参数/开关 CBF，或直接审批执行。",
+                summary=card_summary,
                 risk_tier=RiskTier(matched.risk_tier) if matched.risk_tier in RiskTier._value2member_map_ else RiskTier.L2_REAL_MOTION,
-                fields=[
-                    {"name": "graph_id", "value": graph.graph_id},
-                    {"name": "skill", "value": matched.name},
-                    {"name": "mode", "value": execution_mode.value},
-                    {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in graph.nodes]},
-                ],
+                fields=card_fields,
                 actions=card_actions,
             )
-            if matched.name == "auto_handeye_calibration":
+            if wall_blocked:
+                reply = (
+                    f"已命中 `{matched.title}`，但当前真机尚未完成 **右侧 340 mm 边界现场验收**（{wall_reason}），"
+                    "L0 门禁暂不允许真机执行。\n"
+                    f"- 本卡片已锁定为 **3D Dry-Run 预演**（`{eff_mode.value}`），可安全点击 **「仅 3D 预演」**。\n"
+                    "- 请点击 **「前往右侧边界现场验收」**（电机与总线 → 右侧边界现场验收）录入实测并保存后，再重新发起真机标定。"
+                )
+            elif matched.name == "auto_handeye_calibration":
                 he_p = next((n.params for n in graph.nodes if n.plugin == "calibration.auto_handeye"), {})
                 he_m = str(he_p.get("mode") or "eye_in_hand")
                 board_hint = (
@@ -2591,13 +2853,13 @@ class ReBotAgentOrchestrator:
                 )
                 reply = (
                     f"已通过 **Habit 技能库** 命中 `{matched.title}`，生成 {len(graph.nodes)} 节点自动手眼标定任务图 "
-                    f"（相机 `{he_p.get('cam_id', 'wrist_rgbd')}` · 模式 `{he_m}` · `{execution_mode.value}`）。\n"
+                    f"（相机 `{he_p.get('cam_id', 'wrist_rgbd')}` · 模式 `{he_m}` · `{eff_mode.value}`）。\n"
                     f"- **放置提示**：{board_hint}"
                 )
             else:
                 reply = (
                     f"已通过 **Habit 技能库** 命中 `{matched.title}`，生成 {len(graph.nodes)} 节点混合任务图 "
-                    f"（当前模式 `{execution_mode.value}`）。请确认审批卡片开始执行，或在左侧「混合任务图」中调整参数/断点。"
+                    f"（当前模式 `{eff_mode.value}`）。请确认审批卡片开始执行，或在左侧「混合任务图」中调整参数/断点。"
                 )
             resp = AgentTurnResponse(
                 turn_id=turn_id,
@@ -2682,19 +2944,36 @@ class ReBotAgentOrchestrator:
 
         card: UICardSchema | None = None
         if proposed_graph is not None:
+            from .tool_registry import check_graph_right_wall_block
+
+            wall_blocked, wall_reason = check_graph_right_wall_block(self, proposed_graph)
+            eff_mode = ExecutionMode.REAL_DRY_RUN if wall_blocked else execution_mode
+            if wall_blocked:
+                proposed_graph.execution_mode = eff_mode
             self._register_pending_graph(proposed_graph)
+            llm_fields = [
+                {"name": "graph_id", "value": proposed_graph.graph_id},
+                {"name": "mode", "value": eff_mode.value},
+                {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in proposed_graph.nodes]},
+            ]
+            if wall_blocked:
+                llm_actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
+                llm_fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
+                llm_summary = (
+                    f"后端={llm_res.backend_used} | {len(proposed_graph.nodes)} 节点 | 已锁定模式={eff_mode.value}"
+                    f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已锁定。"
+                )
+            else:
+                llm_actions = ["approve_run", "edit_in_graph", "cancel"]
+                llm_summary = f"后端={llm_res.backend_used} | {len(proposed_graph.nodes)} 节点 | 模式={eff_mode.value}"
             card = UICardSchema(
                 card_id=f"approve_{proposed_graph.graph_id}",
                 card_type="ApprovalCard",
                 title=f"AI 规划任务图: {proposed_graph.graph_id}",
-                summary=f"后端={llm_res.backend_used} | {len(proposed_graph.nodes)} 节点 | 模式={execution_mode.value}",
+                summary=llm_summary,
                 risk_tier=RiskTier.L2_REAL_MOTION,
-                fields=[
-                    {"name": "graph_id", "value": proposed_graph.graph_id},
-                    {"name": "mode", "value": execution_mode.value},
-                    {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in proposed_graph.nodes]},
-                ],
-                actions=["approve_run", "edit_in_graph", "cancel"],
+                fields=llm_fields,
+                actions=llm_actions,
             )
 
         reply_text = llm_res.text
@@ -2728,16 +3007,23 @@ class ReBotAgentOrchestrator:
         *,
         execution_mode: ExecutionMode | None = None,
     ) -> dict[str, Any]:
-        graph = self.pending_graphs.pop(graph_id, None)
-        if graph is None:
+        raw_graph = self.pending_graphs.get(graph_id)
+        if raw_graph is None:
             log_hub_event("agent", "approve_missing_graph", level="WARNING", summary=f"Pending graph not found: {graph_id}")
             raise KeyError(f"Pending graph not found: {graph_id}")
-        if execution_mode is not None:
-            graph = graph.model_copy(update={"execution_mode": execution_mode})
+        graph = raw_graph.model_copy(update={"execution_mode": execution_mode}) if execution_mode is not None else raw_graph
+        # Preflight right-wall check BEFORE popping so a rejected approval never deletes the pending graph.
+        if hasattr(self.engine, "check_wall_preflight"):
+            self.engine.check_wall_preflight(graph, graph.execution_mode)
+        self.pending_graphs.pop(graph_id, None)
         calib_ops = self._ops.get("calib_ops")
         if calib_ops is not None and hasattr(calib_ops, "release_interactive_gravity_if_active"):
             calib_ops.release_interactive_gravity_if_active(reason=f"approve:{graph.graph_id}")
-        run_id = self.engine.start_async(graph)
+        try:
+            run_id = self.engine.start_async(graph)
+        except Exception:
+            self.pending_graphs[graph_id] = raw_graph
+            raise
         log_hub_event(
             "agent",
             "graph_approved",

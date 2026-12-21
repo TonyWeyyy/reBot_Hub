@@ -19,6 +19,9 @@ import type {
 import type { StudioThemePreset } from "./SafetyTopBar";
 
 export interface TwinLayerVisibility {
+  opticalAxis: boolean;
+  opticalFrame: boolean;
+  wristCom: boolean;
   pointcloud: boolean;
   grasps: boolean;
   path: boolean;
@@ -121,6 +124,7 @@ function loadCachedStl(url: string): Promise<THREE.BufferGeometry> {
 }
 
 interface ArmRigHandle {
+  showMarkers?: (layers: TwinLayerVisibility) => void;
   root: THREE.Group;
   applyJoints: (q: number[], gripperDeg?: number) => void;
 }
@@ -199,6 +203,24 @@ function buildUrdfCadRig(
         upper: Number.isFinite(j.upper) ? j.upper : 0.032,
       });
     }
+  }
+
+  const markers = new Map<keyof TwinLayerVisibility, THREE.Object3D>();
+  const optical = linkGroups.get("cam_color_optical");
+  const flange = linkGroups.get("link6");
+  if (!isGhost && optical && flange && manifest.wrist_com_m) {
+    const axis = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), .24, 0x06b6d4, .018, .009);
+    const frame = new THREE.AxesHelper(.045);
+    const com = new THREE.Mesh(new THREE.SphereGeometry(.006, 20, 14),
+      new THREE.MeshBasicMaterial({ color: 0xff9b16, depthTest: false, transparent: true }));
+    com.position.fromArray(manifest.wrist_com_m);
+    com.renderOrder = 100;
+    optical.add(axis, frame);
+    flange.add(com);
+    markers.set("opticalAxis", axis);
+    markers.set("opticalFrame", frame);
+    markers.set("wristCom", com);
+    markers.forEach(o => { o.visible = false; });
   }
 
   const makeMaterial = (matName: string, rgba: [number, number, number, number]) => {
@@ -280,7 +302,7 @@ function buildUrdfCadRig(
   };
 
   return {
-    rig: { root, applyJoints },
+    rig: { root, applyJoints, showMarkers: flags => markers.forEach((o,key) => { o.visible = flags[key]; }) },
     cancel: () => {
       cancelled = true;
     },
@@ -639,6 +661,9 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
   const [cadProgress, setCadProgress] = useState<{ loaded: number; total: number }>({ loaded: 0, total: 0 });
   const [camViewMode, setCamViewMode] = useState<CamViewMode>("pip");
   const [layers, setLayers] = useState<TwinLayerVisibility>({
+    opticalAxis: false,
+    opticalFrame: false,
+    wristCom: false,
     pointcloud: true,
     grasps: true,
     path: true,
@@ -1249,6 +1274,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
         hoveredGraspId: curHoverGid,
       } = stateRef.current;
 
+      cadLive?.rig.showMarkers?.(curLayers);
       rightWall.visible = ["visual_grasp", "dynamics_calibration"].includes(snap?.safety?.motion_safety_scope ?? "");
       pcPoints.visible = curLayers.pointcloud && (pcGeom.getAttribute("position")?.count ?? 0) > 0;
       const pcSceneSig = `${snap?.detected_objects?.length ?? 0}:${snap?.selected_grasp?.grasp_id ?? ""}:${curLayers.pointcloud}`;
@@ -1892,6 +1918,9 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
     { key: "obstacles", label: "障碍物" },
     { key: "labels", label: "标签" },
   ];
+  if (useCadStl && cadManifest?.wrist_com_m) {
+    layerChips.push({key:"opticalAxis", label:"光轴"}, {key:"opticalFrame", label:"光学坐标系"}, {key:"wristCom", label:"腕部质心"});
+  }
 
   return (
     <div className="rb-twin-shell">

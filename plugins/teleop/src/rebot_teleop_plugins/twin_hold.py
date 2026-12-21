@@ -105,7 +105,8 @@ class TwinHold:
         if s._mode == "TCP_PIVOT" and not (0 <= s._pivot_pos_err_mm <= 10 and 0 <= s._pivot_rot_err_deg <= 5):
             raise ValueError("定点姿态超差")
         with self._checker_lock:
-            if not self.checker.self_collision_free(start, target):
+            check_fn = getattr(self.checker, "path_collision_free", self.checker.self_collision_free)
+            if not check_fn(start, target):
                 raise ValueError("自碰撞 " + self.checker.last_collision)
         n = max(1, math.ceil(np.max(np.abs(target-start)) / .02))
         points = []

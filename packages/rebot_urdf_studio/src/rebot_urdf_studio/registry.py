@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from math import pi
+from pathlib import Path
 from typing import Literal
 
 
@@ -18,6 +20,8 @@ class ComponentSpec:
     mass_kg: float = 0.0
     com_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     diag_inertia: tuple[float, float, float] = (1e-5, 1e-5, 1e-5)
+    products: tuple[float, float, float] = (0.0, 0.0, 0.0)  # ixy, ixz, iyz
+    mesh_name: str = ""
     box_size_m: tuple[float, float, float] = (0.03, 0.03, 0.02)
     rgba: tuple[float, float, float, float] = (0.15, 0.18, 0.22, 1.0)
     extra_frames: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = field(
@@ -63,66 +67,6 @@ _BUILTIN_COMPONENTS: dict[str, ComponentSpec] = {
         finger_mass_kg=0.050,
         affects_calibrations=("gravity", "gripper", "mit_gains", "tactile", "handeye"),
     ),
-    "d435i_mount": ComponentSpec(
-        component_id="d435i_mount", category="wrist_mount",
-        display_name="RealSense D435i · 直装支架（估算）", parent_link="link6",
-        mount_xyz_m=(0.058, 0, 0.082), mass_kg=0.102,  # 75 g camera + estimated 27 g mount
-        box_size_m=(0.025, 0.090, 0.025),
-        diag_inertia=(7.41625e-5, 1.0625e-5, 7.41625e-5),
-        extra_frames={"cam_color_optical": ((0, 0, 0.0125), (0, 0, pi / 2))},
-        affects_calibrations=("gravity", "handeye", "mit_gains"),
-    ),
-    "gemini305_case_v3": ComponentSpec(
-        component_id="gemini305_case_v3",
-        category="wrist_mount",
-        display_name="Orbbec Gemini 305 + 3D Printed Case v3 (0.095 kg)",
-        parent_link="link6",
-        mount_xyz_m=(0.063, -0.010, 0.079),
-        mount_rpy_rad=(0.0, 0.0, 0.0),
-        mass_kg=0.095,
-        com_xyz_m=(0.0, 0.0, 0.0),
-        diag_inertia=(3.0e-5, 3.5e-5, 2.5e-5),
-        box_size_m=(0.044, 0.058, 0.026),
-        rgba=(0.12, 0.13, 0.15, 1.0),
-        extra_frames={
-            "cam_color_optical": ((0.0, 0.0, 0.015), (0, 0, pi / 2)),
-        },
-        affects_calibrations=("gravity", "handeye", "mit_gains"),
-    ),
-    "gemini2_v1_mount": ComponentSpec(
-        component_id="gemini2_v1_mount",
-        category="wrist_mount",
-        display_name="Orbbec Gemini 2 + V1 Flat Mount (0.320 kg)",
-        parent_link="link6",
-        mount_xyz_m=(0.056, -0.011, 0.095),
-        mount_rpy_rad=(0.0, 0.0, 0.0),
-        mass_kg=0.320,
-        com_xyz_m=(0.0, 0.0, 0.0),
-        diag_inertia=(2.2e-4, 1.8e-4, 1.4e-4),
-        box_size_m=(0.030, 0.090, 0.029),
-        rgba=(0.18, 0.20, 0.22, 1.0),
-        extra_frames={
-            "cam_color_optical": ((0.0, 0.0, 0.018), (0, 0, pi / 2)),
-        },
-        affects_calibrations=("gravity", "handeye", "mit_gains"),
-    ),
-    "d405_mount_30deg": ComponentSpec(
-        component_id="d405_mount_30deg",
-        category="wrist_mount",
-        display_name="Intel RealSense D405 + 30deg Wrist Mount (0.085 kg)",
-        parent_link="link6",
-        mount_xyz_m=(0.058, 0.0, 0.082),
-        mount_rpy_rad=(0.0, 0.5236, 0.0),
-        mass_kg=0.085,
-        com_xyz_m=(0.0, 0.0, 0.0),
-        diag_inertia=(2.5e-5, 2.5e-5, 2.0e-5),
-        box_size_m=(0.042, 0.042, 0.023),
-        rgba=(0.95, 0.35, 0.05, 1.0),
-        extra_frames={
-            "cam_color_optical": ((0.0, 0.0, 0.014), (0, 0, pi / 2)),
-        },
-        affects_calibrations=("gravity", "handeye", "mit_gains"),
-    ),
     "sen0705_tactile_pads": ComponentSpec(
         component_id="sen0705_tactile_pads",
         category="tactile_pads",
@@ -153,9 +97,7 @@ _BUILTIN_COMPONENTS: dict[str, ComponentSpec] = {
 
 def get_component(component_id: str) -> ComponentSpec:
     if component_id not in _BUILTIN_COMPONENTS:
-        raise KeyError(
-            f"Unknown component '{component_id}'. Available: {sorted(_BUILTIN_COMPONENTS)}"
-        )
+        raise KeyError(f"Unknown component '{component_id}'. Available: {sorted(_BUILTIN_COMPONENTS)}")
     return _BUILTIN_COMPONENTS[component_id]
 
 
@@ -166,10 +108,80 @@ def list_components(category: str | None = None) -> list[ComponentSpec]:
     return specs
 
 
-# Driver identity is derived from a mount, never inferred from a profile filename.
+# Legacy one-camera defaults. Physical compatibility is defined by MOUNTS.
 WRIST_CAMERAS = {
     "gemini2_v1_mount": ("orbbec_gemini2", "Orbbec Gemini 2"),
     "gemini305_case_v3": ("orbbec_gemini305", "Orbbec Gemini 305"),
     "d435i_mount": ("realsense_d435i", "RealSense D435i"),
     "d405_mount_30deg": ("realsense_d405", "RealSense D405"),
 }
+
+
+CAD = Path(__file__).parent / "mounts"
+# Nominal camera body mass (g) and width, height, depth (mm).
+CAMERAS = {
+    "orbbec_gemini2": ("Orbbec Gemini 2", 98, (90, 25, 30)),
+    "orbbec_gemini305": ("Orbbec Gemini 305", 68, (42, 42, 23)),
+    "realsense_d435i": ("RealSense D435i", 75, (90, 25, 25)),
+    "realsense_d405": ("RealSense D405", 58, (42, 42, 23)),
+}
+
+
+@dataclass(frozen=True)
+class Mount:
+    name: str
+    mesh: str
+    drivers: tuple[str, ...]
+    angle: int
+    origin_mm: tuple[float, float, float]
+    seat_mm: tuple[float, float, float]
+
+    @property
+    def cad(self):
+        return json.loads((CAD / (self.mesh + ".json")).read_text())
+
+
+WIDE = ("orbbec_gemini2", "realsense_d435i")
+MOUNTS = {
+    "gemini2_v1_mount": Mount(
+        "D435 / Gemini 2 V1 · 15°", "D435_Gemini2_Mount_v1", WIDE, 15, (0.3, -0.21, 79.85), (0, 60.43, -12.9)
+    ),
+    "d435i_mount": Mount(
+        "D435 / Gemini 2 新款 · 30°", "D435_Gemini2_Mount", WIDE, 30, (45.27, 0, 46.82), (0, 60.35, -12.56)
+    ),
+    "d405_mount_30deg": Mount(
+        "D405 / Gemini 305 新款 · 30°",
+        "D405_305_Mount",
+        ("realsense_d405", "orbbec_gemini305"),
+        30,
+        (51.02, 0, 45.46),
+        (0, 64.63, -2.21),
+    ),
+    "gemini305_case_v3": Mount(
+        "Gemini 305 相机壳 3.0 · 0°", "Gemini305_case_v3", ("orbbec_gemini305",), 0, (66.4, 0, 53.9), (0, 0, 2)
+    ),
+}
+
+
+def _mount_spec(key, mount):
+    data = mount.cad
+    mass = data["volume_cm3"] * 0.0011
+    t = data["tensor_m2"]
+    return ComponentSpec(
+        key,
+        "wrist_mount",
+        mount.name,
+        "link6",
+        mount_xyz_m=tuple(v * 0.001 for v in mount.origin_mm),
+        mount_rpy_rad=(0.0, 0.0, -pi / 2),
+        mass_kg=mass,
+        mesh_name=mount.mesh,
+        com_xyz_m=tuple(data["com_m"]),
+        diag_inertia=tuple(mass * t[i][i] for i in range(3)),
+        products=tuple(mass * t[i][j] for i, j in ((0, 1), (0, 2), (1, 2))),
+        rgba=(0.24, 0.38, 0.51, 1.0),
+        affects_calibrations=("gravity", "mit_gains", "handeye"),
+    )
+
+
+_BUILTIN_COMPONENTS.update({k: _mount_spec(k, v) for k, v in MOUNTS.items()})

@@ -56,9 +56,12 @@ export interface SafetyStatus {
   right_clearance_m?: number | null;
   predicted_clearance_m?: number | null;
   right_guard_reason?: string;
+  right_guard_details?: Record<string, unknown>;
   right_wall_signature?: string;
   motion_safety_scope?: "normal" | "visual_grasp" | "dynamics_calibration";
   right_wall_verified?: boolean;
+  right_wall_reason?: string;
+  right_wall_measurements?: { margin_m: number; latency_s: number; min_decel_rad_s2: number } | null;
   gravity_stale?: boolean;
   limiting_link?: string;
   robot_id: string;
@@ -137,6 +140,7 @@ export interface UICardSchema {
     | "ApprovalCard"
     | "CalibrationWizardCard"
     | "VisualGraspCard"
+    | "TeachPathCard"
     | "ParameterTunerCard"
     | "JobProgressCard"
     | "TrainingMonitorCard"
@@ -694,6 +698,8 @@ export interface HandEyeSessionState {
   aruco_dict: string;
   drag_active: boolean;
   auto_running: boolean;
+  gravity_stale?: boolean;
+  assembly_bound?: boolean;
   auto_progress?: {
     active?: boolean;
     status?: "running" | "preview" | "succeeded" | "failed" | "cancelled";
@@ -903,8 +909,58 @@ export interface CalibrationFreshness {
   mit_gains_stale: boolean;
 }
 
+export type TeachSessionState =
+  | "idle"
+  | "armed"
+  | "recording"
+  | "paused"
+  | "naming"
+  | "replaying"
+  | "replay_paused";
+
+export interface TaughtPathMeta {
+  schema_version?: string;
+  name: string;
+  filename: string;
+  description?: string;
+  profile_id?: string;
+  fps: number;
+  frame_count: number;
+  duration_s: number;
+  segment_count: number;
+  gripper_toggle_count: number;
+  start_q_rad?: number[];
+  end_q_rad?: number[];
+  created_ts: number;
+  updated_ts: number;
+  canonical_episode_id?: string;
+}
+
+export interface TeachReplayPreview {
+  revision?: string;
+  detail?: string;
+  ok: boolean;
+  error?: string;
+  query?: string;
+  path?: TaughtPathMeta;
+  file_path?: string;
+  waypoints_count?: number;
+  start_delta_deg?: number;
+  speed_scale?: number;
+  est_duration_s?: number;
+  right_wall_ok?: boolean;
+  right_wall_error?: string;
+  min_clearance_mm?: number | null;
+  candidates?: Array<string | TaughtPathMeta>;
+}
+
 export interface FreeTeachStatus {
+  session_id?: string;
+  legacy_mode?: boolean;
+  input_error?: string;
   active: boolean;
+  free_teach_active?: boolean;
+  guard_reason?: string;
   task: string;
   fps: number;
   frames_recorded: number;
@@ -912,6 +968,28 @@ export interface FreeTeachStatus {
   waypoint_count: number;
   last_episode_id: string;
   duration_s: number;
+  state?: TeachSessionState;
+  armed?: boolean;
+  paused?: boolean;
+  naming?: boolean;
+  replaying?: boolean;
+  replay_paused?: boolean;
+  segment_count?: number;
+  gripper_deg?: number;
+  gripper_open?: boolean;
+  gripper_events?: number;
+  evdev_active?: boolean;
+  evdev_devices?: string[];
+  evdev_error?: string;
+  paths_dir?: string;
+  saved_paths_count?: number;
+  last_saved_path_name?: string;
+  replay_path_name?: string;
+  replay_progress?: number;
+  replay_step?: number;
+  replay_total?: number;
+  replay_error?: string;
+  keys?: { toggle: string; finish: string; gripper: string };
 }
 
 export interface TeleopHardwareProbe {
@@ -948,6 +1026,7 @@ export interface UrdfJointSpec {
 }
 
 export interface UrdfMeshManifest {
+  wrist_com_m?: [number, number, number] | null;
   gripper_open_deg?: number;
   gripper_closed_deg?: number;
   assembly_hash?: string;
@@ -1001,6 +1080,10 @@ export interface PalmFollowV14Status {
   vision_fps?: number;
   servo_hz?: number;
   det_avg_ms?: number;
+  obs_age_ms_avg?: number;
+  dedicated_window?: boolean;
+  camera_resolution?: string;
+  exposure_mode?: string;
   camera_fallback?: string;
   palm_fast?: boolean;
   active: boolean;

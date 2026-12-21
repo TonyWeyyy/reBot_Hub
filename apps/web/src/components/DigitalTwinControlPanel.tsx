@@ -136,6 +136,11 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
                 {palm.virtual_preview ? "3D 孪生预演（不驱真机）" : `${palm.mode_tag.toUpperCase()} 视觉伺服`}
               </span>
               <span className="rb-pill">FSM: {palm.fsm_mode}</span>
+              {palm.dedicated_window && (
+                <span className="rb-pill rb-pill-ok rb-mono">
+                  独立 60fps 专用窗口{palm.camera_resolution ? ` · ${palm.camera_resolution}` : ""}
+                </span>
+              )}
               {!palm.following && (
                 <span className="rb-pill rb-pill-warn">已就位 HOME 待命 · 按 Space 启动追踪</span>
               )}
@@ -186,7 +191,13 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
               {palm.capture_60s_passed == null ? "正在统计 60 秒有效帧率" :
                 `近 60 秒 · 彩色 ${palm.color_60s_fps} / 深度 ${palm.depth_60s_fps} FPS · ${palm.capture_60s_passed ? "达标" : "未达 55 FPS"}`}
             </span>}
-            <span>识别 {palm.vision_fps ?? "—"} / 预览发送 {palm.preview_fps ?? "—"} FPS</span>
+            {palm.dedicated_window ? (
+              <span>
+                识别 {palm.vision_fps ?? "—"} FPS · 延迟 {palm.obs_age_ms_avg ?? "—"} ms
+              </span>
+            ) : (
+              <span>识别 {palm.vision_fps ?? "—"} / 预览发送 {palm.preview_fps ?? "—"} FPS</span>
+            )}
             <span>伺服 {palm.servo_hz ?? "—"} Hz · 推理 {palm.det_avg_ms ?? "—"} ms</span>
             {palm.camera_fallback && <span className="rb-text-danger">高速模式降级 · {palm.camera_fallback}</span>}
             <span>相机: {palm.cam_id} ({palm.detector_backend})</span>
