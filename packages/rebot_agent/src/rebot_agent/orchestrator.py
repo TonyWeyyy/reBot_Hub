@@ -181,6 +181,8 @@ class ReBotAgentOrchestrator:
         self._last_pending_approval_kind: str = ""
         self._pending_duplicate_teach_name: str = ""
         self._ops: dict[str, Any] = {}
+        from .assistant import Assistant
+        self.assistant = Assistant(self)
         self.tool_registry = EmbodiedToolRegistry(self)
         self.react_engine = EmbodiedReActEngine(self, self.tool_registry)
 
@@ -199,6 +201,11 @@ class ReBotAgentOrchestrator:
         twin_v15: Any = None,
         calib_ops: Any = None,
         vision_grasp_ops: Any = None,
+        skill_config_store: Any = None,
+        sorting_config_store: Any = None,
+        eskf_session: Any = None,
+        handover_release_event: Any = None,
+        skills_ops: Any = None,
     ) -> None:
         """Bind full gateway runtime managers so Agent can control every ReBot Hub subsystem via voice/text."""
         for key, val in (
@@ -214,6 +221,11 @@ class ReBotAgentOrchestrator:
             ("twin_v15", twin_v15),
             ("calib_ops", calib_ops),
             ("vision_grasp_ops", vision_grasp_ops),
+            ("skill_config_store", skill_config_store),
+            ("sorting_config_store", sorting_config_store),
+            ("eskf_session", eskf_session),
+            ("handover_release_event", handover_release_event),
+            ("skills_ops", skills_ops),
         ):
             if val is not None:
                 self._ops[key] = val
@@ -446,6 +458,10 @@ class ReBotAgentOrchestrator:
         # Non-estop physical reflexes must NOT trigger on questions or negations
         if _has_non_action_marker(low):
             return None
+        # Explicit Skills Library launches (`[skill:<name>]`) open interactive approval cards;
+        # never let a skill slug (e.g. `safe_home_parking`) fire an unapproved physical reflex.
+        if low.startswith("[skill:"):
+            return None
         if any(tok in low for tok in REFLEX_CLEAR_ESTOP_TOKENS):
             try:
                 st = self.bridge.clear_estop()
@@ -480,6 +496,85 @@ class ReBotAgentOrchestrator:
         if any(tok in low for tok in REFLEX_CANCEL_TOKENS):
             self.engine.cancel()
             return "cancel_graph", "已中止当前运行中的混合任务图。"
+        return None
+
+    def _camera_or_palm_info(self, low: str):
+        is_neg_or_q = _has_non_action_marker(low)
+        # ── 2. Read-only Telemetry / Camera / Palm Guide / Motor / Doctor / Episode / RL Queries ──
+        if (
+            any(
+                k in low
+                for k in (
+                    "什么相机",
+                    "相机型号",
+                    "摄像头型号",
+                    "识别相机",
+                    "识别当前相机",
+                    "识别我连接的相机",
+                    "连接的相机",
+                    "有哪些相机",
+                    "什么摄像头",
+                    "哪个相机",
+                    "查看相机",
+                    "查看摄像头",
+                    "检测相机",
+                    "camera model",
+                    "which camera",
+                    "what camera",
+                    "connected camera",
+                )
+            )
+            or (
+                any(cam_w in low for cam_w in ("相机", "摄像头"))
+                and any(q in low for q in ("什么型号", "什么品牌", "型号", "识别", "连接的"))
+                and not any(ex in low for ex in ("手眼", "标定", "calibration"))
+            )
+        ):
+            cams = self._get_cameras_info(refresh_usb=True)
+            wrist_cam = self._format_wrist_camera_name(refresh_usb=False)
+            lines = "\n".join(self._format_cameras_summary_lines(refresh_usb=False))
+            reply = f"### 当前已识别相机硬件（主腕部相机：`{wrist_cam}`）\n{lines}"
+            return (reply, "camera_model_query", {"cameras": cams, "wrist_camera": wrist_cam})
+
+        # Read-only palm tracking project intro & steps (when user asks what it is / how to use it)
+        _q_palm_explicit_hw = any(k in low for k in ("从动臂", "arm102", "主从", "joycon", "joy-con", "xbox", "手柄", "gamepad", "手机", "mobile"))
+        _q_palm_intent = any(v in low for v in ("追踪", "跟踪", "跟随", "跟着", "track", "follow")) and any(
+            n in low for n in ("手掌", "掌心", "手势", "手部", "我的手", "palm", "hand")
+        )
+        _q_palm_kw = any(
+            k in low
+            for k in (
+                "手掌跟随",
+                "手掌视觉追踪",
+                "手掌追踪",
+                "视觉追踪",
+                "手势追踪",
+                "手势跟随",
+                "掌心跟随",
+                "掌心追踪",
+                "手部追踪",
+                "手部跟随",
+                "视觉伺服",
+                "palm follow",
+                "palm tracking",
+                "palm vision",
+                "hand tracking",
+            )
+        )
+        _palm_exec_verbs = ("启动", "开始", "我想做", "帮我做", "运行", "执行", "打开", "开启", "停止", "暂停", "恢复", "继续", "退出", "关闭")
+        _palm_info_markers = ("介绍", "简介", "说明", "步骤", "怎么用", "如何使用", "是什么", "guide", "tutorial", "how to")
+        if (
+            (_q_palm_intent or _q_palm_kw)
+            and not _q_palm_explicit_hw
+            and (is_neg_or_q or any(k in low for k in _palm_info_markers))
+            and not any(v in low for v in _palm_exec_verbs)
+        ):
+            return (
+                self._build_palm_project_guide(include_launch_hint=True),
+                "palm_follow_v14_guide",
+                {"wrist_camera": self._format_wrist_camera_name(refresh_usb=False)},
+            )
+
         return None
 
     def _handle_operational_command(
@@ -534,80 +629,9 @@ class ReBotAgentOrchestrator:
             )
             return _make_resp(reply, action="help_capabilities", tier="reflex", backend="agent_help")
 
-        # ── 2. Read-only Telemetry / Camera / Palm Guide / Motor / Doctor / Episode / RL Queries ──
-        if (
-            any(
-                k in low
-                for k in (
-                    "什么相机",
-                    "相机型号",
-                    "摄像头型号",
-                    "识别相机",
-                    "识别当前相机",
-                    "识别我连接的相机",
-                    "连接的相机",
-                    "有哪些相机",
-                    "什么摄像头",
-                    "哪个相机",
-                    "查看相机",
-                    "查看摄像头",
-                    "检测相机",
-                    "camera model",
-                    "which camera",
-                    "what camera",
-                    "connected camera",
-                )
-            )
-            or (
-                any(cam_w in low for cam_w in ("相机", "摄像头"))
-                and any(q in low for q in ("什么型号", "什么品牌", "型号", "识别", "连接的"))
-                and not any(ex in low for ex in ("手眼", "标定", "calibration"))
-            )
-        ):
-            cams = self._get_cameras_info(refresh_usb=True)
-            wrist_cam = self._format_wrist_camera_name(refresh_usb=False)
-            lines = "\n".join(self._format_cameras_summary_lines(refresh_usb=False))
-            reply = f"### 当前已识别相机硬件（主腕部相机：`{wrist_cam}`）\n{lines}"
-            return _make_resp(reply, action="camera_model_query", extra={"cameras": cams, "wrist_camera": wrist_cam})
-
-        # Read-only palm tracking project intro & steps (when user asks what it is / how to use it)
-        _q_palm_explicit_hw = any(k in low for k in ("从动臂", "arm102", "主从", "joycon", "joy-con", "xbox", "手柄", "gamepad", "手机", "mobile"))
-        _q_palm_intent = any(v in low for v in ("追踪", "跟踪", "跟随", "跟着", "track", "follow")) and any(
-            n in low for n in ("手掌", "掌心", "手势", "手部", "我的手", "palm", "hand")
-        )
-        _q_palm_kw = any(
-            k in low
-            for k in (
-                "手掌跟随",
-                "手掌视觉追踪",
-                "手掌追踪",
-                "视觉追踪",
-                "手势追踪",
-                "手势跟随",
-                "掌心跟随",
-                "掌心追踪",
-                "手部追踪",
-                "手部跟随",
-                "视觉伺服",
-                "palm follow",
-                "palm tracking",
-                "palm vision",
-                "hand tracking",
-            )
-        )
-        _palm_exec_verbs = ("启动", "开始", "我想做", "帮我做", "运行", "执行", "打开", "开启", "停止", "暂停", "恢复", "继续", "退出", "关闭")
-        _palm_info_markers = ("介绍", "简介", "说明", "步骤", "怎么用", "如何使用", "是什么", "guide", "tutorial", "how to")
-        if (
-            (_q_palm_intent or _q_palm_kw)
-            and not _q_palm_explicit_hw
-            and (is_neg_or_q or any(k in low for k in _palm_info_markers))
-            and not any(v in low for v in _palm_exec_verbs)
-        ):
-            return _make_resp(
-                self._build_palm_project_guide(include_launch_hint=True),
-                action="palm_follow_v14_guide",
-                extra={"wrist_camera": self._format_wrist_camera_name(refresh_usb=False)},
-            )
+        info = self._camera_or_palm_info(low)
+        if info:
+            return _make_resp(info[0], action=info[1], extra=info[2])
 
         if any(k in low for k in ("系统体检", "硬件体检", "运行doctor", "运行 doctor", "环境诊断")):
             pctx = PluginExecutionContext(
@@ -1262,7 +1286,7 @@ class ReBotAgentOrchestrator:
             )
         )
         if is_twin_control:
-            twin_mode = "IK_3D" if ("球" in low or "ik" in low) else "JOINT"
+            twin_mode = "JOINT" if any(k in low for k in ("关节", "滑块", "joint")) else "IK_3D"
             g = HybridTaskGraphSpec(
                 graph_id=f"graph_twin_v15_{uuid.uuid4().hex[:6]}",
                 execution_mode=execution_mode,
@@ -1280,7 +1304,7 @@ class ReBotAgentOrchestrator:
                 card_id=f"approve_{g.graph_id}",
                 card_type="ApprovalCard",
                 title="开启双向 3D 数字孪生控制 (mujoco_teleop_v15)",
-                summary=f"将在左侧「3D 数字孪生」打开关节滑块与 3D IK 目标球控制台（默认 {twin_mode} 模式，≤8° 对齐保护，限速 25°/s）。开启后默认处于 DISARMED 安全待命，确认虚实对齐后可一键武装联动真机。",
+                summary=f"将在左侧「3D 数字孪生」打开可拖拽 3D 坐标轴手柄与虚拟臂控制台（默认 {twin_mode} 模式，≤8° 对齐保护，限速 25°/s）。开启后先在 3D 虚影中安全调姿，确认无误后再同步到真机执行。",
                 risk_tier=RiskTier.L2_REAL_MOTION,
                 fields=[
                     {"name": "graph_id", "value": g.graph_id},
@@ -1473,7 +1497,7 @@ class ReBotAgentOrchestrator:
                             {"name": "草稿 闭合/张开 (°)", "value": f"{gst.get('draft_closed_deg')}° / {gst.get('draft_open_deg')}°"},
                             {"name": "原配置 闭合/张开 (°)", "value": f"{gst['closed_deg']}° / {gst['open_deg']}°"},
                         ],
-                        actions=["gripper_jog_close", "gripper_jog_open", "gripper_mark_closed", "gripper_mark_open", "gripper_save_range"],
+                        actions=["gripper_jog_close", "gripper_jog_open", "gripper_mark_closed", "gripper_mark_open", "gripper_save_range", "gripper_confirm_current"],
                     )
                     return _make_resp(
                         f"已记录 **夹爪闭合位草稿 = {gst.get('draft_closed_deg')}°**。请将夹爪张开到最大安全位置后，点击 **「记录张开位」**（或说「记录夹爪张开」）。",
@@ -1498,7 +1522,7 @@ class ReBotAgentOrchestrator:
                             {"name": "草稿 闭合/张开 (°)", "value": f"{gst.get('draft_closed_deg')}° / {gst.get('draft_open_deg')}°"},
                             {"name": "原配置 闭合/张开 (°)", "value": f"{gst['closed_deg']}° / {gst['open_deg']}°"},
                         ],
-                        actions=["gripper_save_range", "gripper_test_close", "gripper_test_open"],
+                        actions=["gripper_save_range", "gripper_confirm_current", "gripper_test_close", "gripper_test_open"],
                     )
                     return _make_resp(
                         f"已记录 **夹爪张开位草稿 = {gst.get('draft_open_deg')}°**（当前草稿闭合={gst.get('draft_closed_deg')}°）。点击 **「保存夹爪开合」** 或说「保存夹爪设置」即可生效。",
@@ -1565,6 +1589,7 @@ class ReBotAgentOrchestrator:
                         "gripper_mark_closed",
                         "gripper_mark_open",
                         "gripper_save_range",
+                        "gripper_confirm_current",
                         "gripper_test_close",
                         "gripper_test_open",
                     ],
@@ -1649,8 +1674,7 @@ class ReBotAgentOrchestrator:
                 res = calib_ops.clear_handeye_samples(mode=he_mode, cam_id=he_cam)
                 return _make_resp(f"已清空 `{he_cam}` 手眼标定样本（移除 {res.get('removed', 0)} 条），可重新从第 1 组开始采集。", action="calib_handeye_cleared", extra=res)
 
-            is_auto = any(k in low for k in ("自动", "auto"))
-            if not is_auto and any(
+            if not any(k in low for k in ("自动", "auto")) and any(
                 k in low
                 for k in (
                     "摄像头手眼标定",
@@ -1680,6 +1704,8 @@ class ReBotAgentOrchestrator:
                     wiz_args["cam_id"] = explicit_cam
                 if explicit_mode:
                     wiz_args["mode"] = explicit_mode
+                if any(k in low for k in ("自动", "auto")):
+                    wiz_args["workflow_mode"] = "auto"
                 wiz_res = self.tool_registry.execute("open_calibration_wizard", wiz_args, execution_mode=execution_mode)
                 wdata = wiz_res.data or {}
                 wstage = str(wdata.get("stage") or "calibrate")
@@ -2351,6 +2377,8 @@ class ReBotAgentOrchestrator:
             return None
 
         low = message.strip().lower()
+        if low.startswith("[skill:"):
+            return None
         if any(k in low for k in ("取消", "算了", "退出标定", "cancel")):
             calib_ops.update_handeye_session(active=False, stage="idle")
             return AgentTurnResponse(
@@ -2378,7 +2406,10 @@ class ReBotAgentOrchestrator:
                     if (cid and cid.lower() in low) or (mdl and mdl in low):
                         selected_cam = cid
                         break
-            if not selected_cam and any(tok in low for tok in (*_APPROVE_TOKENS, "第一", "1")):
+            if not selected_cam and (
+                any(tok in low for tok in (*_APPROVE_TOKENS, "第一", "第1", "选1"))
+                or low.strip(" 。！!.") == "1"
+            ):
                 selected_cam = str((cams_info[0].get("cam_id") if cams_info else "") or "wrist_rgbd")
             if not selected_cam:
                 return None
@@ -2634,9 +2665,27 @@ class ReBotAgentOrchestrator:
         source: str = "web",
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentTurnResponse:
-        """Process a user turn: Tier 0 Safety Reflex -> Live Embodied ReAct Agent (or Offline Fallback)."""
+        return self._route(message, execution_mode, image_jpeg, source, on_event, {})
+
+    def _route(self, message, execution_mode, image_jpeg, source, on_event, options):
+        from .assistant import detect
         t0 = time.perf_counter()
         turn_id = f"turn_{uuid.uuid4().hex[:8]}"
+        # Stop requests bypass classification, indexing, and language model calls.
+        if not any(token in message.lower() for token in REFLEX_ESTOP_TOKENS):
+            mode = detect(message, options)
+            if mode == "help" and not options.get("remote") and not options.get("attachment") and not options.get("image"):
+                info = self._camera_or_palm_info(message.lower())
+                if info:
+                    reply, action, extra = info
+                    return self._log_turn(message, execution_mode, AgentTurnResponse(
+                        turn_id=turn_id,tier="habit",reply=reply,reflex_action=action,
+                        extra=extra,backend_used="live_profile",latency_ms=(time.perf_counter()-t0)*1000))
+            if mode != "operate":
+                if mode == "develop" and not options.get("local"):
+                    return AgentTurnResponse(turn_id=turn_id,tier="llm",reply="仅本机工作站可以创建开发任务。")
+                resp = self.assistant.answer(message, mode, options, on_event)
+                return self._log_turn(message, execution_mode, resp)
         self.memory.append_turn("user", message)
 
         # ── Tier 0: Hard Safety Reflex (<20 ms, zero LLM latency) ─────────
@@ -2715,6 +2764,31 @@ class ReBotAgentOrchestrator:
             self.memory.append_turn("assistant", vg_exec_resp.reply, {"tier": vg_exec_resp.tier, "action": vg_exec_resp.reflex_action})
             return self._log_turn(message, execution_mode, vg_exec_resp)
 
+        def _emit_turn_events(resp: AgentTurnResponse) -> AgentTurnResponse:
+            if on_event is not None:
+                try:
+                    if resp.proposed_graph is not None:
+                        on_event({"type": "graph", "graph": resp.proposed_graph.model_dump(mode="json")})
+                    if resp.approval_card is not None:
+                        on_event({"type": "card", "card": resp.approval_card.model_dump(mode="json")})
+                    if resp.reply:
+                        on_event({"type": "token", "delta": resp.reply})
+                except Exception:
+                    pass
+            return self._log_turn(message, execution_mode, resp)
+
+        # ── Deterministic Interactive Wizards & Skill-Library Bridge (bypasses LLM mistakes) ──
+        det_resp = self._try_deterministic_interactive_wizard(
+            message, execution_mode, turn_id=turn_id, t0=t0
+        )
+        if det_resp is not None:
+            self.memory.append_turn(
+                "assistant",
+                det_resp.reply,
+                {"tier": det_resp.tier, "action": det_resp.reflex_action, "skill": det_resp.matched_skill},
+            )
+            return _emit_turn_events(det_resp)
+
         # ── Live LLM Path: Genuine Autonomous Embodied ReAct Engine ──────
         if self.llm_router.has_live_llm():
             resp = self.react_engine.run(
@@ -2739,18 +2813,7 @@ class ReBotAgentOrchestrator:
             return self._log_turn(message, execution_mode, resp)
 
         # ── Offline Deterministic Fallback (when Ollama & Cloud APIs are offline) ─
-        def _emit_offline(resp: AgentTurnResponse) -> AgentTurnResponse:
-            if on_event is not None:
-                try:
-                    if resp.proposed_graph is not None:
-                        on_event({"type": "graph", "graph": resp.proposed_graph.model_dump(mode="json")})
-                    if resp.approval_card is not None:
-                        on_event({"type": "card", "card": resp.approval_card.model_dump(mode="json")})
-                    if resp.reply:
-                        on_event({"type": "token", "delta": resp.reply})
-                except Exception:
-                    pass
-            return self._log_turn(message, execution_mode, resp)
+        _emit_offline = _emit_turn_events
 
         op_resp = self._handle_operational_command(message, execution_mode, turn_id=turn_id, t0=t0)
         if op_resp is not None:
@@ -2795,6 +2858,11 @@ class ReBotAgentOrchestrator:
             if (wants_hover_test and wants_auto_hover)
             else self.skill_loader.match_habit_skill(message)
         )
+        from rebot_contracts.grippers import skill_available
+        if matched and not skill_available(self.profile, matched.name):
+            return _emit_offline(AgentTurnResponse(
+                turn_id=turn_id, tier="habit", reply="当前夹爪不支持该触觉技能，需安装自研 V13.1 并完成双指核验。",
+                backend_used="live_profile", reflex_action="unsupported_hardware"))
         if matched is not None and matched.has_workflow:
             from .tool_registry import check_graph_right_wall_block
 
@@ -2846,6 +2914,12 @@ class ReBotAgentOrchestrator:
             elif matched.name == "auto_handeye_calibration":
                 he_p = next((n.params for n in graph.nodes if n.plugin == "calibration.auto_handeye"), {})
                 he_m = str(he_p.get("mode") or "eye_in_hand")
+                he_cam_id = str(he_p.get("cam_id") or "wrist_rgbd")
+                calib_ops_h = self._ops.get("calib_ops")
+                if calib_ops_h is not None and hasattr(calib_ops_h, "update_handeye_session"):
+                    calib_ops_h.update_handeye_session(
+                        active=True, stage="calibrate", cam_id=he_cam_id, mode=he_m, workflow_mode="auto"
+                    )
                 board_hint = (
                     "请先将 **4×4 ArUco 标定板放到机械臂正前方约 40 cm 左右的桌面**（平放无反光），确认右侧画面可见标定板后再批准执行。"
                     if he_m == "eye_in_hand"
@@ -2853,7 +2927,7 @@ class ReBotAgentOrchestrator:
                 )
                 reply = (
                     f"已通过 **Habit 技能库** 命中 `{matched.title}`，生成 {len(graph.nodes)} 节点自动手眼标定任务图 "
-                    f"（相机 `{he_p.get('cam_id', 'wrist_rgbd')}` · 模式 `{he_m}` · `{eff_mode.value}`）。\n"
+                    f"（相机 `{he_cam_id}` · 模式 `{he_m}` · `{eff_mode.value}`）。\n"
                     f"- **放置提示**：{board_hint}"
                 )
             else:
@@ -3000,6 +3074,686 @@ class ReBotAgentOrchestrator:
             {"tier": "llm", "backend": llm_res.backend_used, "failover": llm_res.failover_reason},
         )
         return _emit_offline(resp)
+
+    def _try_deterministic_interactive_wizard(
+        self,
+        message: str,
+        execution_mode: ExecutionMode,
+        *,
+        turn_id: str,
+        t0: float,
+    ) -> AgentTurnResponse | None:
+        """Route unambiguous interactive calibration wizards & `[skill:<name>]` launches deterministically.
+
+        Runs BEFORE `react_engine` so a live LLM can never mistakenly replace a gripper range
+        wizard with `teleop.gripper_set(open)`, skip the Hand-Eye live camera monitor, or fail
+        to link a Skills Library item to an interactive Agent card.
+        """
+        raw = message.strip()
+        low = raw.lower()
+        if not raw or _has_non_action_marker(low):
+            return None
+
+        def _make(
+            reply: str,
+            *,
+            action: str,
+            tier: Literal["habit", "llm", "reflex"] = "habit",
+            matched_skill: str | None = None,
+            proposed_graph: HybridTaskGraphSpec | None = None,
+            approval_card: UICardSchema | None = None,
+            extra: dict[str, Any] | None = None,
+        ) -> AgentTurnResponse:
+            return AgentTurnResponse(
+                turn_id=turn_id,
+                tier=tier,
+                reply=reply,
+                backend_used="deterministic_wizard",
+                reflex_action=action,
+                matched_skill=matched_skill,
+                proposed_graph=proposed_graph,
+                approval_card=approval_card,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                extra=extra or {},
+            )
+
+        calib_ops = self._ops.get("calib_ops")
+
+        # ── 1) Explicit Skill Library → Agent Interactive Bridge (`[skill:<name>]`) ──
+        m_skill = re.match(r"^\s*\[skill:([a-zA-Z0-9_-]+)\]\s*(.*)$", raw, flags=re.IGNORECASE)
+        if not m_skill:
+            m_skill = re.match(r"^\s*(?:运行技能|启动技能|使用技能|调用技能)\s+([a-zA-Z0-9_-]+)\s*$", raw)
+        if m_skill:
+            skill_name = m_skill.group(1).strip().lower()
+            extra_note = (m_skill.group(2) or "").strip() if m_skill.lastindex and m_skill.lastindex >= 2 else ""
+            return self._launch_skill_via_agent(
+                skill_name, extra_note, execution_mode, turn_id=turn_id, t0=t0
+            )
+
+        # ── 2) Gripper open/close range calibration wizard (never swallowed by gripper_set) ──
+        if calib_ops is not None:
+            is_simple_grip_op = low.strip(" 。！!.") in (
+                "张开夹爪", "打开夹爪", "夹爪张开", "闭合夹爪", "关闭夹爪", "夹爪闭合", "夹爪自检", "测试夹爪", "开合测试",
+            )
+            if not is_simple_grip_op:
+                if any(k in low for k in ("记录夹爪闭合", "设为夹爪闭合", "标记夹爪闭合", "保存夹爪闭合")):
+                    try:
+                        gst = calib_ops.mark_gripper_limit("closed")
+                        card = UICardSchema(
+                            card_id=f"wizard_grip_{uuid.uuid4().hex[:6]}",
+                            card_type="CalibrationWizardCard",
+                            title="夹爪开合设置向导（已记录闭合位）",
+                            summary="继续微调或拖动夹爪至最大安全张开位，再记录张开位并保存。",
+                            risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                            fields=[
+                                {"name": "当前 J7 角度", "value": f"{gst['current_gripper_deg']}°"},
+                                {"name": "草稿 闭合/张开", "value": f"{gst.get('draft_closed_deg')}° / {gst.get('draft_open_deg')}°"},
+                                {"name": "当前配置 闭合/张开", "value": f"{gst['closed_deg']}° / {gst['open_deg']}°"},
+                            ],
+                            actions=["gripper_jog_close", "gripper_jog_open", "gripper_mark_closed", "gripper_mark_open", "gripper_save_range", "gripper_confirm_current"],
+                        )
+                        return _make(
+                            f"已记录 **夹爪闭合位草稿 = {gst.get('draft_closed_deg')}°**。请将夹爪张开到最大安全位置后，点击 **「记录张开位」**（或说「记录夹爪张开」）。",
+                            action="calib_gripper_marked_closed",
+                            approval_card=card,
+                            extra=gst,
+                        )
+                    except ValueError as exc:
+                        return _make(f"记录夹爪闭合位失败：{exc}", action="calib_gripper_error")
+
+                if any(k in low for k in ("记录夹爪张开", "设为夹爪张开", "标记夹爪张开", "保存夹爪张开")):
+                    try:
+                        gst = calib_ops.mark_gripper_limit("open")
+                        card = UICardSchema(
+                            card_id=f"wizard_grip_{uuid.uuid4().hex[:6]}",
+                            card_type="CalibrationWizardCard",
+                            title="夹爪开合设置向导（已记录张开位）",
+                            summary="确认闭合与张开角度无误后，点击「保存夹爪开合」写入配置并清除 gripper_stale。",
+                            risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                            fields=[
+                                {"name": "当前 J7 角度", "value": f"{gst['current_gripper_deg']}°"},
+                                {"name": "草稿 闭合/张开", "value": f"{gst.get('draft_closed_deg')}° / {gst.get('draft_open_deg')}°"},
+                                {"name": "当前配置 闭合/张开", "value": f"{gst['closed_deg']}° / {gst['open_deg']}°"},
+                            ],
+                            actions=["gripper_save_range", "gripper_confirm_current", "gripper_test_close", "gripper_test_open"],
+                        )
+                        return _make(
+                            f"已记录 **夹爪张开位草稿 = {gst.get('draft_open_deg')}°**（草稿闭合={gst.get('draft_closed_deg')}°）。点击 **「保存夹爪开合」** 即可写入并清除 `gripper_stale`。",
+                            action="calib_gripper_marked_open",
+                            approval_card=card,
+                            extra=gst,
+                        )
+                    except ValueError as exc:
+                        return _make(f"记录夹爪张开位失败：{exc}", action="calib_gripper_error")
+
+                if any(k in low for k in ("保存夹爪设置", "保存夹爪开合", "保存夹爪行程", "确认保存夹爪")):
+                    try:
+                        res = calib_ops.save_gripper_range()
+                        card = UICardSchema(
+                            card_id=f"wizard_grip_{uuid.uuid4().hex[:6]}",
+                            card_type="CalibrationWizardCard",
+                            title="夹爪开合行程已保存并热生效",
+                            summary="新行程已写入 YAML 并清除 gripper_stale，同步至 L0 实时守护与手掌捏合映射。",
+                            risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                            fields=[
+                                {"name": "已生效闭合角", "value": f"{res['closed_deg']}°"},
+                                {"name": "已生效张开角", "value": f"{res['open_deg']}°"},
+                                {"name": "已持久化 YAML", "value": bool(res.get("profile_persisted"))},
+                            ],
+                            actions=["gripper_test_close", "gripper_test_open"],
+                        )
+                        return _make(
+                            f"已保存新夹爪开合范围：**[{res['closed_deg']}°, {res['open_deg']}°]**，已热更新并清除 `gripper_stale`。可点击下方按钮测试闭合/张开，或直接回到视觉抓取。",
+                            action="calib_gripper_saved",
+                            approval_card=card,
+                            extra=res,
+                        )
+                    except ValueError as exc:
+                        return _make(f"保存夹爪范围失败：{exc}", action="calib_gripper_error")
+
+                if any(
+                    k in low
+                    for k in (
+                        "设置夹爪",
+                        "夹爪设置",
+                        "夹爪开合",
+                        "标定夹爪",
+                        "校准夹爪",
+                        "夹爪行程",
+                        "gripper calibration",
+                        "set gripper",
+                    )
+                ):
+                    gst = calib_ops.get_gripper_calib_status()
+                    d_c = gst.get("draft_closed_deg")
+                    d_o = gst.get("draft_open_deg")
+                    draft_str = (
+                        f"闭合 {d_c if d_c is not None else '未标'}° / 张开 {d_o if d_o is not None else '未标'}°"
+                    )
+                    card = UICardSchema(
+                        card_id=f"wizard_grip_{uuid.uuid4().hex[:6]}",
+                        card_type="CalibrationWizardCard",
+                        title="夹爪开合设置向导 (J7 RS-00)",
+                        summary="拖动滑块或微调按钮定位闭合/张开限位；点击「保存夹爪开合」将写入当前配置或草稿并清除 gripper_stale。",
+                        risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                        fields=[
+                            {"name": "当前 J7 角度", "value": f"{gst['current_gripper_deg']}°"},
+                            {"name": "当前配置 闭合/张开", "value": f"{gst['closed_deg']}° / {gst['open_deg']}°"},
+                            {"name": "草稿 闭合/张开", "value": draft_str},
+                            {"name": "触觉合力", "value": f"{gst['total_force_adc']} ADC"},
+                        ],
+                        actions=[
+                            "gripper_jog_close",
+                            "gripper_jog_open",
+                            "gripper_mark_closed",
+                            "gripper_mark_open",
+                            "gripper_save_range",
+                            "gripper_confirm_current",
+                            "gripper_test_close",
+                            "gripper_test_open",
+                        ],
+                    )
+                    reply = (
+                        "### 夹爪开合行程设置向导\n"
+                        f"- 当前已保存范围：**闭合 `{gst['closed_deg']}°` ~ 张开 `{gst['open_deg']}°`**，实时 J7=`{gst['current_gripper_deg']}°`\n\n"
+                        "1. **定位闭合位**：拖动下方角度滑块（或点击 `-10° / -2° / +2° / +10°`）让指尖刚好轻触闭合，点击 **「记录闭合位」**。\n"
+                        "2. **定位张开位**：继续张开至最大安全行程，点击 **「记录张开位」**。\n"
+                        "3. **保存生效**：点击 **「保存夹爪开合」**（若当前已保存角度核对无误，也可直接点击保存确认以清除 `gripper_stale`），随后可点 **「测试闭合 / 测试张开」** 验证。"
+                    )
+                    return _make(reply, action="calib_gripper_wizard", approval_card=card, extra=gst)
+
+            # ── 3) HOME pose wizard ──
+            if any(
+                k in low
+                for k in (
+                    "保存当前位置为home", "保存home", "保存 home", "确认保存home", "设为home", "保存为home",
+                    "测试home", "移动到home", "回到新home", "测试移动到home",
+                    "设置home", "设置 home", "修改home", "修改 home", "重新设置home", "标定home", "标定 home",
+                    "新的home", "新home", "set home", "calibrate home",
+                )
+            ):
+                return self._handle_operational_command(message, execution_mode, turn_id=turn_id, t0=t0)
+
+            # ── 4) Hand-Eye Calibration wizard (always activates live camera monitor!) ──
+            if any(
+                k in low
+                for k in (
+                    "采集手眼样本", "采集标定样本", "拍一组手眼", "采手眼样本", "capture handeye",
+                    "求解手眼标定", "计算手眼标定", "保存手眼标定", "solve handeye",
+                    "清空手眼样本", "清除手眼样本", "重置手眼样本",
+                )
+            ):
+                return self._handle_operational_command(message, execution_mode, turn_id=turn_id, t0=t0)
+
+            if any(k in low for k in ("自动", "auto")) and any(
+                k in low for k in ("手眼", "hand-eye", "handeye")
+            ):
+                from .tool_registry import check_graph_right_wall_block
+
+                matched = next((s for s in self.skill_loader.list_skills() if s.name == "auto_handeye_calibration"), None)
+                if matched is not None and matched.has_workflow:
+                    wf = self.skill_loader.load_workflow(matched.name)
+                    graph = self._customize_graph_for_instruction(
+                        wf, message, execution_mode, skill_name=matched.name
+                    )
+                    wall_blocked, wall_reason = check_graph_right_wall_block(self, graph)
+                    eff_mode = ExecutionMode.REAL_DRY_RUN if wall_blocked else execution_mode
+                    if wall_blocked:
+                        graph.execution_mode = eff_mode
+                    self._register_pending_graph(graph)
+
+                    he_p = next((n.params for n in graph.nodes if n.plugin == "calibration.auto_handeye"), {})
+                    he_m = str(he_p.get("mode") or "eye_in_hand")
+                    he_cam_id = str(he_p.get("cam_id") or "wrist_rgbd")
+                    if hasattr(calib_ops, "update_handeye_session"):
+                        calib_ops.update_handeye_session(
+                            active=True, stage="calibrate", cam_id=he_cam_id, mode=he_m, workflow_mode="auto"
+                        )
+
+                    is_real_dry = getattr(self.bridge, "backend_name", "") == "real" and eff_mode == ExecutionMode.REAL_DRY_RUN
+                    card_fields: list[dict[str, Any]] = [
+                        {"name": "graph_id", "value": graph.graph_id},
+                        {"name": "skill", "value": matched.name},
+                        {"name": "mode", "value": eff_mode.value},
+                        {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in graph.nodes]},
+                    ]
+                    if wall_blocked:
+                        card_actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
+                        card_fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
+                        card_summary = (
+                            f"命中 Habit 技能 `{matched.name}`（{len(graph.nodes)} 节点，已锁定模式={eff_mode.value}）。"
+                            f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已禁止；"
+                            "可点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
+                        )
+                        reply = (
+                            f"已命中 `{matched.title}`，但当前真机尚未完成 **右侧 340 mm 边界现场验收**（{wall_reason}），"
+                            "L0 门禁暂不允许真机执行。\n"
+                            f"- 本卡片已锁定为 **3D Dry-Run 预演**（`{eff_mode.value}`），可安全点击 **「仅 3D 预演」**。\n"
+                            "- 请点击 **「前往右侧边界现场验收」**（电机与总线 → 右侧边界现场验收）录入实测并保存后，再重新发起真机标定。"
+                        )
+                    else:
+                        card_actions = (
+                            ["approve_run_real", "approve_run_sim", "edit_in_graph", "cancel"]
+                            if is_real_dry
+                            else ["approve_run", "edit_in_graph", "cancel"]
+                        )
+                        card_summary = f"命中 Habit 技能 `{matched.name}`（{len(graph.nodes)} 节点，模式={eff_mode.value}）。可先在任务图编辑参数/开关 CBF，或直接审批执行。"
+                        board_hint = (
+                            "请先将 **4×4 ArUco 标定板放到机械臂正前方约 40 cm 左右的桌面**（平放无反光），确认右侧画面可见标定板后再批准执行。"
+                            if he_m == "eye_in_hand"
+                            else "请先将 **4×4 ArUco 标定板刚性固定在末端夹爪上**并朝向外部相机，确认画面可见后再批准执行。"
+                        )
+                        reply = (
+                            f"已通过 **Habit 技能库** 命中 `{matched.title}`，生成 {len(graph.nodes)} 节点自动手眼标定任务图 "
+                            f"（相机 `{he_cam_id}` · 模式 `{he_m}` · `{eff_mode.value}`）。\n"
+                            f"- **放置提示**：{board_hint}"
+                        )
+                    card = UICardSchema(
+                        card_id=f"approve_{graph.graph_id}",
+                        card_type="ApprovalCard",
+                        title=f"技能任务图就绪: {matched.title}",
+                        summary=card_summary,
+                        risk_tier=RiskTier(matched.risk_tier) if matched.risk_tier in RiskTier._value2member_map_ else RiskTier.L2_REAL_MOTION,
+                        fields=card_fields,
+                        actions=card_actions,
+                    )
+                    return AgentTurnResponse(
+                        turn_id=turn_id,
+                        tier="habit",
+                        reply=reply,
+                        backend_used="habit_skill",
+                        matched_skill=matched.name,
+                        proposed_graph=graph,
+                        approval_card=card,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+
+            if not any(k in low for k in ("自动", "auto")) and any(
+                k in low
+                for k in (
+                    "摄像头手眼标定", "相机手眼标定", "手眼标定", "标定摄像头", "标定相机", "hand-eye", "handeye",
+                )
+            ):
+                return self._handle_operational_command(message, execution_mode, turn_id=turn_id, t0=t0)
+
+        # ── 5) Overhauled skills deterministic routing & multi-skill composition ──
+        if any(k in low for k in ("先", "然后", "接着", "再")) and any(k in low for k in ("再", "然后", "接着", "最后")):
+            from .skill_playbooks import SKILL_PLAYBOOKS
+            hits: list[tuple[int, str]] = []
+            for sk_name, pb in SKILL_PLAYBOOKS.items():
+                best_pos = -1
+                for kw in [sk_name, str(pb.get("title", "")), *(pb.get("keywords") or [])]:
+                    kw_l = str(kw).strip().lower()
+                    if len(kw_l) >= 2:
+                        pos = low.find(kw_l)
+                        if pos >= 0 and (best_pos < 0 or pos < best_pos):
+                            best_pos = pos
+                if best_pos >= 0:
+                    hits.append((best_pos, sk_name))
+            hits.sort(key=lambda pair: pair[0])
+            uniq_skills: list[str] = []
+            for _, sn in hits:
+                if sn not in uniq_skills:
+                    uniq_skills.append(sn)
+            if len(uniq_skills) >= 2:
+                comp = self.tool_registry.execute(
+                    "compose_skill_graph",
+                    {"blocks": [{"skill_name": sn} for sn in uniq_skills[:5]], "graph_title": raw[:28]},
+                    execution_mode=execution_mode,
+                )
+                if comp.ok and comp.card is not None:
+                    return _make(
+                        str((comp.data or {}).get("deterministic_reply") or comp.summary),
+                        action="compose_skill_graph",
+                        proposed_graph=comp.proposed_graph,
+                        approval_card=comp.card,
+                        extra=comp.data or {},
+                    )
+
+        if any(k in low for k in ("分类收纳", "分拣入盘", "多物分拣", "整理桌面", "收拾桌面")) or (
+            "放到" in low and any(k in low for k in ("区", "托盘", "盒", "左边", "右边"))
+        ):
+            res = self.tool_registry.execute("open_sorting_console", {"nl_rules": raw}, execution_mode=execution_mode)
+            if res.ok and res.card is not None:
+                return _make(
+                    str((res.data or {}).get("deterministic_reply") or res.summary),
+                    action="skill_sorting_console",
+                    matched_skill="tabletop_bin_sorting",
+                    proposed_graph=res.proposed_graph,
+                    approval_card=res.card,
+                    extra=res.data or {},
+                )
+
+        if any(k in low for k in ("动态追踪", "6d追踪", "6d 位姿追踪", "eskf追踪", "启动追踪")):
+            act = "start" if any(k in low for k in ("启动", "开启", "开始")) else ("stop" if "停止" in low else "status")
+            res = self.tool_registry.execute("open_eskf_tracking_console", {"action": act}, execution_mode=execution_mode)
+            if res.ok and res.card is not None:
+                return _make(
+                    str((res.data or {}).get("deterministic_reply") or res.summary),
+                    action="skill_eskf_tracking",
+                    matched_skill="track_moving_target_6d",
+                    approval_card=res.card,
+                    extra=res.data or {},
+                )
+
+        if any(k in low for k in ("全景桌面扫描", "全景扫描", "多视角扫描", "3d避障建模", "障碍物建模")):
+            res = self.tool_registry.execute("open_panoramic_scan_wizard", {}, execution_mode=execution_mode)
+            if res.ok and res.card is not None:
+                return _make(
+                    str((res.data or {}).get("deterministic_reply") or res.summary),
+                    action="skill_panoramic_scan",
+                    matched_skill="scene_scan_and_obstacle_map",
+                    proposed_graph=res.proposed_graph,
+                    approval_card=res.card,
+                    extra=res.data or {},
+                )
+
+        if any(k in low for k in ("一键观测", "观测准备位", "设置观测位")):
+            res = self.tool_registry.execute("open_ready_observe_wizard", {}, execution_mode=execution_mode)
+            if res.ok and res.card is not None:
+                return _make(
+                    str((res.data or {}).get("deterministic_reply") or res.summary),
+                    action="skill_ready_observe",
+                    matched_skill="ready_observe_pose",
+                    proposed_graph=res.proposed_graph,
+                    approval_card=res.card,
+                    extra=res.data or {},
+                )
+
+        if any(k in low for k in ("mit自动调参", "mit调参", "kp kd 自动调参", "kp/kd 自动调参", "体检与调参", "体检与 mit")):
+            res = self.tool_registry.execute("open_doctor_autotune_wizard", {}, execution_mode=execution_mode)
+            if res.ok and res.card is not None:
+                return _make(
+                    str((res.data or {}).get("deterministic_reply") or res.summary),
+                    action="skill_doctor_autotune",
+                    matched_skill="calibrate_and_autotune",
+                    approval_card=res.card,
+                    extra=res.data or {},
+                )
+
+        force_nl_map = (
+            ("patrol", ("防碰撞巡检", "柔顺巡检", "防碰撞柔顺巡检", "碰撞回弹巡检")),
+            ("wipe", ("恒力擦拭", "桌面恒力擦拭", "擦桌子", "擦桌面")),
+            ("place", ("柔顺轻放", "接触柔顺轻放", "防磕碰轻放", "力控放置")),
+            ("handover", ("人机递物", "柔顺递物", "人机柔顺递物", "递给我", "交给我")),
+        )
+        for stype, kws in force_nl_map:
+            if any(k in low for k in kws):
+                res = self.tool_registry.execute("open_force_skill_wizard", {"skill_type": stype}, execution_mode=execution_mode)
+                if res.ok and res.card is not None:
+                    return _make(
+                        str((res.data or {}).get("deterministic_reply") or res.summary),
+                        action=f"skill_force_{stype}",
+                        matched_skill=str(res.proposed_graph.graph_id if res.proposed_graph else ""),
+                        proposed_graph=res.proposed_graph,
+                        approval_card=res.card,
+                        extra=res.data or {},
+                    )
+
+        return None
+
+    def _launch_skill_via_agent(
+        self,
+        skill_name: str,
+        extra_note: str,
+        execution_mode: ExecutionMode,
+        *,
+        turn_id: str,
+        t0: float,
+    ) -> AgentTurnResponse:
+        """Deterministically bridge ANY skill from the Skills Library into interactive Agent cards."""
+        from rebot_contracts.grippers import skill_available
+        from .tool_registry import check_graph_right_wall_block
+
+        def _resp(
+            reply: str,
+            *,
+            action: str,
+            proposed_graph: HybridTaskGraphSpec | None = None,
+            approval_card: UICardSchema | None = None,
+            extra: dict[str, Any] | None = None,
+        ) -> AgentTurnResponse:
+            return AgentTurnResponse(
+                turn_id=turn_id,
+                tier="habit",
+                reply=reply,
+                backend_used="skill_agent_bridge",
+                reflex_action=action,
+                matched_skill=skill_name,
+                proposed_graph=proposed_graph,
+                approval_card=approval_card,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                extra=extra or {},
+            )
+
+        if not skill_available(self.profile, skill_name):
+            return _resp(
+                f"当前夹爪不支持技能 `{skill_name}`（需安装自研 V13.1 并完成双指核验）。",
+                action="unsupported_hardware",
+            )
+
+        # Wizard-first interactive skills
+        wizard_map = {
+            "auto_handeye_calibration": "hand_eye",
+            "auto_gravity_friction_calib": "gravity_friction",
+            "gravity_comp_test": "gravity_comp_test",
+            "auto_tactile_zero_calib": "tactile_zero",
+        }
+        if skill_name in wizard_map:
+            wargs: dict[str, Any] = {"wizard_type": wizard_map[skill_name]}
+            if skill_name == "auto_handeye_calibration":
+                wargs["workflow_mode"] = "auto"
+                calib_ops = self._ops.get("calib_ops")
+                if calib_ops is not None and hasattr(calib_ops, "update_handeye_session"):
+                    calib_ops.update_handeye_session(active=True, workflow_mode="auto")
+            wiz_res = self.tool_registry.execute("open_calibration_wizard", wargs, execution_mode=execution_mode)
+            wdata = wiz_res.data or {}
+            det_reply = str(wdata.get("deterministic_reply") or "")
+            if not det_reply:
+                intro = str(wdata.get("guide_intro") or wiz_res.summary or "")
+                steps = "\n".join(str(s) for s in (wdata.get("guide_steps") or []))
+                det_reply = f"### {wiz_res.card.title if wiz_res.card else skill_name}\n{intro}" + (f"\n\n{steps}" if steps else "")
+            return _resp(
+                det_reply,
+                action=f"skill_wizard_{wizard_map[skill_name]}",
+                approval_card=wiz_res.card,
+                extra=wdata,
+            )
+
+        # Overhauled dedicated interactive consoles / wizards
+        if skill_name == "calibrate_and_autotune":
+            res = self.tool_registry.execute("open_doctor_autotune_wizard", {}, execution_mode=execution_mode)
+            return _resp(
+                str((res.data or {}).get("deterministic_reply") or res.summary),
+                action="skill_doctor_autotune",
+                approval_card=res.card,
+                extra=res.data or {},
+            )
+        if skill_name == "tabletop_bin_sorting":
+            res = self.tool_registry.execute(
+                "open_sorting_console",
+                {"nl_rules": extra_note} if extra_note else {},
+                execution_mode=execution_mode,
+            )
+            return _resp(
+                str((res.data or {}).get("deterministic_reply") or res.summary),
+                action="skill_sorting_console",
+                proposed_graph=res.proposed_graph,
+                approval_card=res.card,
+                extra=res.data or {},
+            )
+        force_skill_map = {
+            "collision_safe_inspection_sweep": "patrol",
+            "compliant_wipe_surface": "wipe",
+            "compliant_precision_place": "place",
+            "safe_handover_to_human": "handover",
+        }
+        if skill_name in force_skill_map:
+            res = self.tool_registry.execute(
+                "open_force_skill_wizard",
+                {"skill_type": force_skill_map[skill_name]},
+                execution_mode=execution_mode,
+            )
+            return _resp(
+                str((res.data or {}).get("deterministic_reply") or res.summary),
+                action=f"skill_force_{force_skill_map[skill_name]}",
+                proposed_graph=res.proposed_graph,
+                approval_card=res.card,
+                extra=res.data or {},
+            )
+        if skill_name == "ready_observe_pose":
+            res = self.tool_registry.execute("open_ready_observe_wizard", {}, execution_mode=execution_mode)
+            return _resp(
+                str((res.data or {}).get("deterministic_reply") or res.summary),
+                action="skill_ready_observe",
+                proposed_graph=res.proposed_graph,
+                approval_card=res.card,
+                extra=res.data or {},
+            )
+        if skill_name == "scene_scan_and_obstacle_map":
+            res = self.tool_registry.execute("open_panoramic_scan_wizard", {}, execution_mode=execution_mode)
+            return _resp(
+                str((res.data or {}).get("deterministic_reply") or res.summary),
+                action="skill_panoramic_scan",
+                proposed_graph=res.proposed_graph,
+                approval_card=res.card,
+                extra=res.data or {},
+            )
+        if skill_name == "track_moving_target_6d":
+            res = self.tool_registry.execute(
+                "open_eskf_tracking_console",
+                {"action": "status", "target_label": extra_note} if extra_note else {"action": "status"},
+                execution_mode=execution_mode,
+            )
+            return _resp(
+                str((res.data or {}).get("deterministic_reply") or res.summary),
+                action="skill_eskf_tracking",
+                approval_card=res.card,
+                extra=res.data or {},
+            )
+
+        # Drag-teach interactive session
+        if skill_name == "kinesthetic_drag_teach":
+            res = self.tool_registry.execute("start_drag_teach_session", {}, execution_mode=execution_mode)
+            if res.ok and res.card is not None:
+                return _resp(
+                    res.summary or "已开启交互式拖动示教会话，请使用下方卡片或 `Space / G / Enter` 操作。",
+                    action="skill_drag_teach",
+                    approval_card=res.card,
+                    extra=res.data or {},
+                )
+
+        # Teach replay selector
+        if skill_name == "teach_path_replay":
+            res = self.tool_registry.execute("list_teach_paths", {}, execution_mode=execution_mode)
+            if res.ok:
+                paths = list((res.data or {}).get("paths") or [])
+                if not paths:
+                    return _resp(
+                        "当前暂无已录制的示教路径。请先点击技能库中的 **「交互式拖动示教录制」** 或对我说「开始拖动示教」。",
+                        action="skill_teach_replay_empty",
+                        extra=res.data or {},
+                    )
+                first = paths[0]
+                pname = str(first.get("name") or "")
+                rep = self.tool_registry.execute("propose_teach_path_replay", {"path_name": pname}, execution_mode=execution_mode)
+                names_md = "、".join(f"`{p.get('name')}`" for p in paths[:8])
+                return _resp(
+                    f"检测到 **{len(paths)}** 条已录制路径：{names_md}。\n已为 `{pname}` 生成回放审批卡片，你也可以直接对我说「回放 <路径名>」。",
+                    action="skill_teach_replay_ready",
+                    approval_card=rep.card,
+                    extra=rep.data or {},
+                )
+
+        # Visual grasp interactive console (tabletop_bin_sorting is decoupled above!)
+        if skill_name in {
+            "pick_and_place_tactile",
+            "open_vocab_pick_and_place",
+            "fragile_gentle_pick_place",
+        }:
+            vg_args: dict[str, Any] = {"pose_choice": "ask"}
+            if extra_note:
+                vg_args["target"] = extra_note
+            res = self.tool_registry.execute("open_visual_grasp_wizard", vg_args, execution_mode=execution_mode)
+            if res.ok and res.card is not None:
+                return _resp(
+                    f"已打开智能视觉抓取交互控制台（技能 `{skill_name}`）。请在下方卡片确认检测目标与算法后执行，或先核对夹爪行程标定。",
+                    action="skill_visual_grasp_wizard",
+                    approval_card=res.card,
+                    extra=res.data or {},
+                )
+
+        # Specialized interactive teleop skills (reuse existing rich cards)
+        if skill_name == "palm_vision_tracking":
+            op = self._handle_operational_command("我想做机械臂追踪手掌", execution_mode, turn_id=turn_id, t0=t0)
+            if op is not None:
+                op.matched_skill = skill_name
+                return op
+        if skill_name == "digital_twin_teleop_v15":
+            op = self._handle_operational_command("我想做数字孪生控制机械臂", execution_mode, turn_id=turn_id, t0=t0)
+            if op is not None:
+                op.matched_skill = skill_name
+                return op
+        if skill_name == "tcp_pivot_multi_pose":
+            op = self._handle_operational_command("启动 TCP 定点多姿态环绕", execution_mode, turn_id=turn_id, t0=t0)
+            if op is not None:
+                op.matched_skill = skill_name
+                return op
+
+        # General workflow skill → validated ApprovalCard
+        matched = next((s for s in self.skill_loader.list_skills() if s.name == skill_name), None)
+        if matched is None:
+            return _resp(f"未在技能库中找到 `{skill_name}`。", action="skill_not_found")
+        if not matched.has_workflow:
+            return _resp(f"技能 `{matched.title}` 暂无可执行任务图。", action="skill_no_workflow")
+
+        wf = self.skill_loader.load_workflow(matched.name)
+        graph = self._customize_graph_for_instruction(
+            wf, extra_note or matched.title, execution_mode, skill_name=matched.name
+        )
+        wall_blocked, wall_reason = check_graph_right_wall_block(self, graph)
+        eff_mode = ExecutionMode.REAL_DRY_RUN if wall_blocked else execution_mode
+        if wall_blocked:
+            graph.execution_mode = eff_mode
+        self._register_pending_graph(graph)
+
+        fields: list[dict[str, Any]] = [
+            {"name": "graph_id", "value": graph.graph_id},
+            {"name": "skill", "value": matched.name},
+            {"name": "mode", "value": eff_mode.value},
+            {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in graph.nodes]},
+        ]
+        if wall_blocked:
+            actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
+            fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
+            summary = f"技能 `{matched.title}` 已就绪，但右侧 340 mm 边界待验收，当前仅可 3D Dry-Run 预演。"
+        else:
+            actions = ["approve_run", "edit_in_graph", "cancel"]
+            summary = f"技能「{matched.title}」· {matched.description}（{len(graph.nodes)} 节点 · 模式={eff_mode.value}）"
+        card = UICardSchema(
+            card_id=f"approve_{graph.graph_id}",
+            card_type="ApprovalCard",
+            title=f"技能交互卡片: {matched.title}",
+            summary=summary,
+            risk_tier=RiskTier(matched.risk_tier) if matched.risk_tier in RiskTier._value2member_map_ else RiskTier.L2_REAL_MOTION,
+            fields=fields,
+            actions=actions,
+        )
+        from .skill_playbooks import SKILL_PLAYBOOKS, format_playbook_markdown
+
+        pb = SKILL_PLAYBOOKS.get(matched.name)
+        reply = (
+            format_playbook_markdown(matched.name, pb)
+            + f"\n\n已加载任务图（共 {len(graph.nodes)} 节点 · 模式 `{eff_mode.value}`），可点击下方 **「批准执行」** 或 **「在任务图编辑」**。"
+            if pb
+            else (
+                f"已为你通过 Agent 加载技能 **{matched.title}**（`{matched.name}`，共 {len(graph.nodes)} 节点，模式 `{eff_mode.value}`）。\n"
+                f"- **说明**：{matched.description}\n"
+                "- 可直接点击下方 **「批准执行」** 启动，或点击 **「编辑任务图」** 查看/调整节点参数。"
+            )
+        )
+        extra_meta = {"open_panel": pb["panel"]} if pb and pb.get("panel") else {}
+        return _resp(reply, action="skill_approval_card", proposed_graph=graph, approval_card=card, extra=extra_meta)
 
     def approve_and_run(
         self,

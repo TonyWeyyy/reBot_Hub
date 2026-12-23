@@ -4,13 +4,14 @@
 
 当前默认工作站装配：**自研触觉夹爪 V13.1 + Orbbec Gemini 2 + V1 15° 支架 + 双侧 SEN0705**（编译模型哈希 `6ef3290d0bf0`，装配编译器 v9）。
 
-[阶段状态总览](docs/PROJECT_STATUS.md) · [分步操作手册](docs/RUNBOOK_STEP_BY_STEP.md) · [硬件换装与校准](docs/HARDWARE_ASSEMBLY.md) · [腕部支架与离线验收](docs/wrist_mounts.md) · [工作站安全与验收](docs/WORKCELL_SAFETY_V13.md) · [拖动示教与路径回放](docs/TEACH_PATHS.md)
+[阶段状态总览](docs/PROJECT_STATUS.md) · [Agent 使用与开发指南](docs/AGENT_GUIDE.md) · [分步操作手册](docs/RUNBOOK_STEP_BY_STEP.md) · [硬件换装与校准](docs/HARDWARE_ASSEMBLY.md) · [腕部支架与离线验收](docs/wrist_mounts.md) · [工作站安全与验收](docs/WORKCELL_SAFETY_V13.md) · [拖动示教与路径回放](docs/TEACH_PATHS.md)
 
 ## 文档索引
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) | 架构图、10 个核心包 / 5 组插件 / 25 个技能 / 7 个隔离 Worker 清单、2026-12-20～21 里程碑变更、API 与验收边界 |
+| [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) | 架构图、10 个核心包 / 5 组插件 / 25 个技能 / 7 个隔离 Worker 清单、里程碑变更、API 与验收边界 |
+| [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | ReBot Agent 五类模式、8 组工具、知识库索引、多会话记忆、按次联网/云端授权与 Bubblewrap 隔离开发 |
 | [`docs/RUNBOOK_STEP_BY_STEP.md`](docs/RUNBOOK_STEP_BY_STEP.md) | Phase 0 实机验收打卡、Phase 1–4 启动流程、常用命令与故障排查、重力标定路径现场验收、总进度表 |
 | [`docs/HARDWARE_ASSEMBLY.md`](docs/HARDWARE_ASSEMBLY.md) | 硬爪 / 软爪 / V13.1 与 4 款腕部相机换装流程、分件称重与标定隔离、URDF/MJCF 生成与回滚 |
 | [`docs/wrist_mounts.md`](docs/wrist_mounts.md) | 4 款 CAD 支架与 7 组相机配对（共 24 套装配）的参数表、预览图、Pinocchio/MuJoCo 离线校验报告与[模型包](docs/B601-RS-wrist-models.zip) |

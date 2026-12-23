@@ -35,7 +35,8 @@ _SEQLOCK_SIZE = struct.calcsize(_SEQLOCK_FMT)
 # 3 tcp_pos, 4 tcp_quat, 2 gripper(deg, tau), 1 thermal_scale,
 # 6 tau_cmd, 6 tau_ff = 59 float64
 # + 4 int32 flags (active_mode, motors_enabled, m6_fault, estop_latched)
-_STATE_PAYLOAD_FMT = "<59d4i"
+# + 1 int64 safety_fault_epoch
+_STATE_PAYLOAD_FMT = "<59d4iq"
 _STATE_PAYLOAD_SIZE = struct.calcsize(_STATE_PAYLOAD_FMT)
 _STATE_TOTAL_SIZE = _SEQLOCK_SIZE + _STATE_PAYLOAD_SIZE
 
@@ -148,6 +149,7 @@ class ShmStateChannel(_BaseShmChannel):
             int(state.motors_enabled),
             int(state.m6_fault_latched),
             int(state.estop_latched),
+            int(state.safety_fault_epoch),
         )
         ver = struct.unpack_from("<Q", buf, 0)[0]
         if ver % 2 == 1:
@@ -161,14 +163,20 @@ class ShmStateChannel(_BaseShmChannel):
             # Mark even (consistent)
             struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read(self, max_retries: int = 32) -> JointState | None:
+    def read(self, max_retries: int = 64, max_wait_s: float = 0.005) -> JointState | None:
         buf = self._shm.buf
-        for _ in range(max_retries):
+        deadline = time.monotonic() + max(0.0, float(max_wait_s))
+        for attempt in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == 0:
                 return None
             if v1 % 2 == 1:
-                time.sleep(0)
+                if time.monotonic() >= deadline:
+                    return None
+                if attempt < 8:
+                    time.sleep(0)
+                else:
+                    time.sleep(0.0002)
                 continue
             ts, seq = struct.unpack_from("<qQ", buf, 8)
             raw = bytes(buf[_SEQLOCK_SIZE:_STATE_TOTAL_SIZE])
@@ -194,9 +202,14 @@ class ShmStateChannel(_BaseShmChannel):
                     motors_enabled=bool(vals[60]),
                     m6_fault_latched=bool(vals[61]),
                     estop_latched=bool(vals[62]),
+                    safety_fault_epoch=int(vals[63]),
                     seq=int(seq),
                     monotonic_ns=int(ts),
                 )
+            if time.monotonic() >= deadline:
+                return None
+            if attempt >= 8:
+                time.sleep(0.0002)
         return None
 
 
@@ -239,14 +252,20 @@ class ShmTactileChannel(_BaseShmChannel):
         finally:
             struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read(self, max_retries: int = 32) -> TactileFrame | None:
+    def read(self, max_retries: int = 64, max_wait_s: float = 0.005) -> TactileFrame | None:
         buf = self._shm.buf
-        for _ in range(max_retries):
+        deadline = time.monotonic() + max(0.0, float(max_wait_s))
+        for attempt in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == 0:
                 return None
             if v1 % 2 == 1:
-                time.sleep(0)
+                if time.monotonic() >= deadline:
+                    return None
+                if attempt < 8:
+                    time.sleep(0)
+                else:
+                    time.sleep(0.0002)
                 continue
             ts, seq = struct.unpack_from("<qQ", buf, 8)
             raw = bytes(buf[_SEQLOCK_SIZE:_TACTILE_TOTAL_SIZE])
@@ -276,6 +295,10 @@ class ShmTactileChannel(_BaseShmChannel):
                     seq=int(seq),
                     monotonic_ns=int(ts),
                 )
+            if time.monotonic() >= deadline:
+                return None
+            if attempt >= 8:
+                time.sleep(0.0002)
         return None
 
 
@@ -323,14 +346,20 @@ class ShmCommandChannel(_BaseShmChannel):
         finally:
             struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read(self, max_retries: int = 32) -> RTCommandPacket | None:
+    def read(self, max_retries: int = 64, max_wait_s: float = 0.005) -> RTCommandPacket | None:
         buf = self._shm.buf
-        for _ in range(max_retries):
+        deadline = time.monotonic() + max(0.0, float(max_wait_s))
+        for attempt in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == 0:
                 return None
             if v1 % 2 == 1:
-                time.sleep(0)
+                if time.monotonic() >= deadline:
+                    return None
+                if attempt < 8:
+                    time.sleep(0)
+                else:
+                    time.sleep(0.0002)
                 continue
             ts, _ = struct.unpack_from("<qQ", buf, 8)
             raw = bytes(buf[_SEQLOCK_SIZE:_CMD_TOTAL_SIZE])
@@ -361,6 +390,10 @@ class ShmCommandChannel(_BaseShmChannel):
                     tactile_force_tier=tactile_tier,
                     monotonic_ns=int(ts),
                 )
+            if time.monotonic() >= deadline:
+                return None
+            if attempt >= 8:
+                time.sleep(0.0002)
         return None
 
 
@@ -572,19 +605,29 @@ class ShmWorldChannel(_BaseShmChannel):
         finally:
             struct.pack_into("<Q", buf, 0, ver + 2)
 
-    def read_obstacles(self, max_retries: int = 32) -> ObstacleField | None:
+    def read_obstacles(self, max_retries: int = 64, max_wait_s: float = 0.005) -> ObstacleField | None:
         buf = self._shm.buf
-        for _ in range(max_retries):
+        deadline = time.monotonic() + max(0.0, float(max_wait_s))
+        for attempt in range(max_retries):
             v1 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == 0:
                 return None
             if v1 % 2 == 1:
-                time.sleep(0)
+                if time.monotonic() >= deadline:
+                    return None
+                if attempt < 8:
+                    time.sleep(0)
+                else:
+                    time.sleep(0.0002)
                 continue
             if v1 == self._cached_ver and self._cached_field is not None:
                 return self._cached_field
             _, _, _, length = struct.unpack_from(_WORLD_HDR_FMT, buf, 0)
             if length == 0 or length > _WORLD_MAX_BYTES:
+                if time.monotonic() >= deadline:
+                    return None
+                if attempt >= 8:
+                    time.sleep(0.0002)
                 continue
             raw = bytes(buf[_WORLD_HDR_SIZE : _WORLD_HDR_SIZE + length])
             v2 = struct.unpack_from("<Q", buf, 0)[0]
@@ -593,4 +636,58 @@ class ShmWorldChannel(_BaseShmChannel):
                 self._cached_ver = v1
                 self._cached_field = parsed
                 return parsed
+            if time.monotonic() >= deadline:
+                return None
+            if attempt >= 8:
+                time.sleep(0.0002)
+        return None
+
+
+_JPEG_PREVIEW_MAX_BYTES = 1_048_576
+_JPEG_PREVIEW_HDR_FMT = "<QqQI"
+_JPEG_PREVIEW_HDR_SIZE = struct.calcsize(_JPEG_PREVIEW_HDR_FMT)
+_JPEG_PREVIEW_TOTAL_SIZE = _JPEG_PREVIEW_HDR_SIZE + _JPEG_PREVIEW_MAX_BYTES
+
+
+class ShmJpegPreviewChannel(_BaseShmChannel):
+    """Single-slot seqlock JPEG channel for decoupled high-fps Hub popup preview."""
+
+    def __init__(self, name: str = "rebot_shm_palm_preview", create: bool = False) -> None:
+        super().__init__(name, _JPEG_PREVIEW_TOTAL_SIZE, create=create)
+
+    def write_jpeg(self, data: bytes, seq: int) -> None:
+        n = len(data)
+        if n <= 0 or n > _JPEG_PREVIEW_MAX_BYTES:
+            return
+        buf = self._shm.buf
+        ver = struct.unpack_from("<Q", buf, 0)[0]
+        if ver % 2 == 1:
+            ver += 1
+        struct.pack_into(_JPEG_PREVIEW_HDR_FMT, buf, 0, ver + 1, time.monotonic_ns(), int(seq), n)
+        try:
+            buf[_JPEG_PREVIEW_HDR_SIZE : _JPEG_PREVIEW_HDR_SIZE + n] = data
+        finally:
+            struct.pack_into("<Q", buf, 0, ver + 2)
+
+    def read_jpeg(self, last_seq: int = 0, max_retries: int = 16) -> tuple[int, bytes] | None:
+        buf = self._shm.buf
+        for attempt in range(max_retries):
+            v1 = struct.unpack_from("<Q", buf, 0)[0]
+            if v1 == 0:
+                return None
+            if v1 % 2 == 1:
+                if attempt < 6:
+                    time.sleep(0)
+                else:
+                    time.sleep(0.0002)
+                continue
+            _, _, seq, length = struct.unpack_from(_JPEG_PREVIEW_HDR_FMT, buf, 0)
+            if seq == 0 or seq == last_seq or length == 0 or length > _JPEG_PREVIEW_MAX_BYTES:
+                return None
+            raw = bytes(buf[_JPEG_PREVIEW_HDR_SIZE : _JPEG_PREVIEW_HDR_SIZE + length])
+            v2 = struct.unpack_from("<Q", buf, 0)[0]
+            if v1 == v2:
+                return int(seq), raw
+            if attempt >= 6:
+                time.sleep(0.0002)
         return None

@@ -31,8 +31,10 @@ def render(row):
     base = data.oMf[model.getFrameId("link6")].inverse()
     scene = o3d.t.geometry.RaycastingScene()
     palette = []
+    # Exclude optional attachments such as the generic tactile pad placeholder.
+    preview_parts = ("link6_", "gripper_", f"attach_{row['mount']}_", "attach_wrist_camera_")
     for i, part in enumerate(vis.geometryObjects):
-        if not part.name.startswith(("link6_", "gripper_", "attach_")):
+        if not part.name.startswith(preview_parts):
             continue
         transform = (base * gd.oMg[i]).homogeneous
         if part.meshPath == "BOX":
@@ -83,12 +85,12 @@ def render(row):
     shade = 0.60 + 0.15 * (normal @ view) + 0.48 * np.maximum(0, normal @ light) * (1 - 0.76 * shadow)
     rgb = np.full((H, W, 3), 245, dtype="uint8")
     rgb[mask] = np.clip(np.array(palette)[hit["geometry_ids"].numpy()[mask]] * shade[:, None], 0, 255)
-    Image.fromarray(rgb).resize((800, 600), Image.Resampling.LANCZOS).save(
-        OUT / (row["mount"] + "-" + row["camera"] + ".png")
-    )
+    # Keep the original V13 filenames linked from the hardware documentation.
+    prefix = "" if row["end_effector"] == "tactile_gripper_v13" else row["end_effector"] + "-"
+    filename = f"{prefix}{row['mount']}-{row['camera'] or 'none'}.png"
+    Image.fromarray(rgb).resize((800, 600), Image.Resampling.LANCZOS).save(OUT / filename)
 
 
 if __name__ == "__main__":
     for row in json.loads((ROOT / "docs/wrist_catalog.json").read_text()):
-        if row["end_effector"] == "tactile_gripper_v13" and row["camera"]:
-            render(row)
+        render(row)

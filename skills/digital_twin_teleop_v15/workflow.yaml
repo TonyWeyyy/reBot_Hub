@@ -18,6 +18,6 @@ nodes:
     plugin: "teleop.digital_twin_v15"
     params:
       action: "open"
-      mode: "JOINT"
+      mode: "IK_3D"
       max_speed_deg_s: 25.0
       udp_bridge: false

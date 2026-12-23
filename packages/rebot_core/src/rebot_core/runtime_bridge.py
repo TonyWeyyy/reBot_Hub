@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
+import queue
 import signal
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -124,6 +128,7 @@ class HubRuntimeBridge:
         self.mock_sensors = bool(mock_sensors)
         self.embedded = bool(embedded)
         self._enable_evdev = bool(enable_evdev)
+        self.dynamic_preflight = None
         self._shm_prefix = shm_prefix
         if socket_path is not None:
             self._socket_path = Path(socket_path)
@@ -156,6 +161,10 @@ class HubRuntimeBridge:
 
         self._stop_evt = threading.Event()
         self._sync_thread: threading.Thread | None = None
+        self._tcp_pivot_lease_id: str | None = None
+        self._tcp_pivot_hb_lock = threading.Lock()
+        self._tcp_pivot_hb_stop: threading.Event | None = None
+        self._tcp_pivot_hb_thread: threading.Thread | None = None
         self._hb_seq = 0
         self._cmd_lock = threading.Lock()
         self._maintenance = threading.local()
@@ -176,7 +185,8 @@ class HubRuntimeBridge:
                 try:
                     import json as _json
                     mf = _json.loads(urdf_p.with_name("threejs_manifest.json").read_text())
-                    if mf.get("assembly_hash") != assets.compiled_hash:
+                    if (mf.get("assembly_hash") != assets.compiled_hash or
+                            mf.get("assembly") != prof.assembly.model_dump(mode="json")):
                         manifest_stale = True
                 except (OSError, ValueError):
                     manifest_stale = True
@@ -313,6 +323,7 @@ class HubRuntimeBridge:
         self._started = True
 
     def stop(self) -> None:
+        self._stop_tcp_pivot_heartbeat()
         self._stop_evt.set()
         if self._sync_thread is not None:
             self._sync_thread.join(timeout=1.5)
@@ -426,6 +437,8 @@ class HubRuntimeBridge:
         return None
 
     def read_tactile(self) -> TactileFrame | None:
+        if not self.profile.primary_robot().end_effector.tactile_sensor:
+            return TactileFrame(sensor_ok=False)
         if self.sensor_daemon is not None and self.sensor_daemon.shm_tactile is not None:
             return self.sensor_daemon.shm_tactile.read()
         if self.rt_daemon is not None and self.rt_daemon.shm_tactile is not None:
@@ -662,6 +675,7 @@ class HubRuntimeBridge:
         return st
 
     def disable_motors(self, *, confirm_viscous_disable: bool = False) -> SafetyStatus:
+        self._stop_tcp_pivot_heartbeat()
         self.leases.revoke_all()
         if self.rt_daemon is not None:
             st = self.rt_daemon.disable_motors(confirm_viscous_disable=confirm_viscous_disable)
@@ -673,6 +687,7 @@ class HubRuntimeBridge:
         return st
 
     def safe_home(self, disable_on_done: bool = False) -> SafetyStatus:
+        self._stop_tcp_pivot_heartbeat()
         self.leases.revoke_all()
         if self.rt_daemon is not None:
             st = self.rt_daemon.request_safe_home(disable_on_done=disable_on_done)
@@ -875,6 +890,32 @@ class HubRuntimeBridge:
         if self._rpc_client is not None:
             return self._rpc_client.call({"op": "set_tactile_config", "enabled": enabled, "force_tier": force_tier})
         return {"ok": False, "error": "no_rt_backend"}
+
+    def get_tactile_guard_status(self) -> dict[str, Any]:
+        if self.rt_daemon is not None:
+            return self.rt_daemon.get_tactile_guard_status()
+        if self._rpc_client is not None:
+            return self._rpc_client.call({"op": "get_tactile_guard_status"})
+        return {"ok": False}
+
+    def tare_tactile(self, *, preserve_verified: bool = True) -> dict[str, Any]:
+        """Request sensor-owner thread tare without invalidating V13.1 pair verification."""
+        sd = getattr(self, "sensor_daemon", None)
+        if sd is None or not hasattr(sd, "request_tare"):
+            return {"ok": False, "error": "no_sensor_daemon"}
+        try:
+            sd.request_tare(preserve_verified=preserve_verified)
+            return {"ok": True}
+        except TypeError:
+            try:
+                if preserve_verified:
+                    return {"ok": False, "error": "preserve_verified_unsupported"}
+                sd.request_tare()
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def set_gripper_range(self, closed_deg: float, open_deg: float) -> dict[str, Any]:
         c_deg = float(closed_deg)
@@ -1144,6 +1185,52 @@ class HubRuntimeBridge:
                 pass
         return {"ok": False, "active": False, "error": "no_rt_backend"}
 
+    def _start_tcp_pivot_heartbeat(self, lease_id: str) -> None:
+        self._stop_tcp_pivot_heartbeat()
+        if not lease_id:
+            return
+        stop_evt = threading.Event()
+
+        def _hb_loop() -> None:
+            started_mono = time.monotonic()
+            while not stop_evt.is_set() and not self._stop_evt.is_set():
+                if (time.monotonic() - started_mono) >= 0.6:
+                    try:
+                        js = self.read_joint_state()
+                    except Exception:
+                        js = None
+                    if js is not None and js.active_mode != ControlMode.TCP_PIVOT:
+                        break
+                try:
+                    self.send_rt_command(
+                        RTCommandPacket(
+                            robot_id=self.robot_id,
+                            lease_id=lease_id,
+                            mode=ControlMode.TCP_PIVOT,
+                            armed=True,
+                        )
+                    )
+                except Exception:
+                    pass
+                stop_evt.wait(timeout=0.20)
+
+        t = threading.Thread(target=_hb_loop, daemon=True, name="rebot-tcp-pivot-hb")
+        with self._tcp_pivot_hb_lock:
+            self._tcp_pivot_hb_stop = stop_evt
+            self._tcp_pivot_hb_thread = t
+        t.start()
+
+    def _stop_tcp_pivot_heartbeat(self) -> None:
+        with self._tcp_pivot_hb_lock:
+            stop_evt = self._tcp_pivot_hb_stop
+            t = self._tcp_pivot_hb_thread
+            self._tcp_pivot_hb_stop = None
+            self._tcp_pivot_hb_thread = None
+        if stop_evt is not None:
+            stop_evt.set()
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=0.5)
+
     def set_tcp_pivot(
         self,
         active: bool,
@@ -1160,15 +1247,18 @@ class HubRuntimeBridge:
                 self.update_tcp_pivot(config, recenter=False)
             lease = self.acquire_motion_lease(holder, ControlMode.TCP_PIVOT, auto_enable_in_sim=True)
             self._tcp_pivot_lease_id = lease.lease_id
+            self._start_tcp_pivot_heartbeat(lease.lease_id)
             try:
                 if config:
                     self.update_tcp_pivot(config, recenter=False)
             except Exception:
+                self._stop_tcp_pivot_heartbeat()
                 self._tcp_pivot_lease_id = None
                 self.release_motion_lease(lease.lease_id)
                 raise
             st = self.get_safety_status()
         else:
+            self._stop_tcp_pivot_heartbeat()
             piv_lid = getattr(self, "_tcp_pivot_lease_id", None)
             self._tcp_pivot_lease_id = None
             st = self.release_motion_lease(piv_lid)
@@ -1209,6 +1299,8 @@ class HubRuntimeBridge:
 
     def stop_tcp_pivot(self, *, return_to_anchor: bool = True) -> dict[str, Any]:
         self._tcp_pivot_lease_id = None
+        if not return_to_anchor:
+            self._stop_tcp_pivot_heartbeat()
         if self.rt_daemon is not None:
             return self.rt_daemon.stop_tcp_pivot(return_to_anchor=bool(return_to_anchor))
         if self._rpc_client is not None:
@@ -1226,6 +1318,7 @@ class HubRuntimeBridge:
         return {"ok": False, "active": False, "error": "no_rt_backend"}
 
     def trigger_estop(self, source: str = "hub") -> SafetyStatus:
+        self._stop_tcp_pivot_heartbeat()
         self.leases.revoke_all()
         if self.rt_daemon is not None:
             st = self.rt_daemon.trigger_estop(source=source)
@@ -1243,6 +1336,9 @@ class HubRuntimeBridge:
             st = self._rpc_status({"op": "clear_estop"})
         else:
             st = self.get_safety_status()
+        if st.rt_connected and not st.estop_latched and not st.m6_fault_latched and not st.active_lease.lease_id:
+            self.leases.revoke_all()
+            self.dynamic_preflight = None
         self.belief.update_safety(st)
         return st
 
@@ -1399,10 +1495,13 @@ class HubRuntimeBridge:
         send_vel_ff: bool = False,
         validate_stop_preview: bool = False,
         expected_safety_epoch: int | None = None,
+        require_settled: bool = False,
+        record_out: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Stream smooth joint waypoints to L0 paced by physical speed limits and wait for convergence before releasing lease."""
         if not q_waypoints:
             return {"ok": True, "steps": 0, "dry_run": dry_run, "arrived": True, "final_joint_err_rad": 0.0}
+        q_waypoints_snap = [[float(v) for v in row[:6]] for row in q_waypoints]
 
         def safety_abort(steps):
             status = self.get_safety_status()
@@ -1410,11 +1509,17 @@ class HubRuntimeBridge:
                     "safety": {"reason": status.estop_source or status.m6_reason,
                                "details": status.right_guard_details}}
 
-        def epoch_changed():
-            return (expected_safety_epoch is not None and
-                    self.get_safety_status().safety_fault_epoch != expected_safety_epoch)
+        def epoch_changed(js_state: JointState | None = None):
+            if expected_safety_epoch is None:
+                return False
+            if js_state is not None and js_state.safety_fault_epoch > 0:
+                return js_state.safety_fault_epoch != expected_safety_epoch
+            return self.get_safety_status().safety_fault_epoch != expected_safety_epoch
 
         def epoch_abort(steps):
+            status = self.get_safety_status()
+            if status.estop_latched or status.m6_fault_latched:
+                return safety_abort(steps)
             return {"ok": False, "steps": steps, "arrived": False, "error": "safety_epoch_changed"}
 
         from rebot_contracts.workspace import RightWall, motion_scope, MotionSafetyScope
@@ -1434,10 +1539,10 @@ class HubRuntimeBridge:
                     self._wall_key = key
                 if self.backend_name == "real" and not dry_run and not self._right_wall.check_acceptance(robot):
                     raise ValueError(f"{self._right_wall.acceptance_reason}。请到电机与总线核对现场验收")
-                self._right_wall.require_path(start.q_act_rad if start else self.belief.joint_state.q_act_rad, q_waypoints)
+                self._right_wall.require_path(start.q_act_rad if start else self.belief.joint_state.q_act_rad, q_waypoints_snap)
                 if validate_stop_preview:
                     prev = start.q_act_rad if start else self.belief.joint_state.q_act_rad
-                    points = np.asarray(q_waypoints, dtype=float)[:, :6]
+                    points = np.asarray(q_waypoints_snap, dtype=float)[:, :6]
                     # Smooth interpolation follows one straight joint-space leg.
                     # Check that full leg so the stopping lead is not clipped at
                     # each tiny waypoint. Arbitrary paths retain per-point checks.
@@ -1455,13 +1560,50 @@ class HubRuntimeBridge:
                         prev = point[:6]
             except Exception as exc:
                 return {"ok": False, "arrived": False, "steps": 0, "error": f"right_wall: {exc}"}
-        self.belief.set_shadow_trajectory(q_waypoints)
+        self.belief.set_shadow_trajectory(q_waypoints_snap)
         if dry_run:
-            return {"ok": True, "steps": len(q_waypoints), "dry_run": True, "arrived": True, "final_joint_err_rad": 0.0}
+            return {"ok": True, "steps": len(q_waypoints_snap), "dry_run": True, "arrived": True, "final_joint_err_rad": 0.0}
 
         speed_cap = max(0.05, min(float(max_speed_rad_s), 1.0))
         if cancel_event is not None and cancel_event.is_set():
             return {"ok": False, "steps": 0, "arrived": False, "error": "cancelled"}
+
+        dynamic = holder == "dynamic_sdp_sysid"
+        is_fast_mock = self.backend_name == "mock" and not wait_in_mock and not dynamic
+        use_isolated_dynamic_streamer = (
+            dynamic
+            and self.rt_daemon is None
+            and self._shm_cmd is not None
+            and self._shm_state is not None
+            and not is_fast_mock
+            and pause_event is None
+            and on_progress is None
+            and waypoint_intervals_s is None
+            and not isinstance(gripper_deg, list)
+        )
+        if use_isolated_dynamic_streamer:
+            if abs(dt_s - 0.02) > 1e-9:
+                return {"ok": False, "error": "dynamic_period_invalid", "steps": 0, "arrived": False}
+            return self._stream_dynamic_isolated(
+                q_waypoints_snap,
+                gripper_deg=float(gripper_deg),
+                holder=holder,
+                mode=mode,
+                speed_cap=speed_cap,
+                dt_s=dt_s,
+                protected=protected,
+                send_vel_ff=send_vel_ff,
+                wait_for_arrival=wait_for_arrival,
+                arrival_tol_rad=arrival_tol_rad,
+                require_arrival=require_arrival,
+                check_gripper_arrival=check_gripper_arrival,
+                expected_safety_epoch=expected_safety_epoch,
+                cancel_event=cancel_event,
+                record_out=record_out,
+                safety_abort=safety_abort,
+                epoch_abort=epoch_abort,
+            )
+
         lease = self.acquire_motion_lease(holder, mode, expected_safety_epoch=expected_safety_epoch)
         executed = 0
         arrived = False
@@ -1470,23 +1612,70 @@ class HubRuntimeBridge:
         try:
             # Expand sparse waypoints to respect real max_speed_rad_s on real/mujoco backends
             # while keeping mock tests fast and deterministic unless wait_in_mock=True is requested
-            is_fast_mock = self.backend_name == "mock" and not wait_in_mock
             grip_seq = isinstance(gripper_deg, list)
-            st0 = self.read_joint_state()
+            def _read_joint_state_checked(attempts: int = 3, sleep_s: float = 0.003) -> JointState | None:
+                js_res = None
+                for i in range(max(1, int(attempts))):
+                    js_res = self.read_joint_state()
+                    if js_res is not None:
+                        return js_res
+                    if i + 1 < attempts and sleep_s > 0.0:
+                        time.sleep(sleep_s)
+                return None
+
+            st0 = self.read_joint_state() if is_fast_mock else _read_joint_state_checked()
             if self.backend_name == "real" and (st0 is None or not st0.motors_enabled
                     or not 0 <= time.monotonic_ns() - st0.monotonic_ns <= 100_000_000):
                 return {"ok": False, "steps": 0, "arrived": False, "error": "missing_joint_state"}
-            q_prev = np.asarray(st0.q_act_rad, dtype=np.float64) if st0 is not None else np.asarray(q_waypoints[0][:6], dtype=np.float64)
+            q_prev = np.asarray(st0.q_act_rad, dtype=np.float64) if st0 is not None else np.asarray(q_waypoints_snap[0][:6], dtype=np.float64)
             try:
                 if protected:
-                    # The path was already checked above. Recheck the new first leg
-                    # only, so long recordings cannot starve the 200 ms watchdog.
-                    self._right_wall.require_path(q_prev, q_waypoints[:1] if holder == "teach_replay" else q_waypoints)
+                    # All segments q_waypoints_snap[i] -> q_waypoints_snap[i+1] were just verified on the
+                    # immutable snapshot before acquire_motion_lease. Recheck only the newly measured first leg
+                    # q_prev -> q_waypoints_snap[0] so long trajectories (teach_replay, dynamic_sdp_sysid, etc.)
+                    # cannot starve L0's 200 ms watchdog before the first command packet is sent.
+                    self._right_wall.require_path(q_prev, q_waypoints_snap[:1])
             except ValueError as exc:
                 return {"ok": False, "steps": 0, "arrived": False, "error": str(exc)}
             grip_prev = float(st0.gripper_deg) if st0 is not None else float(gripper_deg[0] if grip_seq else gripper_deg)
-            last_q = q_waypoints[-1][:6]
+            last_q = q_waypoints_snap[-1][:6]
             last_g = float(gripper_deg[-1] if grip_seq else gripper_deg)
+            last_lease_check_mono = time.monotonic()
+
+            def _check_lease_lost(steps: int, js_state: JointState | None, *, force: bool = False) -> dict[str, Any] | None:
+                nonlocal last_lease_check_mono
+                if is_fast_mock:
+                    return None
+                now_lc = time.monotonic()
+                if (
+                    not force
+                    and js_state is not None
+                    and js_state.active_mode == mode
+                    and js_state.motors_enabled
+                    and not js_state.estop_latched
+                    and not js_state.m6_fault_latched
+                    and (
+                        expected_safety_epoch is None
+                        or (js_state.safety_fault_epoch > 0 and js_state.safety_fault_epoch == expected_safety_epoch)
+                    )
+                ):
+                    return None
+                need_check = (
+                    force
+                    or (js_state is not None and js_state.active_mode != mode and steps >= 2)
+                    or (now_lc - last_lease_check_mono) >= 0.25
+                )
+                if not need_check:
+                    return None
+                last_lease_check_mono = now_lc
+                st_lease = self.get_safety_status()
+                if st_lease.estop_latched or st_lease.m6_fault_latched:
+                    return safety_abort(steps)
+                if st_lease.active_lease.lease_id != lease.lease_id:
+                    if getattr(st_lease, "watchdog_tripped", False):
+                        return {"ok": False, "steps": steps, "arrived": False, "error": "watchdog_tripped"}
+                    return {"ok": False, "steps": steps, "arrived": False, "error": "lease_lost"}
+                return None
 
             def hold_while_paused():
                 # Freeze a single measured pose. Following new measurements
@@ -1497,7 +1686,7 @@ class HubRuntimeBridge:
                         break
                     if epoch_changed():
                         return epoch_abort(executed)
-                    measured = self.read_joint_state()
+                    measured = self.read_joint_state() if is_fast_mock else _read_joint_state_checked()
                     if measured is None or (self.backend_name == "real" and (
                         not measured.motors_enabled
                         or not 0 <= time.monotonic_ns() - measured.monotonic_ns <= 100_000_000
@@ -1523,15 +1712,30 @@ class HubRuntimeBridge:
                         break
                 return None
 
-            for idx, q in enumerate(q_waypoints):
+            next_send = time.monotonic()
+            for idx, q in enumerate(q_waypoints_snap):
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                if waypoint_intervals_s is not None and self.get_safety_status().active_lease.lease_id != lease.lease_id:
-                    return {"ok": False, "steps": executed, "arrived": False, "error": "lease_lost"}
+                if waypoint_intervals_s is not None:
+                    lease_err = _check_lease_lost(executed, None, force=True)
+                    if lease_err is not None:
+                        return lease_err
                 q_arr = np.asarray(q[:6], dtype=np.float64)
                 g_cur = float(gripper_deg[min(idx, len(gripper_deg) - 1)] if grip_seq else gripper_deg)
                 seg_disp = float(np.max(np.abs(q_arr - q_prev)))
                 substeps = 1 if is_fast_mock else max(1, int(np.ceil(seg_disp / max(speed_cap * dt_s, 1e-4))))
+                if dynamic:
+                    if abs(dt_s - .02) > 1e-9 or waypoint_intervals_s is not None:
+                        return {"ok": False, "error": "dynamic_period_invalid", "steps": executed}
+                    if idx == 0:
+                        # A reference begins at rest. Never derive an initial velocity
+                        # from the difference between sensed and commanded positions.
+                        if seg_disp > .06:
+                            return {"ok": False, "error": "dynamic_start_mismatch", "steps": 0}
+                        q_prev = q_arr
+                    elif seg_disp > speed_cap * dt_s + 1e-8:
+                        return {"ok": False, "error": "dynamic_speed_limit", "steps": executed}
+                    substeps = 1
                 period = dt_s
                 if waypoint_intervals_s is not None:
                     duration = max(0.005, waypoint_intervals_s[idx], seg_disp / speed_cap,
@@ -1547,7 +1751,8 @@ class HubRuntimeBridge:
                 for s_i in range(1, substeps + 1):
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    if epoch_changed():
+                    js_chk = self.read_joint_state() if is_fast_mock else _read_joint_state_checked()
+                    if epoch_changed(js_chk):
                         return epoch_abort(executed)
                     alpha = s_i / float(substeps)
                     q_interp = (1.0 - alpha) * q_prev + alpha * q_arr
@@ -1557,7 +1762,6 @@ class HubRuntimeBridge:
                             return failure
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    js_chk = self.read_joint_state()
                     if waypoint_intervals_s is not None and self.backend_name == "real" and (
                         js_chk is None or not js_chk.motors_enabled
                         or not 0 <= time.monotonic_ns() - js_chk.monotonic_ns <= 100_000_000
@@ -1570,6 +1774,9 @@ class HubRuntimeBridge:
                         st = self.get_safety_status()
                         if st.estop_latched or st.m6_fault_latched:
                             return safety_abort(executed)
+                    lease_err = _check_lease_lost(executed, js_chk)
+                    if lease_err is not None:
+                        return lease_err
                     cmd = RTCommandPacket(
                         robot_id=self.robot_id,
                         lease_id=lease.lease_id,
@@ -1586,9 +1793,15 @@ class HubRuntimeBridge:
                     )
                     self.send_rt_command(cmd)
                     executed += 1
+                    delay = period
+                    if dynamic:
+                        # Monotonic cadence without compressing a missed period into a burst.
+                        sent = cmd.monotonic_ns * 1e-9
+                        next_send = max(next_send + period, sent + .95 * period)
+                        delay = max(0., next_send - time.monotonic())
                     if cancel_event is None:
-                        time.sleep(period)
-                    elif cancel_event.wait(period):
+                        time.sleep(delay)
+                    elif cancel_event.wait(delay):
                         break
                 if cancel_event is not None and cancel_event.is_set():
                     break
@@ -1598,27 +1811,44 @@ class HubRuntimeBridge:
                 last_g = g_cur
                 if on_progress is not None:
                     try:
-                        on_progress(idx + 1, len(q_waypoints))
+                        on_progress(idx + 1, len(q_waypoints_snap))
                     except Exception:
                         pass
 
             # Hold lease streaming final target until physical arm settles near goal (prevents premature lease drop!)
             if wait_for_arrival and not is_fast_mock and (cancel_event is None or not cancel_event.is_set()):
-                settle_deadline = time.monotonic() + min(6.0, max(2.0, 2.5 / speed_cap))
+                wait_start = time.monotonic()
+                base_wait_s = min(6.0, max(2.0, 2.5 / speed_cap))
+                max_wait_s = base_wait_s
+                initial_joint_err: float | None = None
+                best_joint_err = float("inf")
+                best_grip_err = float("inf")
+                last_progress_mono = wait_start
+                last_grip_progress_mono = wait_start
                 goal_arr = np.asarray(last_q, dtype=np.float64)
-                while time.monotonic() < settle_deadline:
+                while True:
+                    now_wait = time.monotonic()
+                    if now_wait >= wait_start + base_wait_s:
+                        if now_wait >= wait_start + max_wait_s:
+                            break
+                        if (now_wait - last_progress_mono) > 3.0:
+                            break
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    if epoch_changed():
-                        return epoch_abort(executed)
                     if pause_event is not None and pause_event.is_set():
                         paused_at = time.monotonic()
                         failure = hold_while_paused()
                         if failure:
                             return failure
-                        settle_deadline += time.monotonic() - paused_at
+                        paused_dur = time.monotonic() - paused_at
+                        wait_start += paused_dur
+                        last_progress_mono += paused_dur
+                        last_grip_progress_mono += paused_dur
+                        next_send = time.monotonic()
                         continue
-                    js = self.read_joint_state()
+                    js = _read_joint_state_checked()
+                    if epoch_changed(js):
+                        return epoch_abort(executed)
                     if js is not None:
                         if js.estop_latched or js.m6_fault_latched:
                             return safety_abort(executed)
@@ -1626,14 +1856,42 @@ class HubRuntimeBridge:
                         st_saf = self.get_safety_status()
                         if st_saf.estop_latched or st_saf.m6_fault_latched:
                             return safety_abort(executed)
+                    lease_err = _check_lease_lost(executed, js)
+                    if lease_err is not None:
+                        return lease_err
                     if self.backend_name == "real" and (js is None or not js.motors_enabled
                             or not 0 <= time.monotonic_ns() - js.monotonic_ns <= 100_000_000):
                         return {"ok": False, "steps": executed, "arrived": False, "error":"missing_joint_state"}
                     if js is not None:
                         last_joint_err = float(np.max(np.abs(np.asarray(js.q_act_rad, dtype=np.float64) - goal_arr)))
                         last_grip_err = abs(float(js.gripper_deg) - last_g)
-                        if last_joint_err <= arrival_tol_rad and (not check_gripper_arrival or last_grip_err <= 4.0):
+                        now_prog = time.monotonic()
+                        if initial_joint_err is None:
+                            initial_joint_err = last_joint_err
+                            max_wait_s = min(25.0, max(base_wait_s, initial_joint_err / 0.025 + 4.0))
+                            best_joint_err = last_joint_err
+                            best_grip_err = last_grip_err
+                            last_progress_mono = now_prog
+                            last_grip_progress_mono = now_prog
+                        else:
+                            if last_joint_err < best_joint_err - 0.008:
+                                best_joint_err = last_joint_err
+                                last_progress_mono = now_prog
+                            if last_grip_err < best_grip_err - 0.35:
+                                best_grip_err = last_grip_err
+                                last_grip_progress_mono = now_prog
+                        settled = (not dynamic and not require_settled) or (
+                            float(np.max(np.abs(np.asarray(js.q_cmd_rad) - goal_arr))) <= 0.004
+                            and float(np.max(np.abs(js.dq_act_rad_s))) < 0.30
+                        )
+                        if settled and last_joint_err <= arrival_tol_rad and (not check_gripper_arrival or last_grip_err <= 4.0):
                             arrived = True
+                            break
+                        if (
+                            holder == "calib_gripper_jog"
+                            and last_joint_err <= arrival_tol_rad
+                            and (now_prog - last_grip_progress_mono) >= 0.45
+                        ):
                             break
                     cmd = RTCommandPacket(
                         robot_id=self.robot_id,
@@ -1649,7 +1907,12 @@ class HubRuntimeBridge:
                         armed=True,
                     )
                     self.send_rt_command(cmd)
-                    time.sleep(dt_s)
+                    if dynamic:
+                        sent = cmd.monotonic_ns * 1e-9
+                        next_send = max(next_send + dt_s, sent + 0.95 * dt_s)
+                        time.sleep(max(0.0, next_send - time.monotonic()))
+                    else:
+                        time.sleep(min(dt_s, 0.015))
 
             if cancel_event is not None and cancel_event.is_set():
                 return {"ok": False, "steps": executed, "arrived": False, "error": "cancelled"}
@@ -1682,3 +1945,285 @@ class HubRuntimeBridge:
             }
         finally:
             self.release_motion_lease(lease.lease_id)
+
+    def _stream_dynamic_isolated(
+        self,
+        q_waypoints_snap: list[list[float]],
+        *,
+        gripper_deg: float,
+        holder: str,
+        mode: ControlMode,
+        speed_cap: float,
+        dt_s: float,
+        protected: bool,
+        send_vel_ff: bool,
+        wait_for_arrival: bool,
+        arrival_tol_rad: float,
+        require_arrival: bool,
+        check_gripper_arrival: bool,
+        expected_safety_epoch: int | None,
+        cancel_event: threading.Event | None,
+        record_out: dict[str, Any] | None,
+        safety_abort: Callable[[int], dict[str, Any]],
+        epoch_abort: Callable[[int], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run Stage-2 50 Hz SHM streaming inside an isolated zero-GIL helper subprocess.
+
+        The helper is booted and attached to POSIX SHM *before* acquiring the motion lease,
+        eliminating startup latency against L0's 200 ms watchdog and isolating the 50 Hz loop
+        from Hub FastAPI / camera / video-rendering / GC pauses.
+        """
+        with tempfile.TemporaryDirectory(prefix="rebot_dyn_stream_") as td:
+            wp_path = Path(td) / "waypoints.npy"
+            rec_path = Path(td) / "recording.npz" if record_out is not None else None
+            np.save(wp_path, np.asarray(q_waypoints_snap, dtype=np.float64), allow_pickle=False)
+
+            streamer_script = str(Path(__file__).resolve().with_name("dynamic_streamer.py"))
+            proc = subprocess.Popen(
+                [sys.executable, streamer_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            lease: LeaseInfo | None = None
+            raw_res: dict[str, Any] | None = None
+            reader_th: threading.Thread | None = None
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                init_payload = {
+                    "robot_id": self.robot_id,
+                    "shm_prefix": self._shm_prefix,
+                    "waypoints_path": str(wp_path),
+                    "gripper_deg": float(gripper_deg),
+                    "mode": int(mode),
+                    "max_speed_rad_s": float(speed_cap),
+                    "dt_s": float(dt_s),
+                    "send_vel_ff": bool(send_vel_ff),
+                    "wait_for_arrival": bool(wait_for_arrival),
+                    "arrival_tol_rad": float(arrival_tol_rad),
+                    "require_arrival": bool(require_arrival),
+                    "check_gripper_arrival": bool(check_gripper_arrival),
+                    "is_real": self.backend_name == "real",
+                    "record_path": str(rec_path) if rec_path is not None else "",
+                    "hold_until_released": True,
+                }
+                proc.stdin.write(json.dumps(init_payload, separators=(",", ":")) + "\n")
+                proc.stdin.flush()
+
+                # Wait for ready handshake with bounded timeout before taking lease.
+                ready_line = ""
+                ready_err: list[BaseException] = []
+
+                def _read_ready() -> None:
+                    nonlocal ready_line
+                    try:
+                        assert proc.stdout is not None
+                        ready_line = proc.stdout.readline()
+                    except BaseException as exc:
+                        ready_err.append(exc)
+
+                rth = threading.Thread(target=_read_ready, daemon=True)
+                rth.start()
+                rth.join(timeout=5.0)
+                if rth.is_alive() or ready_err or not ready_line:
+                    stderr_txt = ""
+                    try:
+                        if proc.poll() is not None and proc.stderr is not None:
+                            stderr_txt = proc.stderr.read().strip()[:240]
+                    except Exception:
+                        pass
+                    return {
+                        "ok": False,
+                        "steps": 0,
+                        "arrived": False,
+                        "error": f"dynamic_streamer_boot_failed:{stderr_txt or 'timeout'}",
+                    }
+                ready_msg = json.loads(ready_line)
+                if not ready_msg.get("ready"):
+                    return {
+                        "ok": False,
+                        "steps": 0,
+                        "arrived": False,
+                        "error": str(ready_msg.get("error") or "dynamic_streamer_not_ready"),
+                    }
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.stdin.write(json.dumps({"abort": True}) + "\n")
+                    proc.stdin.flush()
+                    return {"ok": False, "steps": 0, "arrived": False, "error": "cancelled"}
+
+                st0 = self.read_joint_state()
+                if self.backend_name == "real" and (
+                    st0 is None
+                    or not st0.motors_enabled
+                    or not (0 <= time.monotonic_ns() - st0.monotonic_ns <= 100_000_000)
+                ):
+                    proc.stdin.write(json.dumps({"abort": True}) + "\n")
+                    proc.stdin.flush()
+                    return {"ok": False, "steps": 0, "arrived": False, "error": "missing_joint_state"}
+                if protected and st0 is not None:
+                    try:
+                        q_prev = np.asarray(st0.q_act_rad, dtype=np.float64)
+                        self._right_wall.require_path(q_prev, q_waypoints_snap[:1])
+                    except ValueError as exc:
+                        proc.stdin.write(json.dumps({"abort": True}) + "\n")
+                        proc.stdin.flush()
+                        return {"ok": False, "steps": 0, "arrived": False, "error": str(exc)}
+
+                lease = self.acquire_motion_lease(holder, mode, expected_safety_epoch=expected_safety_epoch)
+
+                with self._cmd_lock:
+                    start_hb_seq = int(self._hb_seq)
+                go_payload = {
+                    "lease_id": lease.lease_id,
+                    "start_hb_seq": start_hb_seq,
+                    "expected_safety_epoch": expected_safety_epoch,
+                }
+                proc.stdin.write(json.dumps(go_payload, separators=(",", ":")) + "\n")
+                proc.stdin.flush()
+
+                line_q: queue.Queue[str | None] = queue.Queue()
+
+                def _read_stdout_lines() -> None:
+                    try:
+                        assert proc.stdout is not None
+                        for raw_line in proc.stdout:
+                            txt = raw_line.strip()
+                            if txt:
+                                line_q.put(txt)
+                    except Exception:
+                        pass
+                    finally:
+                        line_q.put(None)
+
+                reader_th = threading.Thread(target=_read_stdout_lines, name="dyn-stream-stdout", daemon=True)
+                reader_th.start()
+
+                cancel_sent = False
+                while True:
+                    try:
+                        line = line_q.get(timeout=0.01)
+                    except queue.Empty:
+                        if not cancel_sent and cancel_event is not None and cancel_event.is_set():
+                            cancel_sent = True
+                            try:
+                                proc.stdin.write("C\n")
+                                proc.stdin.flush()
+                            except OSError:
+                                pass
+                        if proc.poll() is not None and not reader_th.is_alive():
+                            break
+                        continue
+                    if line is None:
+                        break
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if msg.get("holding"):
+                        hold_hb = int(msg.get("last_hb_seq") or 0)
+                        if hold_hb > 0:
+                            self.bump_hb_seq(hold_hb + 1)
+                        # Release lease IMMEDIATELY while subprocess continues 50 Hz hold packets.
+                        if lease is not None:
+                            self.release_motion_lease(lease.lease_id)
+                            lease = None
+                        try:
+                            proc.stdin.write("R\n")
+                            proc.stdin.flush()
+                        except (BrokenPipeError, OSError):
+                            pass
+                        continue
+                    if "ok" in msg:
+                        raw_res = msg
+                        if lease is not None:
+                            self.release_motion_lease(lease.lease_id)
+                            lease = None
+                        break
+
+                if raw_res is None:
+                    err_txt = (proc.stderr.read() if proc.stderr is not None else "").strip()[:240]
+                    raw_res = {
+                        "ok": False,
+                        "steps": 0,
+                        "arrived": False,
+                        "error": f"dynamic_streamer_exited_rc_{proc.returncode}:{err_txt}",
+                    }
+            finally:
+                if proc.poll() is None:
+                    try:
+                        if raw_res is not None:
+                            proc.wait(timeout=2.0)
+                        else:
+                            proc.terminate()
+                            proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                if reader_th is not None:
+                    reader_th.join(timeout=1.0)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                if raw_res is not None:
+                    last_hb = int(raw_res.get("last_hb_seq") or 0)
+                    if last_hb > 0:
+                        self.bump_hb_seq(last_hb + 1)
+                if lease is not None:
+                    self.release_motion_lease(lease.lease_id)
+
+            assert raw_res is not None
+            steps = int(raw_res.get("steps") or 0)
+            err = str(raw_res.get("error") or "")
+            if record_out is not None:
+                record_out["send_gap_max_ms"] = float(raw_res.get("send_gap_max_ms") or 0.0)
+                record_out["send_gap_p99_ms"] = float(raw_res.get("send_gap_p99_ms") or 0.0)
+                record_out["recorded_samples"] = int(raw_res.get("recorded_samples") or 0)
+                if rec_path is not None and rec_path.exists():
+                    with np.load(rec_path, allow_pickle=False) as npz_data:
+                        record_out["time"] = np.asarray(npz_data["time"], dtype=np.float64)
+                        record_out["q"] = np.asarray(npz_data["q"], dtype=np.float64)
+                        record_out["dq"] = np.asarray(npz_data["dq"], dtype=np.float64)
+                        record_out["tau"] = np.asarray(npz_data["tau"], dtype=np.float64)
+                    record_out["source"] = "isolated_shm_streamer"
+
+            if not raw_res.get("ok"):
+                if err == "estop_or_m6_latched":
+                    return safety_abort(steps)
+                if err == "safety_epoch_changed":
+                    return epoch_abort(steps)
+                if err == "mode_changed":
+                    st_lease = self.get_safety_status()
+                    if st_lease.estop_latched or st_lease.m6_fault_latched:
+                        return safety_abort(steps)
+                    if getattr(st_lease, "watchdog_tripped", False):
+                        return {"ok": False, "steps": steps, "arrived": False, "error": "watchdog_tripped"}
+                    return {"ok": False, "steps": steps, "arrived": False, "error": "lease_lost"}
+                return {
+                    "ok": False,
+                    "steps": steps,
+                    "dry_run": False,
+                    "arrived": False,
+                    "final_joint_err_rad": raw_res.get("final_joint_err_rad"),
+                    "final_gripper_err_deg": raw_res.get("final_gripper_err_deg"),
+                    "error": err or "dynamic_streamer_failed",
+                    "send_gap_max_ms": raw_res.get("send_gap_max_ms"),
+                    "send_gap_p99_ms": raw_res.get("send_gap_p99_ms"),
+                }
+
+            return {
+                "ok": True,
+                "steps": steps,
+                "dry_run": False,
+                "arrived": bool(raw_res.get("arrived")),
+                "final_joint_err_rad": raw_res.get("final_joint_err_rad") or 0.0,
+                "send_gap_max_ms": raw_res.get("send_gap_max_ms"),
+                "send_gap_p99_ms": raw_res.get("send_gap_p99_ms"),
+            }

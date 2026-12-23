@@ -120,8 +120,9 @@ def test_live_timeout_and_feedback(twin):
     s = twin
     assert action(s,"sync")["ok"]
     assert action(s,"start",live=True)["ok"]
+    assert action(s,"pulse")["ok"]
     assert not action(s,"pulse",token="f"*48)["ok"] and s._armed
-    assert not action(s,"pulse",seq=s.operator.seq)["ok"] and not s._armed
+    assert not action(s,"pulse",seq=s.operator.pulse_seq)["ok"] and not s._armed
     assert action(s,"sync")["ok"]
     assert action(s,"start",live=True)["ok"]
     s.operator.deadline = time.monotonic()-1.
@@ -253,7 +254,7 @@ def test_local_operator_http_to_mock_rt(tmp_path,monkeypatch):
         assert ctx.bridge.get_safety_status().active_mode == ControlMode.HOLD_GRAVITY
         assert post("home")["ok"] and not ctx.twin_v15.status_dict()["armed"]
         assert post("start")["ok"]
-        time.sleep(.24)
+        time.sleep(ctx.twin_v15.operator.TIMEOUT + 0.08)
         assert not ctx.twin_v15.status_dict()["armed"]
         assert ctx.bridge.get_safety_status().active_mode == ControlMode.HOLD_GRAVITY
         assert not post("pulse")["ok"]
@@ -496,19 +497,19 @@ def test_visual_servo_v13_guarded_pinch_close_open_and_no_arm_estop(profile, tmp
             rt._control_step(0.005)
             return rt._gripper_cmd_deg
 
-        # 1. Opening always succeeds
+        # 1. Opening succeeds with L0 slew-rate limiting (<= 420 deg/s = 2.1 deg / 5 ms tick)
         g1 = _tick(240.0, guarded=False)
-        assert g1 == pytest.approx(240.0)
+        assert g1 == pytest.approx(202.1, abs=0.1)
         assert not rt._estop_latched
 
         # 2. Closing with tactile_guard_enabled=False is blocked (no blind close)
         g2 = _tick(180.0, guarded=False)
-        assert g2 == pytest.approx(240.0)
+        assert g2 == pytest.approx(g1)
         assert not rt._estop_latched
 
-        # 3. Closing with tactile_guard_enabled=True + verified zero-force closes fast in free air
+        # 3. Closing with tactile_guard_enabled=True + verified zero-force closes smoothly in free air
         g3 = _tick(180.0, guarded=True)
-        assert g3 < 239.0 and g3 >= 180.0
+        assert g3 < g1 - 1.0 and g3 >= 180.0
         assert not rt._estop_latched
 
         # 4a. Overload stops closing without arm E-Stop
@@ -564,9 +565,9 @@ def test_visual_servo_v13_guarded_pinch_close_open_and_no_arm_estop(profile, tmp
         assert rt._v13_held == "L4_standard"
         assert not rt._estop_latched
 
-        # 5. Opening immediately clears _v13_held and opens smoothly even if contact drops
+        # 5. Opening immediately clears _v13_held and opens smoothly (slew-limited) even if contact drops
         g8 = _tick(260.0, guarded=True, tac=tac_off)
-        assert g8 == pytest.approx(260.0)
+        assert g8 > g7 and g8 == pytest.approx(g7 + 2.1, abs=0.1)
         assert rt._v13_held == ""
         assert not rt._estop_latched
     finally:
@@ -581,22 +582,29 @@ def test_pinch_mapper_normalized_ratio_and_motion_threshold():
     mapper = PinchGripperMapper(closed_deg=0.0, open_deg=280.0)
     assert mapper.move_speed_threshold >= 0.35
 
-    # Distance-invariant ratio: 0.22 -> closed, 1.00 -> open (OneEuro filters rapid step)
+    # Distance-invariant ratio: 0.22 -> closed, 1.00 -> open (slew-limited to <= 360 deg/s to avoid CAN J7 jump)
     mapper.seed(140.0)
-    assert mapper.update(None, 1.0, 0.25, pinch_ratio=0.22) == pytest.approx(0.0, abs=1e-3)
+    g_step1 = mapper.update(None, 1.0, 0.25, pinch_ratio=0.22)
+    assert g_step1 is not None and 134.0 <= g_step1 < 140.0
     assert mapper.frozen_by_motion is False
-    g_open = mapper.update(None, 1.1, 0.25, pinch_ratio=1.00)
+    g_open = None
+    for k in range(1, 20):
+        val = mapper.update(None, 1.0 + k * 0.05, 0.25, pinch_ratio=1.00)
+        if val is not None:
+            g_open = val
     assert g_open is not None and g_open > 240.0
     mapper.seed(140.0)
-    assert mapper.update(None, 1.15, 0.25, pinch_ratio=1.00) == pytest.approx(280.0, abs=1e-3)
+    g_open_step1 = mapper.update(None, 2.0, 0.25, pinch_ratio=1.00)
+    assert g_open_step1 is not None and 140.0 < g_open_step1 <= 146.0
 
     # Freezes above threshold (0.50 > 0.35)
-    assert mapper.update(None, 1.2, 0.50, pinch_ratio=0.22) is None
+    assert mapper.update(None, 2.1, 0.50, pinch_ratio=0.22) is None
     assert mapper.frozen_by_motion is True
 
-    # Pixel fallback remains functional
+    # Pixel fallback remains functional and slew-limited
     mapper.seed(140.0)
-    assert mapper.update(20.0, 1.3, 0.0) == pytest.approx(0.0, abs=1e-3)
+    g_px1 = mapper.update(20.0, 2.2, 0.0)
+    assert g_px1 is not None and 134.0 <= g_px1 < 140.0
 
     # pinch_ratio_and_px computes normalized ratio independent of scale
     def _make_lm(scale: float):
@@ -736,10 +744,16 @@ def test_safe_home_v13_tactile_guarded_close_and_contact_stop(profile, tmp_path,
         assert rt._home_gripper_blocked is True
         assert not rt._estop_latched
         assert rt._gripper_cmd_deg == pytest.approx(180.0)
-        # Advance past settle/timeout: arm returns to HOLD_GRAVITY without crushing gripper
-        rt._home_start_t = time.monotonic() - (rt._home_duration_s + 2.5)
+        # Complete the arm segment and confirm a stable hold. Expiry alone
+        # cannot establish arrival (see test_homing_timeout_never_counts_as_arrival_or_disables).
+        rt._home_start_t = time.monotonic() - rt._home_duration_s
+        rt._home_seg_start_t = rt._home_start_t
+        rt._control_step(0.005)
+        assert rt._home_settle_since > 0.0
+        rt._home_settle_since -= .26
         rt._control_step(0.005)
         assert rt._mode == ControlMode.HOLD_GRAVITY
+        assert rt.get_safety_status().home_status == "arm_arrived"
         assert rt._gripper_cmd_deg == pytest.approx(180.0)
         assert not rt._estop_latched
 
@@ -786,7 +800,7 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
         spec = v13.LEVELS["L4_standard"]
         m7 = rt.robot_cfg.motors[6]
 
-        # Free-air closing: fast step (-3.5 deg), reduced kd7 == 0.35, torque cap intact, dq=0
+        # Free-air closing: L0 slew-limited step (-2.1 deg / 5 ms tick), reduced kd7 == 0.35, torque cap intact, dq=0
         box["tac"] = TactileFrame(seq=1, sensor_ok=True, v13_verified=True, monotonic_ns=time.monotonic_ns())
         box["cmd"] = RTCommandPacket(
             robot_id=rt.robot_id,
@@ -802,7 +816,7 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
         )
         rt._last_cmd_rx_mono = time.monotonic()
         rt._control_step(0.005)
-        assert rt._gripper_cmd_deg == pytest.approx(216.5, abs=0.1)
+        assert rt._gripper_cmd_deg == pytest.approx(217.9, abs=0.1)
         assert last_mit[0] is not None
         g_pos, g_vel, g_kp, g_kd, g_tau = last_mit[0]
         assert g_vel == 0.0
@@ -812,12 +826,13 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
         # Regression: staying clamped at fb.gripper_deg - max_delta with stationary feedback must NOT stutter kd7 back to m7.kd
         fb_fixed = 220.0
         max_delta_deg = math.degrees(spec["torque"] / max(m7.kp * spec["kp"], 0.001))
-        for step_seq in range(2, 5):
+        for step_seq in range(2, 6):
             rt.backend.gripper_deg = fb_fixed
             box["tac"] = TactileFrame(seq=step_seq, sensor_ok=True, v13_verified=True, monotonic_ns=time.monotonic_ns())
             rt._last_cmd_rx_mono = time.monotonic()
             rt._control_step(0.005)
-            assert rt._gripper_cmd_deg == pytest.approx(fb_fixed - max_delta_deg, abs=0.05)
+            expected_g = max(fb_fixed - max_delta_deg, fb_fixed - 2.1 * step_seq)
+            assert rt._gripper_cmd_deg == pytest.approx(expected_g, abs=0.1)
             assert last_mit[0] is not None
             assert last_mit[0][3] == pytest.approx(0.35)
             assert last_mit[0][2] * abs(last_mit[0][0] - math.radians(fb_fixed)) <= spec["torque"] + 1e-3

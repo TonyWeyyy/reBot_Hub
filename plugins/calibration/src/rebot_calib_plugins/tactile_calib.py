@@ -88,6 +88,8 @@ def run_tactile_check(ctx, step="tare"):
     import time
 
     bridge, robot = ctx.bridge, ctx.profile.primary_robot()
+    if not robot.end_effector.tactile_sensor:
+        raise ValueError("当前夹爪不支持触觉标定")
     sd = bridge.sensor_daemon
     mock = bridge.mock_sensors
     use_v13 = v13.installed(ctx.profile)

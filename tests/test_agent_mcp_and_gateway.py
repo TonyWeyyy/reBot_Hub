@@ -16,7 +16,7 @@ from rebot_gateway import ReBotGatewayContext, create_gateway_app
 
 
 def _profile_path() -> Path:
-    return get_hub_root() / "configs" / "profiles" / "b601_rs_gemini305_soft_tactile.yaml"
+    return get_hub_root() / "configs" / "profiles" / "b601_rs_workstation.yaml"
 
 
 def test_agent_reflex_habit_llm_mcp_and_gateway_endpoints(tmp_path: Path, monkeypatch) -> None:

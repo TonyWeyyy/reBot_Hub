@@ -293,7 +293,7 @@ def test_execute_tactile_pick_offline_gentle_fallback(monkeypatch: Any, tmp_path
         assert res_l1.ok
         assert res_l1.data["tactile_fallback_used"] is True
         assert res_l1.data["fallback_torque_limit_nm"] == 0.8
-        assert "SEN0705" in res_l1.data["tactile_warning"]
+        assert not res_l1.data["tactile_warning"]  # Factory jaw has no tactile device to go offline.
 
         ctx.belief.update_detections(
             [

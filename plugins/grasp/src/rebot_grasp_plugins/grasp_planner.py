@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,8 @@ from .deep_grasp_estimators import (
 from .ik_solver import ChainedPinocchioIK, joint_travel_cost, quat_wxyz_to_rot
 
 UPRIGHT_CUP_KEYWORDS = ("cup", "mug", "paper_cup", "paper cup", "coffee cup", "coffee", "杯")
+_LAST_EMPTY_LOG_TS: dict[str, float] = {}
+_EMPTY_LOG_COOLDOWN_S = 15.0
 
 
 def _is_cup_candidate_label(obj: DetectedObject) -> bool:
@@ -115,8 +118,12 @@ def plan_grasp_candidates(
     meta = frame[2] if frame is not None else ctx.belief.camera_metas.get(cam_id)
     seg_mask = ctx.belief.get_detection_mask(target_obj.obj_id)
     is_mock_sensors = bool(getattr(ctx.bridge, "mock_sensors", True))
+    from rebot_contracts import v13 as _v13
+    v13_pad_offset_m = 0.0171 if _v13.installed(ctx.profile) else 0.0
 
     raw_candidates: list[GraspCandidate] = []
+    sidecup_diag: dict[str, Any] = {}
+    obb_diag: dict[str, Any] = {}
     if use_sidecup and _is_cup_candidate_label(target_obj):
         raw_candidates.extend(
             estimate_sidecup_grasps(
@@ -127,6 +134,7 @@ def plan_grasp_candidates(
                 min_grasp_z=min_grasp_z,
                 obstacle_clear_fn=lambda p: _obstacle_clearance_score(p, ctx),
                 allow_synthetic_fallback=is_mock_sensors,
+                diag_out=sidecup_diag,
             )
         )
 
@@ -141,6 +149,7 @@ def plan_grasp_candidates(
                 min_grasp_z=min_grasp_z,
                 color_rgb=color_rgb,
                 vis_out=vis_out,
+                v13_pad_offset_m=v13_pad_offset_m,
             )
         elif requested_alg == "anygrasp":
             alg_cands = estimate_anygrasp_grasps(
@@ -151,6 +160,7 @@ def plan_grasp_candidates(
                 min_grasp_z=min_grasp_z,
                 color_rgb=color_rgb,
                 vis_out=vis_out,
+                v13_pad_offset_m=v13_pad_offset_m,
             )
         else:
             alg_cands = estimate_obb_grasps(
@@ -161,13 +171,16 @@ def plan_grasp_candidates(
                 min_grasp_z=min_grasp_z,
                 obstacle_clear_fn=lambda p: _obstacle_clearance_score(p, ctx),
                 allow_synthetic_fallback=is_mock_sensors,
+                diag_out=obb_diag,
+                v13_pad_offset_m=v13_pad_offset_m,
             )
     except AlgorithmUnavailableError as exc:
         if not raw_candidates:
             ctx.belief.update_grasps([])
+            hint = "；若为 License 过期或无效，请在视觉抓取面板切换为 OBB 几何规划引擎" if requested_alg == "anygrasp" else ""
             return PluginResult(
                 ok=False,
-                summary=f"[{requested_alg}] 引擎不可用: {exc}",
+                summary=f"[{requested_alg}] 引擎不可用: {exc}{hint}",
                 error=f"{requested_alg}_unavailable",
                 data={
                     "target_label": target_obj.label,
@@ -188,9 +201,42 @@ def plan_grasp_candidates(
             vis_out["selected_grasp_idx"] = -1
             ctx.belief.update_grasp_vis_snapshot(vis_out)
         ctx.belief.update_grasps([])
+        reason_parts: list[str] = []
+        if sidecup_diag.get("reason"):
+            sc_detail = str(sidecup_diag["reason"])
+            if "mid_width_m" in sidecup_diag:
+                sc_detail += f"(width={sidecup_diag['mid_width_m']*1000:.0f}mm)"
+            if "cup_height_m" in sidecup_diag:
+                sc_detail += f"(height={sidecup_diag['cup_height_m']*1000:.0f}mm)"
+            if "r_xy_m" in sidecup_diag:
+                sc_detail += f"(r_xy={sidecup_diag['r_xy_m']:.3f}m)"
+            reason_parts.append(f"sidecup:{sc_detail}")
+        if obb_diag.get("reject_reasons"):
+            reason_parts.append("obb:" + ",".join(str(r) for r in obb_diag["reject_reasons"]))
+        detail_msg = "；".join(reason_parts) or f"{requested_alg} 在当前视角/深度点云下未产出候选"
+        _now_mono = time.monotonic()
+        _log_key = f"{target_obj.label}:{requested_alg}:{detail_msg[:80]}"
+        if _now_mono - _LAST_EMPTY_LOG_TS.get(_log_key, -999.0) >= _EMPTY_LOG_COOLDOWN_S:
+            _LAST_EMPTY_LOG_TS[_log_key] = _now_mono
+            if len(_LAST_EMPTY_LOG_TS) > 64:
+                _LAST_EMPTY_LOG_TS.clear()
+            log_hub_event(
+                "grasp",
+                "grasp_plan_empty",
+                level="WARNING",
+                summary=f"[{requested_alg}] 未生成有效抓姿候选 ({target_obj.label}): {detail_msg}",
+                data={
+                    "target_label": target_obj.label,
+                    "target_pos_base_m": list(target_obj.position_base_m),
+                    "target_size_3d_m": list(target_obj.size_3d_m),
+                    "algorithm_requested": requested_alg,
+                    "sidecup_diag": sidecup_diag,
+                    "obb_diag": obb_diag,
+                },
+            )
         return PluginResult(
             ok=False,
-            summary=f"[{requested_alg}] 未生成有效抓姿候选 ({target_obj.label})",
+            summary=f"[{requested_alg}] 未生成有效抓姿候选 ({target_obj.label}): {detail_msg}",
             error="no_grasp_candidates",
             data={
                 "target_label": target_obj.label,
@@ -199,7 +245,9 @@ def plan_grasp_candidates(
                 "use_sidecup": use_sidecup,
                 "raw_candidate_count": 0,
                 "ik_feasible_count": 0,
-                "diagnostic": f"{requested_alg} 在当前视角/深度点云下未产出候选（目标={target_obj.label}）",
+                "sidecup_diag": sidecup_diag,
+                "obb_diag": obb_diag,
+                "diagnostic": f"目标={target_obj.label} pos={target_obj.position_base_m} -> {detail_msg}",
             },
         )
 

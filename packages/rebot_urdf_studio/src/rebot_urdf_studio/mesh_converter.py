@@ -26,6 +26,8 @@ class MeshAnalysis:
     hull_vertices: int
     source_format: str = ""
     converter_engine: str = "trimesh"
+    inertia_source: str = "box"
+    products: tuple[float, float, float] = (0., 0., 0.)
 
 
 def _coerce_trimesh(loaded: object, src: Path) -> trimesh.Trimesh:
@@ -94,6 +96,7 @@ def convert_cad_to_stl(
     name: str,
     mass_kg: float = 0.05,
     auto_mm_to_m: bool = True,
+    unit: str = "auto",
 ) -> MeshAnalysis:
     """Convert a .stl/.3mf/.obj/.ply/.step/.stp CAD file into normalized SI-meter visual & convex collision STLs.
 
@@ -129,12 +132,17 @@ def convert_cad_to_stl(
         mesh = _coerce_trimesh(loaded, src)
 
     scale = 1.0
-    if auto_mm_to_m:
+    if unit != "auto":
+        scale = {"mm": .001, "cm": .01, "m": 1.}[unit]
+        mesh.apply_scale(scale)
+    elif auto_mm_to_m:
         # FreeCAD Part.read() always converts STEP coordinates into millimeters internally.
         if engine == "freecadcmd" or float(np.max(mesh.extents)) > 2.0:
             scale = 0.001
             mesh.apply_scale(scale)
 
+    if not np.isfinite(mesh.vertices).all() or mesh.extents.max() <= 0:
+        raise ValueError("无效的网格尺寸")
     visual_stl = dst_dir / f"{name}_visual.stl"
     collision_stl = dst_dir / f"{name}_collision_hull.stl"
     mesh.export(str(visual_stl))
@@ -152,7 +160,16 @@ def convert_cad_to_stl(
     iyy = m * (lx * lx + lz * lz) / 12.0
     izz = m * (lx * lx + ly * ly) / 12.0
 
+    source, products = "box", (0., 0., 0.)
+    if mesh.is_volume:
+        tensor = mesh.moment_inertia * (m / mesh.volume)
+        if np.isfinite(tensor).all() and np.linalg.eigvalsh(tensor).min() > 0:
+            ixx, iyy, izz = tensor.diagonal()
+            products = tuple(float(tensor[i,j]) for i,j in [(0,1),(0,2),(1,2)])
+            source = "volume"
+
     return MeshAnalysis(
+        inertia_source=source, products=products,
         visual_stl=visual_stl,
         collision_hull_stl=collision_stl,
         scale_applied=scale,

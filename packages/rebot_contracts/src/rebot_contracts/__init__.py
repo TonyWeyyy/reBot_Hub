@@ -65,6 +65,7 @@ from .profile import (
 from .shm import (
     ShmCameraRingBuffer,
     ShmCommandChannel,
+    ShmJpegPreviewChannel,
     ShmStateChannel,
     ShmTactileChannel,
     ShmWorldChannel,
@@ -147,6 +148,7 @@ __all__ = [
     "SafetyStatus",
     "ShmCameraRingBuffer",
     "ShmCommandChannel",
+    "ShmJpegPreviewChannel",
     "ShmStateChannel",
     "ShmTactileChannel",
     "ShmWorldChannel",

@@ -40,6 +40,10 @@ class PluginExecutionContext:
     log_fn: Callable[[str, str], None] = field(default=lambda lvl, msg: None)
     persist_profile_fn: Callable[[], bool] | None = None
     vision_config_store: Any = None
+    skill_config_store: Any = None
+    sorting_config_store: Any = None
+    eskf_session: Any = None
+    handover_release_event: threading.Event | None = None
     calibration_ready: bool = False
     prepared_gravity_plan: Any = None
     gravity_fit_artifact: Any = None
@@ -93,6 +97,10 @@ class BasePlugin(ABC):
             log_fn=ctx.log_fn,
             persist_profile_fn=ctx.persist_profile_fn,
             vision_config_store=ctx.vision_config_store,
+            skill_config_store=ctx.skill_config_store,
+            sorting_config_store=ctx.sorting_config_store,
+            eskf_session=ctx.eskf_session,
+            handover_release_event=ctx.handover_release_event,
         )
         return self.execute(dry_ctx, params)
 
@@ -190,6 +198,23 @@ class PluginRegistry:
         )
         return res
 
+    def get_stale_calibrations(
+        self,
+        ctx: PluginExecutionContext,
+        plugin_id: str,
+    ) -> list[str]:
+        """Return stale calibration names blocking real execution for ``plugin_id``."""
+        plugin = self.get(plugin_id)
+        if plugin is None:
+            return []
+        backend_name = str(getattr(ctx.bridge, "backend_name", "mujoco"))
+        return self.check_calibration_prerequisites(
+            plugin,
+            ctx.profile,
+            ctx.execution_mode,
+            backend_name=backend_name,
+        )
+
     def check_calibration_prerequisites(
         self,
         plugin: BasePlugin,
@@ -239,6 +264,9 @@ class PluginRegistry:
     ) -> PluginResult:
         t0 = time.perf_counter()
         plugin = self.get(plugin_id)
+        if (plugin and (plugin_id == "calibration.tactile_zero" or "tactile" in plugin.manifest.requires_calibration)
+                and not ctx.profile.primary_robot().end_effector.tactile_sensor):
+            return PluginResult(ok=False, summary="当前夹爪无触觉功能", error="tactile_not_supported")
         if plugin is None:
             log_hub_event(
                 "plugin",
@@ -273,6 +301,10 @@ class PluginRegistry:
                 log_fn=ctx.log_fn,
                 persist_profile_fn=ctx.persist_profile_fn,
                 vision_config_store=ctx.vision_config_store,
+                skill_config_store=ctx.skill_config_store,
+                sorting_config_store=ctx.sorting_config_store,
+                eskf_session=ctx.eskf_session,
+                handover_release_event=ctx.handover_release_event,
             )
 
         # Systemic real-hardware motor-enable & safety-latch guard for L2/L3 motion plugins

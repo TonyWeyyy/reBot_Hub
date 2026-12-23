@@ -12,4 +12,3 @@ nodes:
     plugin: "teach.drag_session"
     params:
       action: "open"
-    next: ""

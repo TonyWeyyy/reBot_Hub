@@ -139,6 +139,7 @@ class SynthesizedForcePlan:
     test_lift_m: float = 0.02
     max_escalations: int = 2
     memory_applied: bool = False
+    auto_probe: bool = False
     notes: list[str] = field(default_factory=list)
 
 
@@ -162,7 +163,20 @@ class ForcePolicyMapper:
         memory_match: GraspMemoryEntry | None = None,
     ) -> SynthesizedForcePlan:
         notes: list[str] = []
-        tier = requested_tier if isinstance(requested_tier, ForceTier) else parse_force_tier(requested_tier)
+        raw_req = str(requested_tier.value if isinstance(requested_tier, ForceTier) else (requested_tier or "auto")).strip().lower()
+        is_auto_req = raw_req == "auto"
+        if is_auto_req:
+            if fragility_score >= 5:
+                tier = ForceTier.L1_ULTRA_FRAGILE
+            elif fragility_score == 4:
+                tier = ForceTier.L2_FRAGILE
+            elif fragility_score == 3:
+                tier = ForceTier.L4_STANDARD
+            else:
+                tier = ForceTier.L5_HEAVY
+            notes.append(f"AUTO 刚度自适应探力（安全上限 {tier.value}）")
+        else:
+            tier = requested_tier if isinstance(requested_tier, ForceTier) else parse_force_tier(requested_tier)
         spec = FORCE_TIER_TABLE[tier]
 
         # 1. Hard fragility safety ceiling
@@ -181,8 +195,14 @@ class ForcePolicyMapper:
             target, peak, hold = values["effective"]
             if values["limited"]:
                 notes.append("V13.1 已按 Hub 上限限制压力")
+            if is_auto_req:
+                return SynthesizedForcePlan(
+                    tier, target, peak, hold, values["kp"], values["torque"],
+                    enable_micro_test_lift=True, test_lift_m=0.02, max_escalations=3,
+                    auto_probe=True, notes=notes,
+                )
             return SynthesizedForcePlan(tier, target, peak, hold, values["kp"], values["torque"],
-                                        False, max_escalations=0, notes=notes)
+                                        False, max_escalations=0, auto_probe=False, notes=notes)
 
         # 2. Bounded +1 anti-ratchet memory bias (skipped when operator explicitly overrode force)
         memory_applied = False

@@ -12,15 +12,17 @@ from rebot_contracts import ControlMode, RTCommandPacket, v13
 
 
 class TwinHold:
-    # Leave two 50 Hz ticks for scheduling/transport within the operator watchdog.
-    TIMEOUT = .16
+    # Leave comfortable scheduling/transport headroom while keeping tight deadman safety.
+    TIMEOUT = .35
+    ZERO_DRIFT_TOL = .015
 
     def __init__(self, service):
         self.s = service
         self.token = ""
         self.seq = -1
+        self.pulse_seq = -1
         self.last_input = self.deadline = 0.
-        self.live = self.editing = False
+        self.live = self.run_to_target = self.editing = False
         self.path = []
         self.checked = False
         self.checker = None
@@ -70,6 +72,8 @@ class TwinHold:
         s = self.s
         s._armed = False
         self.deadline = 0.
+        self.run_to_target = False
+        self.live = False
         s._arm_reason = reason
         s._pivot_auto_running = False
         s._pivot_state = "IDLE"
@@ -84,6 +88,7 @@ class TwinHold:
         if forget:
             self.token = ""
             self.seq = -1
+            self.pulse_seq = -1
 
     def _load_checker(self):
         if self.checker is None:
@@ -98,14 +103,17 @@ class TwinHold:
         cfg = s.profile.primary_robot().safety_shield
         if s._dyn is None or not np.isfinite([start, target]).all():
             raise ValueError("运动学模型或目标无效")
-        if np.any(target < s._q_min) or np.any(target > s._q_max):
+        # Tolerate small zero-stop encoder negative/positive drift (<= 0.015 rad) at the resting start pose.
+        eff_min = np.minimum(s._q_min, np.maximum(s._q_min - self.ZERO_DRIFT_TOL, np.minimum(start, s._q_min) - 1e-4))
+        eff_max = np.maximum(s._q_max, np.minimum(s._q_max + self.ZERO_DRIFT_TOL, np.maximum(start, s._q_max) + 1e-4))
+        if np.any(target < eff_min) or np.any(target > eff_max):
             raise ValueError("关节目标超限")
         if s._mode == "IK_3D" and not 0 <= s._ik_residual_mm <= 10:
             raise ValueError("IK 位置残差超过 10 mm")
         if s._mode == "TCP_PIVOT" and not (0 <= s._pivot_pos_err_mm <= 10 and 0 <= s._pivot_rot_err_deg <= 5):
             raise ValueError("定点姿态超差")
         with self._checker_lock:
-            check_fn = getattr(self.checker, "path_collision_free", self.checker.self_collision_free)
+            check_fn = getattr(self.checker, "path_collision_free", None) or self.checker.self_collision_free
             if not check_fn(start, target):
                 raise ValueError("自碰撞 " + self.checker.last_collision)
         n = max(1, math.ceil(np.max(np.abs(target-start)) / .02))
@@ -134,28 +142,39 @@ class TwinHold:
             self.halt("SESSION_EXPIRED", forget=True)
         if action == "sync" and not self.token:
             self.seq = -1
+            self.pulse_seq = -1
         elif not self.token or not secrets.compare_digest(self.token, token):
             raise ValueError("请同步真机，控制权仅限一个窗口")
+        age = time.time() - sent_ms / 1000.
+        if action == "pulse":
+            if not s._armed:
+                raise ValueError("当前未执行")
+            if seq <= self.pulse_seq:
+                self.halt("DUPLICATE_PULSE", forget=True)
+                raise ValueError("已忽略重复或乱序心跳")
+            self.pulse_seq = seq
+            if not -.05 <= age <= .30:
+                raise ValueError("心跳已过期，请重新操作")
+            if now >= self.deadline:
+                self.halt("WATCHDOG_TIMEOUT", forget=True)
+                raise ValueError("按住操作已超时，请重新同步")
+            self.last_input = now
+            self.deadline = now + self.TIMEOUT - max(age, 0.)
+            return {}
         if seq <= self.seq:
             raise ValueError("已忽略重复或乱序命令")
         self.seq = seq
         if action in ("release", "leave"):
             self.halt("HOLD", forget=action == "leave")
             return {}
-        age = time.time() - sent_ms / 1000.
-        if not -.025 <= age <= .15:
+        if not -.025 <= age <= .25:
             raise ValueError("命令过期，请重新操作")
         if s._armed and now >= self.deadline:
             self.halt("WATCHDOG_TIMEOUT", forget=True)
             raise ValueError("按住操作已超时，请重新同步")
         self.last_input = now
-        if action == "pulse":
-            if not s._armed:
-                raise ValueError("当前未执行")
-            self.deadline = now + self.TIMEOUT - max(age, 0.)
-            return {}
         st = s.bridge.read_joint_state()
-        q = self.feedback(st, execute=action == "start")
+        q = self.feedback(st, execute=action in ("start", "run"))
         if action == "sync":
             self.halt("SYNCED")
             self._load_checker()
@@ -175,29 +194,31 @@ class TwinHold:
             self.anchor = q
             s._cmd_seq += 1
             return {"session": self.token}
-        if action == "start":
+        if action in ("start", "run"):
+            want_run = action == "run"
             if s._lease_id:
                 raise ValueError("控制权尚未释放")
             if s._armed or s._mode == "MONITOR":
                 raise ValueError("当前模式无法开始")
             if self.anchor is None or np.max(np.abs(q-self.anchor)) > math.radians(8):
                 raise ValueError("起点已变化，请重新同步或预演")
-            if live and (np.max(np.abs(q-s._q_des_rad)) > .01 or abs(st.gripper_deg-s._gripper_des_deg) > .5):
+            if not want_run and live and (np.max(np.abs(q-s._q_des_rad)) > .01 or abs(st.gripper_deg-s._gripper_des_deg) > .5):
                 raise ValueError("实时跟随请先重新同步")
-            if not live and not self.checked:
+            if (want_run or not live) and not self.checked:
                 raise ValueError("请先预演")
+            # Run MuJoCo path collision check BEFORE starting the deadman timer so slow checks cannot consume TIMEOUT.
             self.check_path(q, s._q_des_rad, preview=True)
-            self.live = live
+            now_after = time.monotonic()
+            self.live = (not want_run) and live
+            self.run_to_target = want_run
             self.sent = q.copy()
             self.vel[:] = 0.
             self._initial_sent_mono = 0.
             self.grip = float(st.gripper_deg)
-            self.deadline = now + self.TIMEOUT - max(age, 0.)
-            self.last_tick = now
-            if time.monotonic() >= self.deadline:
-                raise ValueError("预检超时，请重新确认")
+            self.deadline = now_after + self.TIMEOUT
+            self.last_tick = now_after
             s._armed = True
-            s._arm_reason = "LIVE" if live else "EXECUTING"
+            s._arm_reason = "LIVE" if self.live else ("RUNNING" if want_run else "EXECUTING")
             return {}
         if s._armed and (not self.live or action == "home"):
             raise ValueError("执行期间请先松开")
@@ -308,3 +329,10 @@ class TwinHold:
             self._initial_sent_mono = time.monotonic()
         else:
             self._initial_sent_mono = 0.
+            if (
+                self.run_to_target
+                and np.max(np.abs(self.sent - s._q_des_rad)) <= 0.003
+                and abs(self.grip - s._gripper_des_deg) <= 0.8
+                and np.max(np.abs(q - s._q_des_rad)) <= 0.025
+            ):
+                self.halt("REACHED", forget=False)

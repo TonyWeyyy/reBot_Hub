@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import gc
 import json
 import math
 import os
@@ -59,6 +60,7 @@ from rebot_contracts import v13, can_link
 from rebot_contracts.can_maintenance import owner_alive
 from .backends import ArmBackend, MockArmBackend, MuJoCoArmBackend, ParallelGripperAdapter, RealB601RSBackend
 from .cbf_qp import CBFQPFilter
+from .dynamic_tracking import DynamicTracker, TrackingAbort, tracking_config
 from .gmo_osc import CartesianImpedanceController, GeneralizedMomentumObserver, OperationalSpaceController
 from .gripper_force import RSGripperForceController
 from .keyboard_safety import EvdevKeyboardSafetyAdapter, SafetyEvent, SafetyInputAdapter
@@ -172,19 +174,19 @@ class ReBotRTDaemon:
         self._wall_fault_details = {}
         self._safety_fault_epoch = time.monotonic_ns()
         self._reset_feedback_window = deque(maxlen=256)
+        self._reset_feedback = None
+        self._secondary_faults: list[str] = []
+        self._feedback_jump_ids: list[int] = []
+        self._feedback_event = {}
+        self._home_status = "idle"
+        self._home_error = ""
+        self._record_command = {}
+        self._dynamic = DynamicTracker()
         self._history = deque(maxlen=300)
         self._record_until = None
         self._motion_fault_recorded = False
         if isinstance(self.backend, RealB601RSBackend):
-            try:
-                manifest = resolve_asset_path(self.robot_cfg.assets.urdf).with_name("threejs_manifest.json")
-                model = json.loads(manifest.read_text())
-                self.right_wall.asset_pair_ok &= (model["assembly_hash"] == self.robot_cfg.assets.compiled_hash
-                    and model["assembly"] == profile.assembly.model_dump(mode="json")
-                    and {"rigid_gripper_official":"standard", "soft_gripper_tpu":"soft_gripper",
-                         "tactile_gripper_v13":"tactile_gripper_v13"}[profile.assembly.end_effector] == self.robot_cfg.urdf_variant)
-            except (OSError, ValueError, KeyError, TypeError):
-                self.right_wall.asset_pair_ok = False
+            self._verify_right_wall_manifest(self.right_wall)
             self.right_wall.check_acceptance(self.robot_cfg)
             status = self.robot_cfg.calibration_status
             if status.gravity_verified_digest != gravity_digest(self.right_wall.signature, self.robot_cfg.mit_v15):
@@ -234,6 +236,12 @@ class ReBotRTDaemon:
         self.tactile_guard.v13_enabled = v13.installed(profile)
         self.tactile_guard.require_verified = profile.assembly.end_effector == "tactile_gripper_v13" and isinstance(self.backend, RealB601RSBackend)
         self._v13_held = ""
+        self._v13_close_inhibited = False
+        self._v13_last_block_reason = ""
+        self._v13_contact_lost_ticks = 0
+        self._v13_relief_seq = -1
+        self._v13_relief_steps = 0
+        self._v13_last_warn_mono = 0.0
         self.gripper_force = RSGripperForceController(
             closed_deg=self.robot_cfg.end_effector.closed_deg,
             open_deg=self.robot_cfg.end_effector.open_deg,
@@ -290,6 +298,7 @@ class ReBotRTDaemon:
         self._home_start_gripper_deg = 0.0
         self._home_target_gripper_deg = 0.0
         self._home_gripper_blocked = False
+        self._pivot_gripper_blocked = False
         self._home_start_t = 0.0
         self._home_duration_s = 3.0
         self._home_settle_since = 0.0
@@ -320,6 +329,12 @@ class ReBotRTDaemon:
         self._pivot_perf_tau_max_nm = 0.0
         self._pivot_perf_sat_ticks = 0
         self._calib_vel_spike_ticks = 0
+        self._can_stale_ticks = 0
+        self._transient_can_freeze = False
+        self._dynamic_transient_hold_count = 0
+        self._last_can_freeze_log_mono = 0.0
+        self._saved_gc_threshold: tuple[int, int, int] | None = None
+        self._last_idle_gc_mono = time.monotonic()
         self._trim_probe: dict[str, Any] | None = None
         self._trim_probe_last_result: dict[str, Any] = {
             "ok": False,
@@ -378,20 +393,32 @@ class ReBotRTDaemon:
                 self._wall_fault_details = {"reason": source}
             if not self._estop_latched and self.backend.enabled and self._record_until is None:
                 self._record_until = (self._state_seq + 40, source)
+            if self._mode == ControlMode.SAFE_HOMING:
+                self._home_status, self._home_error = "failed", source
+            if self._estop_latched:
+                if source != self._estop_source and source not in self._secondary_faults:
+                    self._secondary_faults.append(source)
+                return self.get_safety_status()
             self._estop_latched = True
             self._estop_source = source
             self._mode = ControlMode.ESTOP_LATCHED
             self._lease = LeaseInfo(robot_id=self.robot_id)
             self._v13_held = ""
+            self._v13_close_inhibited = False
+            self._v13_last_block_reason = ""
+            self._v13_contact_lost_ticks = 0
+            self._v13_relief_seq = -1
+            self._v13_relief_steps = 0
+            self.tactile_guard.reset_v13_contact_state()
             self._gripper_direct_target_deg = None
             if not self._bus_released:
                 try:
                     fb = self.backend.read_feedback()
                 except Exception:
                     fb = None
-                if fb is not None and np.isfinite(fb.q_act).all():
+                if fb is not None and fb.can_ok and np.isfinite(fb.q_act).all():
                     self._q_cmd = fb.q_act.copy()
-                if fb is not None and math.isfinite(fb.gripper_deg):
+                if fb is not None and fb.can_ok and math.isfinite(fb.gripper_deg):
                     self._gripper_cmd_deg = float(fb.gripper_deg)
             self._dq_prev_send[:] = 0.0
             self._ft_runaway_accum_s = 0.0
@@ -428,36 +455,79 @@ class ReBotRTDaemon:
             "estop_latched",
             level="WARNING",
             summary=f"E-Stop latched (source={source}, mode=ESTOP_LATCHED)",
-            data={"source": source, "robot_id": self.robot_id},
+            data={
+                "source": source,
+                "robot_id": self.robot_id,
+                "fault_details": dict(self._wall_fault_details),
+            },
         )
         return self.get_safety_status()
 
+    def _reset_blockers(self, fb, checks=None):
+        if not (self._estop_latched or self.supervisor.latched):
+            return []
+        real = isinstance(self.backend, RealB601RSBackend)
+        if not real and not self._estop_source.startswith("right_wall"):
+            return []
+        reasons = []
+
+        def require(label, ok, message):
+            if checks is not None:
+                checks[label] = bool(ok)
+            if not ok:
+                reasons.append(message)
+
+        require("CAN 总线可用", not (self._bus_released or self._can_error),
+                "请先恢复总线，核实位置后手动复位")
+        fresh = fb is not None and fb.can_ok and (not real or self.backend.can_feedback_fresh)
+        require("七轴反馈有效", fresh, "七轴反馈不完整或已过期")
+        if real:
+            if self._feedback_jump_ids:
+                require("跳变后独立位置复核", fresh and not self.backend.enabled,
+                        f"关节反馈跳变 {self._feedback_jump_ids}，须现场核实姿态并在可靠支撑下确认阻尼失能，重新读取七轴位置")
+            window = self._reset_feedback_window
+            age = .05 if self.backend.enabled else 1.
+            stable = (fresh and len(window) >= 2 and window[-1][0] - window[0][0] >= .20
+                      and 0 <= time.monotonic() - window[-1][0] <= age
+                      and np.max(np.abs(np.r_[fb.q_act, np.deg2rad(fb.gripper_deg)] - window[0][1])) <= .005)
+            require("位置连续稳定 200 ms", stable, "请等待七轴反馈和位置连续稳定至少 200 ms 后手动复位")
+        still = (fresh and np.isfinite(fb.gripper_deg) and np.isfinite(fb.tau_act).all()
+                 and self._is_motionless(fb))
+        require("机械臂静止", still, "请确认整机已静止且七轴反馈正常")
+        safe = False
+        if still:
+            try:
+                safe = self.right_wall.predict(fb.q_act, self._wall_dq_for_predict(fb), fb.q_act,
+                                               np.zeros(6), .005)[2] > self.right_wall.margin
+            except (ValueError, FloatingPointError):
+                pass
+        require("右墙制动余量", safe, "请确认整机已回到安全区内，右墙制动距离不足" if still else "等待静止后复核右墙制动余量")
+        return reasons
+
     def clear_estop(self) -> SafetyStatus:
-        with self._state_lock:
-            fb = None
-            if isinstance(self.backend, RealB601RSBackend) and not (self._estop_latched or self.supervisor.latched):
+        with self._model_lock, self._state_lock:
+            real = isinstance(self.backend, RealB601RSBackend)
+            if real and not (self._estop_latched or self.supervisor.latched):
                 return self.get_safety_status()
-            if (self._estop_latched or self.supervisor.latched) and (isinstance(self.backend, RealB601RSBackend)
-                                        or self._estop_source.startswith("right_wall")):
-                if self._bus_released or self._can_error:
-                    raise RuntimeError("请先恢复总线，核实位置后手动复位")
-                fb = self.backend.read_feedback()
-                if isinstance(self.backend, RealB601RSBackend):
-                    window = self._reset_feedback_window
-                    now = time.monotonic()
-                    max_age = .05 if self.backend.enabled else 1.0
-                    if (len(window) < 2 or window[-1][0] - window[0][0] < .20
-                            or not 0 <= now - window[-1][0] <= max_age
-                            or float(np.max(np.abs(np.r_[fb.q_act, np.deg2rad(fb.gripper_deg)] - window[0][1]))) > .005):
-                        raise RuntimeError("请等待七轴反馈和位置连续稳定至少 200 ms 后手动复位")
-                if (not fb.can_ok or (isinstance(self.backend, RealB601RSBackend) and not self.backend.can_feedback_fresh) or (not self.backend.enabled and
-                        not getattr(self.backend, "can_feedback_fresh", True)) or
-                        not np.isfinite(fb.gripper_deg) or not np.isfinite(fb.tau_act).all() or
-                        not self._is_motionless(fb) or
-                        ((isinstance(self.backend, RealB601RSBackend) or self._guarded or self._estop_source.startswith("right_wall")) and
-                         self.right_wall.predict(fb.q_act, self._wall_dq_for_predict(fb), fb.q_act, np.zeros(6), .005)[2]
-                         <= self.right_wall.margin)):
-                    raise RuntimeError("请确认整机已回到安全区内、静止且七轴反馈正常后手动复位")
+            fb = self.backend.read_feedback() if not self._bus_released else None
+            blockers = self._reset_blockers(fb)
+            if blockers:
+                raise RuntimeError("；".join(blockers))
+            self._secondary_faults.clear()
+            self._feedback_jump_ids.clear()
+            self._feedback_event = {}
+            self._reset_feedback_window.clear()
+            self._lease = LeaseInfo(robot_id=self.robot_id)
+            self._dynamic = DynamicTracker()
+            self._last_cmd_hb_seq = -1
+            self._home_status, self._home_error = "idle", ""
+            self._home_segments.clear()
+            self._home_settle_since = 0.
+            self._gripper_direct_target_deg = None
+            self.gripper_force.release()
+            self._ddq_des_filt.fill(0.)
+            self._dq_lpf.fill(0.)
+            self._q_hist.clear()
             if self._estop_latched or self.supervisor.latched:
                 self._safety_fault_epoch = time.monotonic_ns()
             self._estop_latched = False
@@ -466,6 +536,12 @@ class ReBotRTDaemon:
             self._estop_source = ""
             self._wall_fault_details = {}
             self._v13_held = ""
+            self._v13_close_inhibited = False
+            self._v13_last_block_reason = ""
+            self._v13_contact_lost_ticks = 0
+            self._v13_relief_seq = -1
+            self._v13_relief_steps = 0
+            self.tactile_guard.reset_v13_contact_state()
             self._watchdog_tripped = False
             self._can_fault_homing_triggered = False
             self._m6_logged_latched = False
@@ -476,6 +552,8 @@ class ReBotRTDaemon:
             self._imp_fast_runaway_accum_s = 0.0
             self._imp_last_guard_reason = ""
             self._calib_vel_spike_ticks = 0
+            self._can_stale_ticks = 0
+            self._transient_can_freeze = False
             self.can_monitor.consecutive = 0
             self.supervisor.clear_fault()
             self.gmo.reset()
@@ -598,12 +676,12 @@ class ReBotRTDaemon:
                 raise RuntimeError("Cannot enable while E-Stop is latched; clear_estop first")
             if self._bus_released or self._can_error:
                 raise RuntimeError("CAN 总线未就绪或正在维护，请先在电机页检查连接")
+            if self.supervisor.latched or self._feedback_jump_ids:
+                raise RuntimeError("M6 或关节位置异常未解除，请核实现场后手动复位")
             if isinstance(self.backend, RealB601RSBackend) and self.backend.enabled:
                 return self.get_safety_status()
             if not self.backend.bus_connected:
                 self.backend.reacquire_bus()
-            if self.supervisor.latched:
-                raise RuntimeError("M6 保护未解除")
             if isinstance(self.backend, RealB601RSBackend):
                 self.backend.right_wall = self.right_wall
             self._set_scope(MotionSafetyScope.NORMAL)
@@ -628,6 +706,7 @@ class ReBotRTDaemon:
             if isinstance(self.backend, RealB601RSBackend) and (not fb.can_ok or not self.backend.can_feedback_fresh):
                 self.trigger_estop("使能时七轴反馈异常或过期")
                 raise RuntimeError("使能时七轴反馈异常，已触发急停")
+            self._home_status, self._home_error = "idle", ""
             self._q_cmd = fb.q_act.copy()
             self._dq_prev_send[:] = 0.0
             self._dq_lpf[:] = 0.0
@@ -635,6 +714,12 @@ class ReBotRTDaemon:
             self._gripper_direct_target_deg = None
             self._gripper_cmd_deg = fb.gripper_deg
             self._v13_held = ""
+            self._v13_close_inhibited = False
+            self._v13_last_block_reason = ""
+            self._v13_contact_lost_ticks = 0
+            self._v13_relief_seq = -1
+            self._v13_relief_steps = 0
+            self.tactile_guard.reset_v13_contact_state()
             self._osc_q_null_ref = fb.q_act.copy()
             self._can_fault_homing_triggered = False
             self._ft_runaway_accum_s = 0.0
@@ -644,6 +729,8 @@ class ReBotRTDaemon:
             self._imp_fast_runaway_accum_s = 0.0
             self._imp_last_guard_reason = ""
             self._calib_vel_spike_ticks = 0
+            self._can_stale_ticks = 0
+            self._transient_can_freeze = False
             self.can_monitor.consecutive = 0
             self.dyn.reset_gravity_ramp()
             self.gmo.reset()
@@ -668,6 +755,12 @@ class ReBotRTDaemon:
             if not self.backend.enabled:
                 self._mode = ControlMode.STANDBY_ZERO
                 self._v13_held = ""
+                self._v13_close_inhibited = False
+                self._v13_last_block_reason = ""
+                self._v13_contact_lost_ticks = 0
+                self._v13_relief_seq = -1
+                self._v13_relief_steps = 0
+                self.tactile_guard.reset_v13_contact_state()
                 self._calibration_home_inhibit = False
                 self._set_scope(MotionSafetyScope.NORMAL)
                 return self.get_safety_status()
@@ -677,7 +770,7 @@ class ReBotRTDaemon:
             except Exception:
                 fb = None
             elevated = (
-                fb is None
+                fb is None or not fb.can_ok or bool(self._feedback_jump_ids)
                 or not np.isfinite(fb.q_act).all()
                 or float(np.max(np.abs(fb.q_act))) > 0.12
             )
@@ -695,18 +788,19 @@ class ReBotRTDaemon:
                         "无法自动安全归零；请先人工可靠托住机械臂，再确认执行防摔阻尼失能"
                     )
                 do_direct_disable = True
-            else:
-                try:
-                    return self.request_safe_home(
-                        disable_on_done=True,
-                        max_vel_rad_s=0.30 if gravity_stale else 0.40,
-                    )
-                except RuntimeError as exc:
-                    if not confirm_viscous_disable:
-                        raise RuntimeError(
-                            f"viscous_disable_confirm_required: {exc}；请先人工可靠托住机械臂，再确认执行防摔阻尼失能"
-                        ) from exc
-                    do_direct_disable = True
+        if not do_direct_disable:
+            try:
+                return self.request_safe_home(
+                    disable_on_done=True,
+                    max_vel_rad_s=0.30 if gravity_stale else 0.40,
+                )
+            except RuntimeError as exc:
+                if not confirm_viscous_disable:
+                    raise RuntimeError(
+                        f"viscous_disable_confirm_required: {exc}；请先人工可靠托住机械臂，再确认执行防摔阻尼失能"
+                    ) from exc
+                do_direct_disable = True
+        with self._state_lock:
             if do_direct_disable:
                 self._lease = LeaseInfo(robot_id=self.robot_id)
                 self._v13_held = ""
@@ -729,8 +823,15 @@ class ReBotRTDaemon:
             # Run 500ms drop-proof viscous braking outside _state_lock so evdev E-Stop is never blocked.
             self.backend.disable(force=False)
             with self._state_lock:
+                self._reset_feedback_window.clear()
                 self._mode = ControlMode.STANDBY_ZERO
                 self._v13_held = ""
+                self._v13_close_inhibited = False
+                self._v13_last_block_reason = ""
+                self._v13_contact_lost_ticks = 0
+                self._v13_relief_seq = -1
+                self._v13_relief_steps = 0
+                self.tactile_guard.reset_v13_contact_state()
                 self._calibration_home_inhibit = False
                 self._set_scope(MotionSafetyScope.NORMAL)
             log_hub_event(
@@ -745,7 +846,15 @@ class ReBotRTDaemon:
         """Plan direct or multi-segment retreat waypoints from q_start back to zero respecting RightWall."""
         q0 = np.asarray(q_start, dtype=np.float64).reshape(6)
         q_zero = np.zeros(6, dtype=np.float64)
-        if not check_wall or self.right_wall.segment_safe(q0, q_zero):
+        def feasible(a, b):
+            if not self.right_wall.segment_safe(a, b):
+                return False
+            if not isinstance(self.backend, RealB601RSBackend):
+                return True
+            # Check a low-speed retreat before committing to the route.
+            return self._home_leg_ok(a, b, .05)
+
+        if not check_wall or feasible(q0, q_zero):
             return [q_zero]
         q_min = np.asarray(self.shield.q_min, dtype=np.float64)
         q_max = np.asarray(self.shield.q_max, dtype=np.float64)
@@ -759,26 +868,49 @@ class ReBotRTDaemon:
         )
         q_left_tuck = np.clip(np.array([0.35, 0.45, 0.55, 0.10, 0.0, 0.0], dtype=np.float64), q_min, q_max)
         for v in (q_j1_zero, q_center, q_tuck, q_left_tuck):
-            if self.right_wall.segment_safe(q0, v) and self.right_wall.segment_safe(v, q_zero):
+            if feasible(q0, v) and feasible(v, q_zero):
                 return [v, q_zero]
         for v1, v2 in ((q_j1_left, q_center), (q_j1_left, q_tuck), (q_j1_zero, q_center)):
             if (
-                self.right_wall.segment_safe(q0, v1)
-                and self.right_wall.segment_safe(v1, v2)
-                and self.right_wall.segment_safe(v2, q_zero)
+                feasible(q0, v1)
+                and feasible(v1, v2)
+                and feasible(v2, q_zero)
             ):
                 return [v1, v2, q_zero]
         return None
 
-    def request_safe_home(self, disable_on_done: bool = True, max_vel_rad_s: float = 0.40) -> SafetyStatus:
+    def _home_leg_ok(self, a, b, speed):
+        preview = self.right_wall.preview_calibration_segment(a, b, speed)
+        return preview["ok"] and preview["predicted_clearance_m"] > self.right_wall.margin + .035
+
+    def request_safe_home(self, disable_on_done: bool = True, max_vel_rad_s: float = .40) -> SafetyStatus:
+        try:
+            return self._start_safe_home(disable_on_done, max_vel_rad_s)
+        except (ValueError, RuntimeError) as exc:
+            with self._state_lock:
+                if self._mode != ControlMode.SAFE_HOMING:
+                    self._home_status, self._home_error = "failed", str(exc)
+            raise RuntimeError(str(exc)) from exc
+
+    def _start_safe_home(self, disable_on_done: bool = True, max_vel_rad_s: float = 0.40) -> SafetyStatus:
         with self._state_lock:
+            if self._estop_latched or self._estop_event.is_set() or self.supervisor.latched:
+                raise RuntimeError("保护已锁存，禁止自动归位，请先排查现场与反馈并手动复位急停")
             self._v13_held = ""
+            self._v13_close_inhibited = False
+            self._v13_last_block_reason = ""
+            self._v13_contact_lost_ticks = 0
+            self._v13_relief_seq = -1
+            self._v13_relief_steps = 0
+            self.tactile_guard.reset_v13_contact_state()
             if not self.backend.enabled:
                 self._mode = ControlMode.STANDBY_ZERO
+                self._home_status, self._home_error = "idle", ""
                 self._calibration_home_inhibit = False
                 self._set_scope(MotionSafetyScope.NORMAL)
-            elif self._estop_latched:
-                raise RuntimeError("Cannot safe-home while E-Stop is latched; clear_estop first")
+                if isinstance(self.backend, RealB601RSBackend):
+                    raise RuntimeError("机械臂未使能，归位未启动")
+                return self.get_safety_status()
             else:
                 fb = self.backend.read_feedback()
                 is_real = isinstance(self.backend, RealB601RSBackend)
@@ -789,71 +921,96 @@ class ReBotRTDaemon:
                     raise RuntimeError("homing:右侧边界未完成现场验收，禁止自动归位")
                 if self.supervisor.latched:
                     raise RuntimeError("right_wall_or_m6:M6 保护未解除，禁止自动归位")
-                check_wall = bool(self._guarded or (is_real and self.right_wall.accepted))
-                waypoints = self._plan_safe_home_waypoints(fb.q_act, check_wall)
-                if waypoints is None:
-                    raise RuntimeError(
-                        "right_wall_or_m6:归位路径未通过右侧边界检查，禁止自动归位（请先人工托举后阻尼失能，或低速向左侧点动撤离）"
-                    )
-                self._home_start_q = fb.q_act.copy()
-                self._home_start_gripper_deg = float(fb.gripper_deg)
-                self._home_gripper_blocked = False
-                self._home_target_gripper_deg = (
-                    self.ee_adapter.clamp_command(float(self.robot_cfg.end_effector.closed_deg))
-                    if self.tactile_guard.require_verified
-                    else 0.0
-                )
-                self._q_cmd = fb.q_act.copy()
-                self._gripper_cmd_deg = self._home_start_gripper_deg
-                vel = max(0.10, min(0.30 if gravity_stale else 0.50, float(max_vel_rad_s)))
-                # Restore nominal MIT gains so homing never runs on floppy calibration low-Kp.
-                self.gain_sched.set_targets(self._nominal_kp, self._nominal_kd_near, self._nominal_kd_far)
-                # Build smooth multi-segment trajectory (cover arm J1..J6 and gripper J7 -> 0.0 deg)
-                segments: list[tuple[np.ndarray, np.ndarray, float]] = []
-                q_prev_seg = fb.q_act.copy()
-                for q_next in waypoints:
-                    seg_disp = float(np.max(np.abs(q_next - q_prev_seg)))
-                    seg_dur = (max(0.35, 1.5 * seg_disp / vel) if seg_disp > 0.02 else 0.15)
-                    segments.append((q_prev_seg, q_next.copy(), seg_dur))
-                    q_prev_seg = q_next.copy()
-                self._home_segments = segments
-                self._home_seg_idx = 0
-                grip_disp_deg = abs(self._home_start_gripper_deg - self._home_target_gripper_deg)
-                grip_dur = (1.5 * grip_disp_deg / 140.0) if grip_disp_deg > 2.0 else 0.0
-                arm_total_dur = sum(d for _, _, d in segments)
-                self._home_duration_s = (
-                    max(0.6, arm_total_dur, grip_dur)
-                    if (any(float(np.max(np.abs(q2 - q1))) > 0.02 for q1, q2, _ in segments) or grip_disp_deg > 2.0)
-                    else 0.15
-                )
-                self._home_start_t = time.monotonic()
-                self._home_seg_start_t = self._home_start_t
-                self._home_settle_since = 0.0
-                self._home_disable_on_done = bool(disable_on_done)
-                self._calibration_home_inhibit = False
-                if self._trim_probe is not None:
-                    self._trim_probe = None
-                    self._trim_probe_last_result = {
-                        "ok": False,
-                        "active": False,
-                        "done": True,
-                        "aborted": True,
-                        "reason": "safe_home_requested",
-                    }
-                if self._wall_brake_probe is not None:
-                    self._wall_brake_probe = None
-                    self._wall_brake_probe_last_result = {
-                        "ok": False,
-                        "active": False,
-                        "done": True,
-                        "aborted": True,
-                        "reason": "safe_home_requested",
-                        "phase": "aborted",
-                    }
-                self._lease = LeaseInfo(robot_id=self.robot_id)
-                self.tcp_pivot.reset()
-                self.gripper_force.release()
-                self._mode = ControlMode.SAFE_HOMING
+                check_wall = self._guarded or is_real
+                if is_real and (not self._is_motionless(fb) or self._feedback_jump_ids):
+                    raise RuntimeError("归位前须确认七轴位置可信且机械臂静止")
+                epoch = self._safety_fault_epoch
+                planning_lease = self._lease.lease_id
+                start = fb.q_act.copy()
+                self._home_status, self._home_error = "planning", ""
+
+        # Do not stall the real-time loop during waypoint search.
+        vel = max(.05, min(.30 if gravity_stale else .50, float(max_vel_rad_s)))
+        waypoints = self._plan_safe_home_waypoints(start, check_wall)
+        if waypoints is None:
+            raise RuntimeError("right_wall_or_m6:归位路径没有足够的右墙制动余量，禁止自动归位")
+        if is_real and check_wall:
+            legs = list(zip([start] + waypoints[:-1], waypoints))
+            vel = next((v for v in (vel, .30, .20, .14, .10, .07, .05)
+                        if v <= vel and all(self._home_leg_ok(a, b, v) for a, b in legs)), 0.)
+            if not vel:
+                raise RuntimeError("归位制动预测未通过，禁止自动归位")
+        with self._state_lock:
+            if (self._safety_fault_epoch != epoch or self._estop_latched or self._estop_event.is_set()
+                    or (self._lease.lease_id and self._lease.lease_id != planning_lease)
+                    or self.supervisor.latched or not self.backend.enabled):
+                raise RuntimeError("归位预检期间保护状态已变化")
+            if is_real:
+                fb = self.backend.read_feedback()
+                if (not fb.can_ok or not self._is_motionless(fb) or self._feedback_jump_ids
+                        or np.max(np.abs(fb.q_act - start)) > .005):
+                    raise RuntimeError("归位起点变化或反馈不可信，需重新检查")
+                if self.right_wall.accepted:
+                    self._set_scope(MotionSafetyScope.CALIBRATION)
+            self._home_start_q = fb.q_act.copy()
+            self._home_start_gripper_deg = float(fb.gripper_deg)
+            self._home_gripper_blocked = False
+            self._home_target_gripper_deg = (
+                self.ee_adapter.clamp_command(float(self.robot_cfg.end_effector.closed_deg))
+                if self.tactile_guard.require_verified
+                else 0.0
+            )
+            self._q_cmd = fb.q_act.copy()
+            self._gripper_cmd_deg = self._home_start_gripper_deg
+            # Restore nominal MIT gains so homing never runs on floppy calibration low-Kp.
+            self.gain_sched.set_targets(self._nominal_kp, self._nominal_kd_near, self._nominal_kd_far)
+            # Build smooth multi-segment trajectory (cover arm J1..J6 and gripper J7 -> 0.0 deg)
+            segments: list[tuple[np.ndarray, np.ndarray, float]] = []
+            q_prev_seg = fb.q_act.copy()
+            for q_next in waypoints:
+                seg_disp = float(np.max(np.abs(q_next - q_prev_seg)))
+                seg_dur = max(.35 if seg_disp > .02 else .15, 1.5 * seg_disp / vel)
+                segments.append((q_prev_seg, q_next.copy(), seg_dur))
+                q_prev_seg = q_next.copy()
+            self._home_segments = segments
+            self._home_seg_idx = 0
+            grip_disp_deg = abs(self._home_start_gripper_deg - self._home_target_gripper_deg)
+            grip_dur = (1.5 * grip_disp_deg / 140.0) if grip_disp_deg > 2.0 else 0.0
+            arm_total_dur = sum(d for _, _, d in segments)
+            self._home_duration_s = (
+                max(0.6, arm_total_dur, grip_dur)
+                if (any(float(np.max(np.abs(q2 - q1))) > 0.02 for q1, q2, _ in segments) or grip_disp_deg > 2.0)
+                else 0.15
+            )
+            self._home_start_t = time.monotonic()
+            self._home_seg_start_t = self._home_start_t
+            self._home_settle_since = 0.0
+            self._home_disable_on_done = bool(disable_on_done)
+            self._calibration_home_inhibit = False
+            if self._trim_probe is not None:
+                self._trim_probe = None
+                self._trim_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": "safe_home_requested",
+                }
+            if self._wall_brake_probe is not None:
+                self._wall_brake_probe = None
+                self._wall_brake_probe_last_result = {
+                    "ok": False,
+                    "active": False,
+                    "done": True,
+                    "aborted": True,
+                    "reason": "safe_home_requested",
+                    "phase": "aborted",
+                }
+            self._lease = LeaseInfo(robot_id=self.robot_id)
+            self.tcp_pivot.reset()
+            self.gripper_force.release()
+            self._home_status, self._home_error = "running", ""
+            self._mode = ControlMode.SAFE_HOMING
         log_hub_event(
             "rt_daemon",
             "safe_home_requested",
@@ -980,6 +1137,18 @@ class ReBotRTDaemon:
             ):
                 req_scope = MotionSafetyScope.CALIBRATION
             self._begin_scope(req_scope)
+            self._home_status, self._home_error = "idle", ""
+            if holder == "dynamic_sdp_sysid":
+                self._dynamic = DynamicTracker()
+                self._dynamic_transient_hold_count = 0
+                self._ddq_des_filt[:] = 0.
+            if holder == "grasp_pick_close":
+                self._v13_held = ""
+                self._v13_close_inhibited = False
+                self._v13_last_block_reason = ""
+                self._v13_contact_lost_ticks = 0
+                self._v13_relief_steps = 0
+                self.tactile_guard.reset_v13_contact_state()
             if mode != ControlMode.FREE_TEACH:
                 self._gripper_direct_target_deg = None
             if mode == ControlMode.TELEOP_STREAM:
@@ -1051,6 +1220,7 @@ class ReBotRTDaemon:
                 self._ddq_des_filt[:] = 0.0
                 self._dq_prev_send[:] = 0.0
                 self._pivot_last_guard_reason = ""
+                self._pivot_gripper_blocked = False
                 self._reset_pivot_perf_peaks()
             if mode == ControlMode.GMO_OSC:
                 fb = self.backend.read_feedback()
@@ -1079,9 +1249,11 @@ class ReBotRTDaemon:
                 self._imp_runaway_accum_s = 0.0
                 self._imp_fast_runaway_accum_s = 0.0
                 self._calib_vel_spike_ticks = 0
+                self._dynamic_transient_hold_count = 0
                 self.cart_imp.reset()
                 self._reset_imp_perf_peaks()
                 self.tcp_pivot.reset()
+                self._pivot_gripper_blocked = False
                 self._reset_pivot_perf_peaks()
                 if self.backend.enabled and not self._estop_latched:
                     self._mode = ControlMode.HOLD_GRAVITY
@@ -1100,6 +1272,7 @@ class ReBotRTDaemon:
         with self._state_lock:
             cfg = self.robot_cfg.mit_v15.model_dump(mode="json")
             return {"ok": True, "gravity": {k: cfg[k] for k in GRAVITY_RUNTIME_FIELDS},
+                    "dynamic_tracking": tracking_config(self.robot_cfg),
                     "gravity_stale": self.robot_cfg.calibration_status.gravity_stale,
                     "gravity_verified_digest": self.robot_cfg.calibration_status.gravity_verified_digest,
                     "kp": self.gain_sched.kp_target.tolist(), "kd_near": self.gain_sched.kd_near.tolist(),
@@ -1126,11 +1299,11 @@ class ReBotRTDaemon:
             return {"ok": False, "error": "invalid_q_target"}
         sgn = 1 if int(direction) >= 0 else -1
         kp_arr = np.asarray(
-            kp_probe if kp_probe is not None else [50.0, 70.0, 70.0, 25.0, 25.0, 18.0],
+            kp_probe if kp_probe is not None else [45.0, 55.0, 55.0, 22.0, 20.0, 15.0],
             dtype=np.float64,
         ).reshape(-1)
         kd_arr = np.asarray(
-            kd_probe if kd_probe is not None else [4.5, 6.0, 6.0, 2.2, 2.0, 1.5],
+            kd_probe if kd_probe is not None else [4.5, 5.5, 5.5, 2.0, 1.8, 1.4],
             dtype=np.float64,
         ).reshape(-1)
         if kp_arr.size != 6 or kd_arr.size != 6 or not (np.all(np.isfinite(kp_arr)) and np.all(np.isfinite(kd_arr))):
@@ -1170,13 +1343,25 @@ class ReBotRTDaemon:
             q_start = fb.q_act.copy()
             q_end = qt.copy()
             q_end[1:5] = np.clip(qt[1:5] + sgn * overshoot, q_min[1:5] + 0.05, q_max[1:5] - 0.05)
+            span_j25 = float(np.max(np.abs(qt[1:5] - q_start[1:5])))
+            base_creep = float(np.clip(creep_speed_rad_s, 0.015, 0.14))
+            eff_creep = (
+                max(0.015, min(base_creep, max(span_j25, 0.010) / 1.10))
+                if span_j25 < 0.035
+                else base_creep
+            )
+            eff_cap_win = (
+                min(max(cap_win, 0.006), max(0.006, 0.45 * span_j25))
+                if span_j25 >= 0.012
+                else 0.008
+            )
             prev_scope = self._motion_scope
             self._begin_scope(MotionSafetyScope.CALIBRATION)
             if not self.right_wall.segment_safe(q_start, q_end):
                 self._set_scope(prev_scope)
                 return {"ok": False, "error": "right_wall:trim_probe"}
             if isinstance(self.backend, RealB601RSBackend):
-                preview = self.right_wall.preview_calibration_segment(q_start, q_end, float(np.clip(creep_speed_rad_s, .02, .14)))
+                preview = self.right_wall.preview_calibration_segment(q_start, q_end, eff_creep)
                 if not preview["ok"]:
                     self._set_scope(prev_scope)
                     return {"ok": False, "error": "right_wall_stop", "stop_preview": preview}
@@ -1196,15 +1381,16 @@ class ReBotRTDaemon:
                 "total_span": total_span,
                 "u": 0.0,
                 "direction": sgn,
-                "creep_speed": float(np.clip(creep_speed_rad_s, 0.02, 0.14)),
-                "pre_trim_s": 0.25,
+                "creep_speed": eff_creep,
+                "pre_trim_s": 0.65,
                 "settle_timeout_s": float(np.clip(settle_timeout_s, 0.20, 2.50)),
                 "capture_s": float(np.clip(capture_s, 0.08, 1.00)),
                 "capture_window_rad": cap_win,
+                "eff_capture_window_rad": eff_cap_win,
                 "max_dev_rad": float(np.clip(max_dev_rad, 0.04, 0.14)),
                 "kp_probe": kp_safe,
                 "kd_probe": kd_safe,
-                "ki": np.array([0.0, 200.0, 200.0, 90.0, 80.0, 0.0], dtype=np.float64),
+                "ki": np.array([0.0, 300.0, 300.0, 140.0, 120.0, 0.0], dtype=np.float64),
                 "tau_int": np.zeros(6, dtype=np.float64),
                 "tau_int_cap": np.array([0.0, 2.5, 2.5, 1.0, 0.8, 0.0], dtype=np.float64),
                 "phase": "pre_trim",
@@ -1523,6 +1709,8 @@ class ReBotRTDaemon:
         force_tier: str | None = None,
     ) -> dict[str, Any]:
         with self._state_lock:
+            if enabled and not self.tactile_guard.v13_enabled:
+                return {"ok": False, "enabled": False, "error": "no_tactile_sensor"}
             if enabled is not None:
                 if self.tactile_guard.require_verified and enabled:
                     frame = self.shm_tactile.read() if self.shm_tactile else None
@@ -1535,6 +1723,24 @@ class ReBotRTDaemon:
                 "ok": True,
                 "enabled": bool(self._tactile_guard_active or (self.tactile_guard.require_verified and enabled is True)),
                 "force_tier": self.tactile_guard.active_tier,
+            }
+
+    def get_tactile_guard_status(self) -> dict[str, Any]:
+        with self._state_lock:
+            tg = self.tactile_guard
+            return {
+                "ok": True,
+                "phase": tg.phase,
+                "auto_mode": tg._auto_mode,
+                "auto_stiffness_done": tg._auto_stiffness_done,
+                "auto_target_adc": tg._auto_target_adc,
+                "auto_peak_adc": tg._auto_peak_adc,
+                "settled": tg._settled_ticks >= 3,
+                "eccentric_warning": tg._eccentric_warning,
+                "object_dropped": tg._object_dropped,
+                "active_tier": tg.active_tier,
+                "v13_held": self._v13_held,
+                "last_block_reason": self._v13_last_block_reason,
             }
 
     def set_cartesian_impedance_config(
@@ -1662,6 +1868,7 @@ class ReBotRTDaemon:
                 raise RuntimeError("Cannot recenter TCP_PIVOT while CAN bus is released")
             fb = self.backend.read_feedback()
             was_running = self.tcp_pivot._state == "RUNNING" or self._mode == ControlMode.TCP_PIVOT
+            self._pivot_gripper_blocked = False
             self.tcp_pivot.set_anchor(
                 fb.q_act,
                 fb_gripper_deg=float(fb.gripper_deg),
@@ -1681,6 +1888,7 @@ class ReBotRTDaemon:
         with self._state_lock:
             if self._mode != ControlMode.TCP_PIVOT:
                 self.tcp_pivot.reset()
+                self._pivot_gripper_blocked = False
                 return self.get_tcp_pivot_status()
             max_rpy = max((abs(float(v)) for v in self.tcp_pivot._rpy_deg), default=0.0)
             if not return_to_anchor or max_rpy < 0.5:
@@ -1770,19 +1978,46 @@ class ReBotRTDaemon:
                 ],
             }
 
+    def _verify_right_wall_manifest(self, wall: RightWall) -> None:
+        try:
+            manifest = resolve_asset_path(self.robot_cfg.assets.urdf).with_name("threejs_manifest.json")
+            model = json.loads(manifest.read_text())
+            wall.asset_pair_ok &= (
+                model["assembly_hash"] == self.robot_cfg.assets.compiled_hash
+                and model["assembly"] == self.profile.assembly.model_dump(mode="json")
+                and {
+                    "rigid_gripper_official": "standard",
+                    "soft_gripper_tpu": "soft_gripper",
+                    "tactile_gripper_v13": "tactile_gripper_v13",
+                }[self.profile.assembly.end_effector] == self.robot_cfg.urdf_variant
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            wall.asset_pair_ok = False
+
     def set_gripper_range(self, closed_deg: float, open_deg: float) -> dict[str, Any]:
         c_deg = float(closed_deg)
         o_deg = float(open_deg)
         if not (0.0 <= c_deg < o_deg <= 320.0):
             raise ValueError(f"Invalid gripper range: closed_deg={c_deg}, open_deg={o_deg} (must satisfy 0 <= closed < open <= 320)")
         with self._state_lock:
-            if isinstance(self.backend, RealB601RSBackend) and (c_deg, o_deg) != (self.ee_adapter.closed_deg, self.ee_adapter.open_deg):
+            changed = (
+                abs(c_deg - float(self.ee_adapter.closed_deg)) > 1e-4
+                or abs(o_deg - float(self.ee_adapter.open_deg)) > 1e-4
+            )
+            if isinstance(self.backend, RealB601RSBackend) and changed:
                 if self.backend.enabled:
                     raise RuntimeError("夹爪行程变更必须先失能，再重新验收")
-                self.right_wall.accepted = False
-                self.right_wall.asset_pair_ok = False
-                self.right_wall.acceptance_reason = "夹爪行程改变，请重新加载装配并验收"
-                self._wall_status = (None, "", None, "行程变更，请重新加载装配并验收")
+                self.robot_cfg.end_effector.closed_deg = c_deg
+                self.robot_cfg.end_effector.open_deg = o_deg
+                new_wall = RightWall.from_robot(self.robot_cfg)
+                self._verify_right_wall_manifest(new_wall)
+                new_wall.check_acceptance(self.robot_cfg)
+                self.right_wall = new_wall
+                self._wall_status = (None, "", None, "" if new_wall.accepted else new_wall.acceptance_reason)
+                if self.robot_cfg.calibration_status.gravity_verified_digest != gravity_digest(
+                    self.right_wall.signature, self.robot_cfg.mit_v15
+                ):
+                    self.robot_cfg.calibration_status.gravity_stale = True
             self.robot_cfg.end_effector.closed_deg = c_deg
             self.robot_cfg.end_effector.open_deg = o_deg
             self.ee_adapter.closed_deg = c_deg
@@ -1795,14 +2030,26 @@ class ReBotRTDaemon:
                 self.backend.closed_deg = c_deg
             if hasattr(self.backend, "open_deg"):
                 self.backend.open_deg = o_deg
+            is_real = isinstance(self.backend, RealB601RSBackend)
+            rw_verified = bool(self.right_wall.accepted or not is_real)
+            rw_sig = str(self.right_wall.signature)
+            rw_reason = str(self.right_wall.acceptance_reason if is_real else "")
         log_hub_event(
             "rt_daemon",
             "gripper_range_updated",
             level="INFO",
-            summary=f"L0 gripper range updated: [{c_deg:.1f}°, {o_deg:.1f}°]",
-            data={"closed_deg": round(c_deg, 2), "open_deg": round(o_deg, 2)},
+            summary=f"L0 gripper range updated: [{c_deg:.1f}°, {o_deg:.1f}°] (changed={changed}, right_wall_verified={rw_verified})",
+            data={"closed_deg": round(c_deg, 2), "open_deg": round(o_deg, 2), "changed": changed, "right_wall_verified": rw_verified},
         )
-        return {"ok": True, "closed_deg": round(c_deg, 2), "open_deg": round(o_deg, 2)}
+        return {
+            "ok": True,
+            "closed_deg": round(c_deg, 2),
+            "open_deg": round(o_deg, 2),
+            "changed": changed,
+            "right_wall_verified": rw_verified,
+            "right_wall_signature": rw_sig,
+            "right_wall_reason": rw_reason,
+        }
 
     def gripper_force_close(
         self,
@@ -1950,10 +2197,13 @@ class ReBotRTDaemon:
                 raise RuntimeError("RT state changed during model preparation")
             for attr in ("profile", "robot_cfg", "backend", "ee_adapter", "dyn", "can_monitor",
                          "gain_sched", "supervisor", "shield", "teleop_guard", "gmo", "osc",
-                         "cart_imp", "tcp_pivot", "cbf", "tactile_guard", "gripper_force", "right_wall", "_wall_status", "_v13_held"):
+                         "cart_imp", "tcp_pivot", "cbf", "tactile_guard", "gripper_force", "right_wall", "_wall_status",
+                         "_v13_held", "_v13_close_inhibited", "_v13_last_block_reason", "_v13_contact_lost_ticks",
+                         "_v13_relief_seq", "_v13_relief_steps", "_v13_last_warn_mono"):
                 setattr(self, attr, getattr(fresh, attr))
             if isinstance(backend, RealB601RSBackend):
                 backend.cfg = cfg
+            self._tactile_guard_active = False
             self._gripper_cmd_deg = cfg.end_effector.open_deg
         return {"ok": True, "assembly_hash": cfg.assets.compiled_hash}
 
@@ -2286,6 +2536,8 @@ class ReBotRTDaemon:
                 else 0
             )
             ids = getattr(self.backend, "feedback_ids", ())
+            checks = {}
+            blockers = self._reset_blockers(self._reset_feedback, checks)
             return SafetyStatus(
                 robot_id=self.robot_id,
                 can_feedback_count=len(ids),
@@ -2310,6 +2562,14 @@ class ReBotRTDaemon:
                 estop_latched=self._estop_latched,
                 estop_source=self._estop_source,
                 safety_fault_epoch=self._safety_fault_epoch,
+                reset_ready=bool((self._estop_latched or self.supervisor.latched) and not blockers),
+                reset_blockers=blockers, reset_checks=checks,
+                feedback_trusted=bool(getattr(self.backend, "can_feedback_fresh", False)
+                                      and self._reset_feedback is not None and self._reset_feedback.can_ok
+                                      and not (self._feedback_jump_ids and self.backend.enabled)),
+                feedback_jump_ids=list(self._feedback_jump_ids),
+                secondary_faults=list(self._secondary_faults),
+                home_status=self._home_status, home_error=self._home_error,
                 m6_fault_latched=self.supervisor.latched,
                 m6_reason=self.supervisor.reason,
                 watchdog_tripped=self._watchdog_tripped,
@@ -2328,17 +2588,106 @@ class ReBotRTDaemon:
                 active_lease=self._lease.model_copy(),
             )
 
+    def _handle_can_stale_or_fault(self, fb, dt_s: float) -> str:
+        if fb.can_ok:
+            self._can_stale_ticks = 0
+            self._transient_can_freeze = False
+            return ""
+        extra = dict(getattr(fb, "extra", {}) or {})
+        motor_faults = dict(extra.get("motor_faults", {}) or {})
+        hw_faults = dict(extra.get("hardware_faults", {}) or {})
+        missing_budget = list(extra.get("missing_ids_budget", []) or [])
+        missing_20ms = list(extra.get("missing_ids_20ms", []) or [])
+        max_age_ms = extra.get("max_feedback_age_ms")
+        stale_cap_ms = extra.get("stale_cap_ms")
+        if stale_cap_ms is None:
+            stale_cap_ms = 35.0
+        else:
+            stale_cap_ms = float(stale_cap_ms)
+        detail = {
+            "reason": "CAN 反馈异常或过期",
+            "feedback_ids": list(getattr(self.backend, "feedback_ids", ())),
+            "missing_ids_20ms": missing_20ms,
+            "missing_ids_budget": missing_budget,
+            "max_feedback_age_ms": max_age_ms,
+            "stale_cap_ms": stale_cap_ms,
+            "hardware_faults": hw_faults,
+            "motor_faults": motor_faults,
+            "status_codes": list(extra.get("status_codes", []) or []),
+            "dt_ms": round(float(dt_s) * 1000.0, 2),
+            "stale_ticks": self._can_stale_ticks + 1,
+        }
+        over_budget = (
+            max_age_ms is None
+            or not np.isfinite(float(max_age_ms))
+            or float(max_age_ms) > stale_cap_ms
+        )
+        ds_list = list(extra.get("drive_status", []) or [])
+        pure_incoherent = (
+            bool(extra.get("incoherent_feedback"))
+            and not motor_faults
+            and not extra.get("jump_ids")
+            and not missing_budget
+            and not over_budget
+            and len(ds_list) == 7
+            and all(ds == 0x80 for ds in ds_list)
+            and not (self._guarded and dt_s > self.right_wall.delay)
+        )
+        hard_fault = (
+            bool(motor_faults)
+            or bool(extra.get("jump_ids"))
+            or (bool(extra.get("incoherent_feedback")) and (not pure_incoherent or self._can_stale_ticks >= 1))
+            or bool(missing_budget)
+            or over_budget
+            or (self._guarded and dt_s > self.right_wall.delay)
+            or self._can_stale_ticks >= 2
+        )
+        self._can_stale_ticks += 1
+        detail["stale_ticks"] = self._can_stale_ticks
+        if hard_fault:
+            detail.update({k: extra[k] for k in ("feedback_age_ms", "drive_status", "jump_ids",
+                           "raw_positions_rad", "incoherent_feedback") if k in extra})
+            reason = "CAN 反馈跳变" if extra.get("jump_ids") else "CAN 反馈异常或过期"
+            detail["reason"] = reason
+            if reason not in self._secondary_faults and reason != self._estop_source:
+                self._feedback_event = detail
+                if self._estop_latched:
+                    self._secondary_faults.append(reason)
+                    self._safety_fault_epoch = time.monotonic_ns()
+                    self._reset_feedback_window.clear()
+                    if self._record_until is None:
+                        self._record_until = (self._state_seq + 40, reason)
+                    log_hub_event("rt_daemon", "secondary_feedback_fault", level="WARNING",
+                                  summary=reason, data=detail)
+            self._transient_can_freeze = False
+            if not self._estop_latched:
+                self._wall_fault_details = detail
+            return reason
+        self._transient_can_freeze = True
+        now_m = time.monotonic()
+        if (now_m - self._last_can_freeze_log_mono) >= 0.5:
+            self._last_can_freeze_log_mono = now_m
+            log_hub_event(
+                "rt_daemon",
+                "can_transient_freeze",
+                level="WARNING",
+                summary=(
+                    f"CAN transient stale hold (tick={self._can_stale_ticks}, "
+                    f"max_age={max_age_ms}ms <= {stale_cap_ms}ms, dt={detail['dt_ms']}ms)"
+                ),
+                data=detail,
+            )
+        return ""
+
     # ── Core 200-500 Hz Real-Time Control Loop ────────────────────────────
     def _observe_wall(self, fb, q, dq, dt):
+        self._transient_can_freeze = False
         if not np.isfinite([q, dq]).all():
             return "invalid_joint_command"
         if not self._guarded:
-            if isinstance(self.backend, RealB601RSBackend) and self.backend.enabled and not fb.can_ok:
-                if not self._estop_latched:
-                    self._wall_fault_details = {"reason": "CAN 反馈异常或过期",
-                        "feedback_ids": list(self.backend.feedback_ids),
-                        "hardware_faults": dict(getattr(fb, "extra", {}).get("hardware_faults", {}))}
-                return "CAN 反馈异常或过期"
+            if isinstance(self.backend, RealB601RSBackend) and self.backend.enabled:
+                return self._handle_can_stale_or_fault(fb, dt)
+            self._can_stale_ticks = 0
             return ""
         try:
             current, link, predicted, risk = self.right_wall.predict(
@@ -2353,8 +2702,8 @@ class ReBotRTDaemon:
                 fault = "未完成现场方向、外形及负载制动验收"
             elif self.backend.enabled and dt > self.right_wall.delay:
                 fault = "控制周期超过验收延迟"
-            elif self.backend.enabled and not fb.can_ok:
-                fault = "CAN 反馈异常或过期"
+            elif self.backend.enabled:
+                fault = self._handle_can_stale_or_fault(fb, dt)
             if not self.backend.enabled and not self.backend.can_feedback_fresh:
                 self._wall_status = (None, "", None, fault or "等待七轴反馈")
                 return "missing_feedback"
@@ -2383,19 +2732,38 @@ class ReBotRTDaemon:
         self._wall_status = (current, link, predicted, fault or
                              (self._estop_source if self._estop_latched else ""))
         if fault and not self._estop_latched:
-            self._wall_fault_details = {
+            wall_details = {
                 "reason": fault, "current_clearance_m": current, "predicted_clearance_m": predicted,
                 "limiting_link": risk, "margin_m": self.right_wall.margin,
                 "latency_s": self.right_wall.delay, "min_decel_rad_s2": self.right_wall.decel,
                 "q_actual_rad": fb.q_act.tolist(), "q_target_rad": q.tolist(),
                 "velocity_rad_s": fb.dq_act.tolist(), "desired_velocity_rad_s": dq.tolist(),
             }
+            if fault.startswith("CAN ") and isinstance(self._wall_fault_details, dict):
+                can_keys = (
+                    "jump_ids", "drive_status", "feedback_age_ms", "raw_positions_rad",
+                    "missing_ids_20ms",
+                    "missing_ids_budget",
+                    "max_feedback_age_ms",
+                    "stale_cap_ms",
+                    "hardware_faults",
+                    "motor_faults",
+                    "status_codes",
+                    "dt_ms",
+                    "stale_ticks",
+                    "feedback_ids",
+                )
+                for k in can_keys:
+                    if k in self._wall_fault_details:
+                        wall_details[k] = self._wall_fault_details[k]
+            self._wall_fault_details = wall_details
         return fault
 
     def _record_motion(self, fb, q, dq, tau, mode, reason):
         self._history.append((time.monotonic_ns(), self._state_seq, mode.name, self._lease.lease_id,
                               self._lease.holder, self._last_cmd_hb_seq, fb.q_act.copy(), q.copy(),
-                              fb.dq_act.copy(), dq.copy(), fb.tau_act.copy(), tau.copy(), self._wall_status))
+                              fb.dq_act.copy(), dq.copy(), fb.tau_act.copy(), tau.copy(), self._wall_status,
+                              self._record_command, dict(getattr(fb, "extra", {}) or {})))
         if reason and self._record_until is None:
             self._record_until = (self._state_seq+40, reason)
         if self._record_until and self._state_seq >= self._record_until[0]:
@@ -2408,14 +2776,17 @@ class ReBotRTDaemon:
         self._record_until = None
         samples = list(self._history)
         signature = self.right_wall.signature
+        fault_details = dict(self._wall_fault_details)
+        feedback_event = dict(self._feedback_event)
         def write():
             try:
                 from rebot_contracts import get_assets_root
                 folder = get_assets_root() / "safety_events" / type(self.backend).__name__
                 folder.mkdir(parents=True, exist_ok=True)
-                keys = "mono_ns seq mode lease holder heartbeat actual target velocity desired_velocity torque feedforward wall".split()
+                keys = "mono_ns seq mode lease holder heartbeat actual target velocity desired_velocity torque feedforward wall reference feedback".split()
                 with (folder / f"{self.robot_id}_{time.time_ns()}.json").open("w") as stream:
                     json.dump(dict(reason=reason, signature=signature,
+                                   fault_details=fault_details, feedback_event=feedback_event,
                                    samples=[dict(zip(keys, row)) for row in samples]),
                               stream, default=lambda a: a.tolist())
             except OSError:
@@ -2451,8 +2822,11 @@ class ReBotRTDaemon:
             return
 
         fb = self.backend.read_feedback()
+        self._reset_feedback = fb
         if isinstance(self.backend, RealB601RSBackend):
             with self._state_lock:
+                if getattr(fb, "extra", {}).get("jump_ids"):
+                    self._feedback_jump_ids = list(fb.extra["jump_ids"])
                 window = self._reset_feedback_window
                 sample_time = self.backend.feedback_sample_time
                 feedback_now = time.monotonic()
@@ -2534,7 +2908,7 @@ class ReBotRTDaemon:
         # never false-trips M6 while thermal & peak-torque limits stay 100% enforced!
         q_sup_ref = (
             fb.q_act
-            if mode in (ControlMode.FREE_TEACH, ControlMode.CARTESIAN_IMPEDANCE)
+            if not fb.can_ok or mode in (ControlMode.FREE_TEACH, ControlMode.CARTESIAN_IMPEDANCE)
             else q_cmd_snap
         )
         verdict = self.supervisor.evaluate(q_sup_ref, fb.q_act, fb.tau_act, fb.t_mos_c, dt_s)
@@ -2543,6 +2917,11 @@ class ReBotRTDaemon:
             with self._state_lock:
                 self._safety_fault_epoch = time.monotonic_ns()
                 self._reset_feedback_window.clear()
+                if self._estop_latched:
+                    self._secondary_faults.append(verdict.reason)
+                if mode == ControlMode.SAFE_HOMING:
+                    self._home_status, self._home_error = "failed", verdict.reason
+                    self._mode = mode = ControlMode.HOLD_GRAVITY
                 if mode == ControlMode.TCP_PIVOT:
                     self._pivot_last_guard_reason = f"m6_latched:{verdict.reason}"
                 self._q_cmd = fb.q_act.copy()
@@ -2577,7 +2956,11 @@ class ReBotRTDaemon:
                     self._safety_fault_epoch = time.monotonic_ns()
                     self._reset_feedback_window.clear()
                 self._estop_latched = True
-                self._estop_source = "thermal_disconnect_140c"
+                if self._estop_source:
+                    if "thermal_disconnect_140c" not in self._secondary_faults:
+                        self._secondary_faults.append("thermal_disconnect_140c")
+                else:
+                    self._estop_source = "thermal_disconnect_140c"
                 self._mode = ControlMode.ESTOP_LATCHED
                 estop = True
                 mode = ControlMode.ESTOP_LATCHED
@@ -2590,8 +2973,9 @@ class ReBotRTDaemon:
         # Read SHM command, tactile frame, and obstacles if available
         shm_cmd: RTCommandPacket | None = self.shm_cmd.read() if self.shm_cmd is not None else None
         obstacles = self.shm_world.read_obstacles() if self.shm_world is not None else None
-        tactile_frame = self.shm_tactile.read() if self.shm_tactile is not None else None
+        tactile_frame = self.shm_tactile.read() if self.tactile_guard.v13_enabled and self.shm_tactile is not None else None
 
+        watchdog_event: dict[str, Any] | None = None
         with self._state_lock:
             mode = self._mode
             estop = self._estop_latched
@@ -2624,6 +3008,14 @@ class ReBotRTDaemon:
             if mode in motion_modes and not estop:
                 age = now_mono - self._last_cmd_rx_mono
                 if age > self.watchdog_timeout_s:
+                    watchdog_event = {
+                        "holder": self._lease.holder,
+                        "lease_id": self._lease.lease_id,
+                        "prev_mode": mode.name,
+                        "age_ms": round(age * 1000.0, 1),
+                        "timeout_ms": round(self.watchdog_timeout_s * 1000.0, 1),
+                        "last_cmd_hb_seq": int(self._last_cmd_hb_seq),
+                    }
                     self._watchdog_tripped = True
                     if self._lease.holder == "digital_twin_v15":
                         self.teleop_guard.reset()
@@ -2639,8 +3031,17 @@ class ReBotRTDaemon:
             elif mode == ControlMode.TCP_PIVOT and not estop and self._lease.lease_id:
                 pivot_idle_s = (time.monotonic_ns() - self._lease.last_heartbeat_ns) * 1e-9 if self._lease.last_heartbeat_ns > 0 else 0.0
                 if pivot_idle_s > 3.0:
+                    watchdog_event = {
+                        "holder": self._lease.holder,
+                        "lease_id": self._lease.lease_id,
+                        "prev_mode": mode.name,
+                        "age_ms": round(pivot_idle_s * 1000.0, 1),
+                        "timeout_ms": 3000.0,
+                        "last_cmd_hb_seq": int(self._last_cmd_hb_seq),
+                    }
                     self._watchdog_tripped = True
                     self._pivot_last_guard_reason = "lease_heartbeat_timeout"
+                    self._pivot_gripper_blocked = False
                     self.tcp_pivot.reset()
                     self._lease = LeaseInfo(robot_id=self.robot_id)
                     self._last_cmd_hb_seq = -1
@@ -2648,6 +3049,18 @@ class ReBotRTDaemon:
                     self._mode = ControlMode.HOLD_GRAVITY
                     mode = ControlMode.HOLD_GRAVITY
                     self._dq_prev_send[:] = 0.0
+
+        if watchdog_event is not None:
+            log_hub_event(
+                "rt_daemon",
+                "watchdog_tripped",
+                level="WARNING",
+                summary=(
+                    f"L0 watchdog tripped in {watchdog_event['prev_mode']} "
+                    f"(holder={watchdog_event['holder']}, age={watchdog_event['age_ms']}ms > {watchdog_event['timeout_ms']}ms) -> HOLD_GRAVITY"
+                ),
+                data=watchdog_event,
+            )
 
         grip_before = self._gripper_cmd_deg
         # Compute actuator targets according to active mode
@@ -2734,14 +3147,20 @@ class ReBotRTDaemon:
                 dq_send[:] = 0.0
                 grip_done = self._home_gripper_blocked or abs(float(fb.gripper_deg) - self._home_target_gripper_deg) < 8.0
                 near_zero = float(np.max(np.abs(fb.q_act))) < 0.08 and grip_done
-                if on_final_done and near_zero:
+                if on_final_done and near_zero and fb.can_ok and self._is_motionless(fb):
                     if self._home_settle_since <= 0.0:
                         self._home_settle_since = now_mono
                 else:
                     self._home_settle_since = 0.0
                 settled = self._home_settle_since > 0.0 and (now_mono - self._home_settle_since) >= 0.25
                 hard_timeout = elapsed_home >= (self._home_duration_s + 2.0)
-                if settled or hard_timeout:
+                if hard_timeout and not settled:
+                    self.trigger_estop("homing_timeout")
+                    q_send = self._q_cmd.copy()
+                    dq_send[:] = 0.
+                elif settled:
+                    self._home_status = "arm_arrived" if self._home_gripper_blocked else "arrived"
+                    self._home_error = ""
                     disable_now = False
                     with self._state_lock:
                         self._home_settle_since = 0.0
@@ -2752,6 +3171,12 @@ class ReBotRTDaemon:
                             self._gripper_cmd_deg = grip_before
                         self._home_gripper_blocked = False
                         self._v13_held = ""
+                        self._v13_close_inhibited = False
+                        self._v13_last_block_reason = ""
+                        self._v13_contact_lost_ticks = 0
+                        self._v13_relief_seq = -1
+                        self._v13_relief_steps = 0
+                        self.tactile_guard.reset_v13_contact_state()
                         self._home_segments = []
                         self._home_seg_idx = 0
                         if self._home_disable_on_done:
@@ -2762,8 +3187,7 @@ class ReBotRTDaemon:
                         else:
                             self._mode = ControlMode.HOLD_GRAVITY
                             mode = ControlMode.HOLD_GRAVITY
-                            if settled:
-                                self._set_scope(MotionSafetyScope.NORMAL)
+                            self._set_scope(MotionSafetyScope.NORMAL)
                     if disable_now:
                         self.backend.disable()
             elif verdict.latched or deadman_blocked or mode == ControlMode.HOLD_GRAVITY:
@@ -2868,7 +3292,7 @@ class ReBotRTDaemon:
                                     if (
                                         u_next > 0.0
                                         and float(np.max(np.abs(fb.q_act[1:5] - probe["q_target"][1:5])))
-                                        <= max(float(probe["capture_window_rad"]), 0.012)
+                                        <= float(probe.get("eff_capture_window_rad", max(float(probe["capture_window_rad"]), 0.010)))
                                     ):
                                         probe["buf_q"].append(fb.q_act.copy())
                                         probe["buf_tau_ff"].append(tau_ff.copy())
@@ -3073,8 +3497,19 @@ class ReBotRTDaemon:
                     )
                 else:
                     # High-ratio gravity comp + progressive viscous speed governor + outward joint/table cushions
-                    kp = np.array([0.5, 0.5, 0.5, 0.3, 0.3, 0.3], dtype=np.float64)
-                    kd = np.array([1.8, 2.2, 2.0, 0.8, 0.8, 0.6], dtype=np.float64)
+                    with self._state_lock:
+                        use_light_ft = bool(
+                            self._lease.holder != "gravity_comp_test"
+                            and not self.robot_cfg.calibration_status.gravity_stale
+                            and getattr(self.robot_cfg.mit_v15, "gravity_model_mode", "legacy") == "static_base_v2"
+                        )
+                    if use_light_ft:
+                        # Responsive zero-stiffness hand-guiding when static_base_v2 is active & validated
+                        kp = np.zeros(6, dtype=np.float64)
+                        kd = np.array([0.8, 1.0, 0.9, 0.35, 0.35, 0.25], dtype=np.float64)
+                    else:
+                        kp = np.array([0.5, 0.5, 0.5, 0.3, 0.3, 0.3], dtype=np.float64)
+                        kd = np.array([1.8, 2.2, 2.0, 0.8, 0.8, 0.6], dtype=np.float64)
                     q_send = fb.q_act.copy()
                     for i in range(6):
                         abs_dq = abs(float(fb.dq_act[i]))
@@ -3306,6 +3741,7 @@ class ReBotRTDaemon:
                         mode = ControlMode.HOLD_GRAVITY
                         self._q_cmd = piv_res.q_cmd_kin.copy()
                         self._dq_prev_send[:] = 0.0
+                        self._pivot_gripper_blocked = False
                         self.tcp_pivot.reset()
                     dq_send[:] = 0.0
                     log_hub_event(
@@ -3536,17 +3972,43 @@ class ReBotRTDaemon:
                                         )
                             else:
                                 self._gripper_cmd_deg = target_grip
-                        elif shm_cmd.tactile_guard_enabled or tactile_active:
+                        elif self.tactile_guard.v13_enabled and (shm_cmd.tactile_guard_enabled or tactile_active):
                             if shm_cmd.tactile_force_tier:
                                 try:
                                     self.tactile_guard.set_tier(shm_cmd.tactile_force_tier)
                                 except ValueError:
                                     pass
                             if tactile_frame is not None:
-                                dec = self.tactile_guard.step(tactile_frame, self._gripper_cmd_deg)
+                                dec = self.tactile_guard.step(
+                                    tactile_frame,
+                                    self._gripper_cmd_deg,
+                                    allow_centering=(
+                                        mode == ControlMode.TRAJ_TRACK
+                                        and self._lease.holder != "calib_gripper_jog"
+                                    ),
+                                )
                                 self._gripper_cmd_deg = self.ee_adapter.clamp_command(dec.gripper_deg_cmd)
                         else:
                             self._gripper_cmd_deg = target_grip
+            elif (mode == ControlMode.TRAJ_TRACK and self._lease.holder == "dynamic_sdp_sysid"
+                  and cmd_valid and shm_cmd is not None):
+                # A zero secant is a stop, never a request to catch up in a single tick.
+                try:
+                    if (shm_cmd.heartbeat_seq != self._last_cmd_hb_seq or shm_cmd.cbf_enabled
+                            or shm_cmd.monotonic_ns <= 0):
+                        raise TrackingAbort("dynamic_packet_invalid")
+                    age = (time.monotonic_ns() - shm_cmd.monotonic_ns) * 1e-9
+                    q_send, dq_send = self._dynamic.step(
+                        self.dyn, self.shield, self.robot_cfg.mit_v15, self._q_cmd,
+                        np.asarray(shm_cmd.q_des_rad), np.asarray(shm_cmd.dq_des_rad_s),
+                        dt_s, age, shm_cmd.max_speed_rad_s, verdict.thermal_speed_scale)
+                    self._q_cmd = q_send
+                    self._dq_prev_send = dq_send
+                    self._gripper_cmd_deg = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                except TrackingAbort as exc:
+                    self.trigger_estop(str(exc))
+                    q_send = self._q_cmd.copy()
+                    dq_send = np.zeros(6)
             elif (
                 mode in (ControlMode.TRAJ_TRACK, ControlMode.POLICY_STREAM)
                 and cmd_valid
@@ -3639,17 +4101,69 @@ class ReBotRTDaemon:
                     self._dq_prev_send = dq_next_p1
                     q_send = q_next_p1
                     dq_send = dq_next_p1
-                    if shm_cmd.tactile_guard_enabled or tactile_active:
-                        if shm_cmd.tactile_force_tier:
-                            try:
-                                self.tactile_guard.set_tier(shm_cmd.tactile_force_tier)
-                            except ValueError:
-                                pass
-                        if tactile_frame is not None:
-                            dec = self.tactile_guard.step(tactile_frame, self._gripper_cmd_deg)
-                            self._gripper_cmd_deg = self.ee_adapter.clamp_command(dec.gripper_deg_cmd)
+                    target_grip = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                    is_v13_grasp_holder = self._lease.holder in (
+                        "grasp_pick_close",
+                        "grasp_pick",
+                        "grasp_pick_return",
+                        "grasp_place",
+                    )
+                    if self.tactile_guard.v13_enabled and (shm_cmd.tactile_guard_enabled or tactile_active):
+                        if target_grip > grip_before + 0.01:
+                            self._gripper_cmd_deg = target_grip
+                        else:
+                            if shm_cmd.tactile_force_tier:
+                                if shm_cmd.tactile_force_tier == "auto":
+                                    self.tactile_guard.set_auto_mode(True)
+                                elif shm_cmd.tactile_force_tier in v13.LEVELS:
+                                    self.tactile_guard.set_auto_mode(False)
+                                    try:
+                                        self.tactile_guard.set_tier(shm_cmd.tactile_force_tier)
+                                    except ValueError:
+                                        pass
+                                else:
+                                    try:
+                                        self.tactile_guard.set_tier(shm_cmd.tactile_force_tier)
+                                    except ValueError:
+                                        pass
+                            if tactile_frame is not None:
+                                dec = self.tactile_guard.step(
+                                    tactile_frame,
+                                    self._gripper_cmd_deg,
+                                    holding_in_air=(
+                                        is_v13_grasp_holder
+                                        and self._lease.holder != "grasp_pick_close"
+                                        and bool(self._v13_held)
+                                    ),
+                                    allow_centering=(
+                                        mode == ControlMode.TRAJ_TRACK
+                                        and self._lease.holder != "calib_gripper_jog"
+                                    ),
+                                    auto_probe=(shm_cmd.tactile_force_tier == "auto"),
+                                )
+                                if dec.reason == "touch_brake":
+                                    # Instant brake on first contact to prevent spring overshoot
+                                    self._gripper_cmd_deg = self.ee_adapter.clamp_command(float(fb.gripper_deg))
+                                elif is_v13_grasp_holder and dec.reason in ("anti_crush_relief", "slip_tighten"):
+                                    self._gripper_cmd_deg = self.ee_adapter.clamp_command(dec.gripper_deg_cmd)
+                                elif self._lease.holder == "calib_gripper_jog" and v13.ready(tactile_frame):
+                                    spec_v = v13.LEVELS[self.tactile_guard.active_tier]
+                                    in_free_air = (
+                                        max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) < spec_v["touch"] * 0.75
+                                        and tactile_frame.peak_cell_adc < spec_v["touch"] * 0.60
+                                        and not tactile_frame.slip_detected
+                                    )
+                                    if in_free_air and dec.reason in ("closing_to_target", "duplicate"):
+                                        fast_step = max(self.tactile_guard.closed_deg, grip_before - 3.5)
+                                        self._gripper_cmd_deg = max(target_grip, fast_step)
+                                    else:
+                                        self._gripper_cmd_deg = max(target_grip, self.ee_adapter.clamp_command(dec.gripper_deg_cmd))
+                                else:
+                                    self._gripper_cmd_deg = max(target_grip, self.ee_adapter.clamp_command(dec.gripper_deg_cmd))
+                                if is_v13_grasp_holder and dec.settled and not self._v13_held:
+                                    self._v13_held = self.tactile_guard.active_tier
                     else:
-                        self._gripper_cmd_deg = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                        self._gripper_cmd_deg = target_grip
 
             # Send MIT frame ONLY if motors are still enabled (SAFE_HOMING may have just disabled them!)
             if self.backend.enabled:
@@ -3695,10 +4209,48 @@ class ReBotRTDaemon:
                             self._gripper_cmd_deg = self.ee_adapter.clamp_command(math.degrees(gripper_mit[0]))
                 # Last gate, common to all modes including streaming, torque-only and homing.
                 fault = self._observe_wall(fb, q_send, dq_send, dt_s)
+                if not fault and self._lease.holder == "dynamic_sdp_sysid":
+                    if self._wall_status[2] is not None and self._wall_status[2] <= self.right_wall.margin + .035:
+                        # Never continue a timed recording into the right-wall soft-brake reserve.
+                        fault = "dynamic_stop_reserve"
+                    elif self._transient_can_freeze:
+                        # Allow isolated single-tick <=35 ms all-healthy 0x80 CAN jitter (offline np.interp smooths it);
+                        # consecutive >=2 ticks, >35 ms over-budget, motor faults, or >10 total holds still hard E-STOP.
+                        self._dynamic_transient_hold_count += 1
+                        if self._can_stale_ticks >= 2 or self._dynamic_transient_hold_count > 10:
+                            fault = "dynamic_feedback_gap"
+                        else:
+                            log_hub_event(
+                                "rt_daemon",
+                                "dynamic_transient_hold_absorbed",
+                                level="WARNING",
+                                summary=(
+                                    f"Stage-2 absorbed isolated CAN stale tick "
+                                    f"({self._dynamic_transient_hold_count}/10, stale_ticks={self._can_stale_ticks})"
+                                ),
+                                data={
+                                    "count": self._dynamic_transient_hold_count,
+                                    "stale_ticks": self._can_stale_ticks,
+                                },
+                            )
                 if not (np.isfinite(tau_ff).all() and np.isfinite(kp).all() and np.isfinite(kd).all()
                         and np.isfinite(self._gripper_cmd_deg)
                         and (gripper_mit is None or np.isfinite(gripper_mit).all())):
                     fault = "nonfinite_mit"
+                # Global L0 gripper slew-rate cap across all active modes (prevents J7 RS-00 CAN jump faults)
+                if (
+                    enabled
+                    and not estop
+                    and mode not in (ControlMode.ESTOP_LATCHED, ControlMode.SAFE_HOMING)
+                    and gripper_mit is None
+                    and math.isfinite(float(self._gripper_cmd_deg))
+                ):
+                    max_grip_step = 420.0 * max(1e-4, float(dt_s))
+                    diff_grip = float(self._gripper_cmd_deg) - float(grip_before)
+                    if abs(diff_grip) > max_grip_step:
+                        self._gripper_cmd_deg = self.ee_adapter.clamp_command(
+                            float(grip_before) + math.copysign(max_grip_step, diff_grip)
+                        )
                 if self.tactile_guard.require_verified and not self._estop_latched:
                     if mode == ControlMode.VISUAL_SERVO:
                         target_grip_v13 = (
@@ -3717,26 +4269,132 @@ class ReBotRTDaemon:
                             not self._home_gripper_blocked
                             and self._gripper_cmd_deg < grip_before - 0.01
                         )
+                    elif mode == ControlMode.TCP_PIVOT:
+                        closing = bool(
+                            not self._pivot_gripper_blocked
+                            and self._gripper_cmd_deg < grip_before - 0.01
+                        )
+                    elif mode == ControlMode.TRAJ_TRACK and self._lease.holder == "calib_gripper_jog":
+                        target_grip_v13 = (
+                            self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                            if (cmd_valid and shm_cmd is not None)
+                            else grip_before
+                        )
+                        closing = bool(
+                            cmd_valid
+                            and shm_cmd is not None
+                            and shm_cmd.tactile_guard_enabled
+                            and target_grip_v13 < grip_before - 0.01
+                        )
                     else:
-                        closing = bool(cmd_valid and shm_cmd is not None and shm_cmd.tactile_guard_enabled)
-                    if mode in (ControlMode.TELEOP_STREAM, ControlMode.SAFE_HOMING):
+                        target_grip_v13 = (
+                            self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                            if (cmd_valid and shm_cmd is not None)
+                            else grip_before
+                        )
+                        closing = bool(
+                            cmd_valid
+                            and shm_cmd is not None
+                            and shm_cmd.tactile_guard_enabled
+                            and target_grip_v13 <= grip_before + 0.01
+                        )
+                    if mode in (ControlMode.TELEOP_STREAM, ControlMode.SAFE_HOMING, ControlMode.TCP_PIVOT):
                         tier = self._v13_held or "L4_standard"
                     elif shm_cmd is not None and shm_cmd.tactile_force_tier in v13.LEVELS:
                         tier = self._v13_held or shm_cmd.tactile_force_tier
                     else:
                         tier = self._v13_held or self.tactile_guard.active_tier
                     spec = v13.LEVELS[tier]
-                    opening = (cmd_valid and not closing and
-                               self._gripper_cmd_deg > grip_before + .01)
+                    if mode == ControlMode.TCP_PIVOT:
+                        opening = False
+                    elif self._v13_held:
+                        target_open_req = (
+                            self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                            if (cmd_valid and shm_cmd is not None)
+                            else grip_before
+                        )
+                        opening = bool(
+                            cmd_valid
+                            and not closing
+                            and (
+                                target_open_req > max(grip_before, float(fb.gripper_deg)) + 3.0
+                                or target_open_req >= self.ee_adapter.open_deg - 1.0
+                            )
+                        )
+                    else:
+                        opening = bool(cmd_valid and not closing and self._gripper_cmd_deg > grip_before + .01)
                     if opening:
                         self._v13_held = ""
+                        self._v13_close_inhibited = False
+                        self._v13_last_block_reason = ""
+                        self._v13_contact_lost_ticks = 0
+                        self._v13_relief_steps = 0
+                        self.tactile_guard.reset_v13_contact_state()
                     elif self._v13_held:
-                        if not v13.safe_contact(tactile_frame, tier):
+                        in_v13_grasp_stage = self._lease.holder in (
+                            "grasp_pick_close",
+                            "grasp_pick",
+                            "grasp_pick_return",
+                            "grasp_place",
+                        )
+                        if in_v13_grasp_stage and v13.ready(tactile_frame) and not self.tactile_guard._object_dropped:
+                            self._v13_contact_lost_ticks = 0
+                            # Preserve bounded slip_tighten / anti_crush_relief decisions from tactile_guard
+                        elif v13.safe_contact(tactile_frame, tier):
+                            self._v13_contact_lost_ticks = 0
+                            self._gripper_cmd_deg = grip_before
+                        else:
+                            if (
+                                v13.ready(tactile_frame)
+                                and (
+                                    tactile_frame.peak_cell_adc >= spec["effective"][1]
+                                    or tactile_frame.total_force_adc >= spec["effective"][2]
+                                )
+                                and tactile_frame.seq != self._v13_relief_seq
+                                and self._v13_relief_steps < 2
+                            ):
+                                self._v13_relief_seq = tactile_frame.seq
+                                self._v13_relief_steps += 1
+                                self._gripper_cmd_deg = self.ee_adapter.clamp_command(
+                                    min(self.ee_adapter.open_deg, grip_before + 1.0)
+                                )
+                            else:
+                                self._gripper_cmd_deg = grip_before
                             if mode == ControlMode.VISUAL_SERVO:
                                 self._v13_held = ""
+                                self._v13_contact_lost_ticks = 0
+                            elif mode in (ControlMode.HOLD_GRAVITY, ControlMode.FREE_TEACH):
+                                self._v13_contact_lost_ticks += 1
+                                if self._v13_contact_lost_ticks >= 10:
+                                    self._v13_held = ""
+                                    self._v13_contact_lost_ticks = 0
                             else:
-                                fault = fault or "v13_contact_lost"
-                        self._gripper_cmd_deg = grip_before
+                                self._v13_contact_lost_ticks += 1
+                                if self._v13_contact_lost_ticks >= 25:
+                                    self._v13_held = ""
+                                    self._v13_close_inhibited = True
+                                    self._v13_last_block_reason = "v13_contact_lost"
+                                    self._v13_contact_lost_ticks = 0
+                                    if now_mono - self._v13_last_warn_mono >= 0.5:
+                                        self._v13_last_warn_mono = now_mono
+                                        log_hub_event(
+                                            "rt_daemon",
+                                            "v13_contact_lost",
+                                            level="WARNING",
+                                            summary=f"V13 tactile contact lost during {mode.name}; holding gripper & inhibiting re-close",
+                                            data={
+                                                "mode": mode.name,
+                                                "tier": tier,
+                                                "sensor_ok": bool(tactile_frame.sensor_ok) if tactile_frame is not None else False,
+                                                "v13_verified": bool(tactile_frame.v13_verified) if tactile_frame is not None else False,
+                                                "left_adc": round(float(tactile_frame.left_force_adc), 1) if tactile_frame is not None else 0.0,
+                                                "right_adc": round(float(tactile_frame.right_force_adc), 1) if tactile_frame is not None else 0.0,
+                                                "total_adc": round(float(tactile_frame.total_force_adc), 1) if tactile_frame is not None else 0.0,
+                                                "peak_adc": round(float(tactile_frame.peak_cell_adc), 1) if tactile_frame is not None else 0.0,
+                                                "slip_detected": bool(tactile_frame.slip_detected) if tactile_frame is not None else False,
+                                                "gripper_deg": round(float(self._gripper_cmd_deg), 2),
+                                            },
+                                        )
                     elif closing:
                         if mode == ControlMode.SAFE_HOMING:
                             if not v13.ready(tactile_frame):
@@ -3756,6 +4414,24 @@ class ReBotRTDaemon:
                                 ):
                                     self._gripper_cmd_deg = grip_before
                                     self._home_gripper_blocked = True
+                        elif mode == ControlMode.TCP_PIVOT:
+                            if not v13.ready(tactile_frame):
+                                self._gripper_cmd_deg = grip_before
+                                self._pivot_gripper_blocked = True
+                            else:
+                                asym = (
+                                    min(tactile_frame.left_force_adc, tactile_frame.right_force_adc) <= 0
+                                    and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) >= spec["touch"]
+                                )
+                                if (
+                                    tactile_frame.slip_detected
+                                    or tactile_frame.peak_cell_adc >= spec["effective"][1]
+                                    or tactile_frame.total_force_adc >= spec["effective"][2]
+                                    or asym
+                                    or tactile_frame.total_force_adc >= .85 * spec["effective"][0]
+                                ):
+                                    self._gripper_cmd_deg = grip_before
+                                    self._pivot_gripper_blocked = True
                         elif mode == ControlMode.VISUAL_SERVO:
                             if not v13.ready(tactile_frame):
                                 self._gripper_cmd_deg = grip_before
@@ -3776,44 +4452,205 @@ class ReBotRTDaemon:
                                     if v13.safe_contact(tactile_frame, tier):
                                         self._v13_held = tier
                                     self._gripper_cmd_deg = grip_before
-                        elif (not v13.ready(tactile_frame) or tactile_frame.slip_detected
-                                or tactile_frame.peak_cell_adc >= spec["effective"][1]
-                                or tactile_frame.total_force_adc >= spec["effective"][2]
-                                or shm_cmd.tactile_force_tier not in v13.LEVELS):
-                            fault = fault or "v13_tactile_fault"
-                        elif (min(tactile_frame.left_force_adc, tactile_frame.right_force_adc) <= 0
-                              and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) >= spec["touch"]):
-                            fault = fault or "v13_asymmetric"
-                        elif tactile_frame.total_force_adc >= .85 * spec["effective"][0]:
-                            if not v13.safe_contact(tactile_frame, tier):
-                                fault = fault or "v13_asymmetric"
+                        elif self._lease.holder == "calib_gripper_jog":
+                            if not v13.ready(tactile_frame):
+                                self._gripper_cmd_deg = grip_before
                             else:
+                                asym = (
+                                    min(tactile_frame.left_force_adc, tactile_frame.right_force_adc) <= 0
+                                    and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) >= spec["touch"]
+                                )
+                                if (
+                                    tactile_frame.slip_detected
+                                    or tactile_frame.peak_cell_adc >= spec["effective"][1]
+                                    or tactile_frame.total_force_adc >= spec["effective"][2]
+                                    or asym
+                                    or tactile_frame.total_force_adc >= .85 * spec["effective"][0]
+                                ):
+                                    self._gripper_cmd_deg = grip_before
+                        elif self._v13_close_inhibited:
+                            self._gripper_cmd_deg = grip_before
+                        elif shm_cmd is None or (shm_cmd.tactile_force_tier not in v13.LEVELS and shm_cmd.tactile_force_tier != "auto"):
+                            self._gripper_cmd_deg = grip_before
+                            self._v13_last_block_reason = "v13_invalid_tier"
+                        elif not v13.ready(tactile_frame):
+                            self._gripper_cmd_deg = grip_before
+                            if tactile_frame is None or not tactile_frame.sensor_ok:
+                                block_r = "v13_sensor_offline"
+                            elif not tactile_frame.v13_verified:
+                                block_r = "v13_unverified"
+                            else:
+                                block_r = "v13_sensor_stale"
+                            self._v13_last_block_reason = block_r
+                            if now_mono - self._v13_last_warn_mono >= 0.5:
+                                self._v13_last_warn_mono = now_mono
+                                log_hub_event(
+                                    "rt_daemon",
+                                    "v13_tactile_guard_block",
+                                    level="WARNING",
+                                    summary=f"V13 close blocked ({block_r}); holding gripper at {grip_before:.1f} deg",
+                                    data={"reason": block_r, "tier": tier, "gripper_deg": round(float(grip_before), 2)},
+                                )
+                        elif self._lease.holder in (
+                            "grasp_pick_close",
+                            "grasp_pick",
+                            "grasp_pick_return",
+                            "grasp_place",
+                        ):
+                            # Unified 4-stage V13.1 controller in tactile_guard.py owns touch-brake,
+                            # generous centering, eccentric fallback, auto stiffness & anti-crush relief.
+                            self._v13_last_block_reason = self.tactile_guard._last_block_reason
+                            if self.tactile_guard.phase == "HOLDING":
+                                self._v13_held = self.tactile_guard.active_tier
+                                self._v13_contact_lost_ticks = 0
+                                self._v13_relief_steps = 0
+                        elif (
+                            tactile_frame.peak_cell_adc >= spec["effective"][1]
+                            or tactile_frame.total_force_adc >= spec["effective"][2]
+                        ):
+                            block_r = "v13_peak_limit" if tactile_frame.peak_cell_adc >= spec["effective"][1] else "v13_hold_limit"
+                            self._v13_last_block_reason = block_r
+                            if tactile_frame.seq != self._v13_relief_seq and self._v13_relief_steps < 4:
+                                self._v13_relief_seq = tactile_frame.seq
+                                self._v13_relief_steps += 1
+                                self._gripper_cmd_deg = self.ee_adapter.clamp_command(
+                                    min(self.ee_adapter.open_deg, grip_before + 1.5)
+                                )
+                            else:
+                                self._gripper_cmd_deg = grip_before
+                            if now_mono - self._v13_last_warn_mono >= 0.5:
+                                self._v13_last_warn_mono = now_mono
+                                log_hub_event(
+                                    "rt_daemon",
+                                    "v13_tactile_guard_block",
+                                    level="WARNING",
+                                    summary=f"V13 anti-crush ({block_r}); peak={tactile_frame.peak_cell_adc:.0f}, total={tactile_frame.total_force_adc:.0f}",
+                                    data={
+                                        "reason": block_r,
+                                        "tier": tier,
+                                        "left_adc": round(float(tactile_frame.left_force_adc), 1),
+                                        "right_adc": round(float(tactile_frame.right_force_adc), 1),
+                                        "total_adc": round(float(tactile_frame.total_force_adc), 1),
+                                        "peak_adc": round(float(tactile_frame.peak_cell_adc), 1),
+                                        "gripper_deg": round(float(self._gripper_cmd_deg), 2),
+                                        "relief_steps": self._v13_relief_steps,
+                                    },
+                                )
+                        elif tactile_frame.slip_detected:
+                            self._gripper_cmd_deg = grip_before
+                            self._v13_last_block_reason = "v13_slip"
+                            if now_mono - self._v13_last_warn_mono >= 0.5:
+                                self._v13_last_warn_mono = now_mono
+                                log_hub_event(
+                                    "rt_daemon",
+                                    "v13_tactile_guard_block",
+                                    level="WARNING",
+                                    summary="V13 close paused (v13_slip)",
+                                    data={
+                                        "reason": "v13_slip",
+                                        "tier": tier,
+                                        "left_adc": round(float(tactile_frame.left_force_adc), 1),
+                                        "right_adc": round(float(tactile_frame.right_force_adc), 1),
+                                        "total_adc": round(float(tactile_frame.total_force_adc), 1),
+                                        "peak_adc": round(float(tactile_frame.peak_cell_adc), 1),
+                                        "gripper_deg": round(float(grip_before), 2),
+                                    },
+                                )
+                        else:
+                            reached, _ = v13.target_reached(tactile_frame, tier)
+                            if reached:
                                 self._v13_held = tier
+                                self._v13_last_block_reason = ""
+                                self._v13_contact_lost_ticks = 0
+                                self._v13_relief_steps = 0
+                                self._gripper_cmd_deg = grip_before
+                            else:
+                                f_min = min(float(tactile_frame.left_force_adc), float(tactile_frame.right_force_adc))
+                                f_max = max(float(tactile_frame.left_force_adc), float(tactile_frame.right_force_adc))
+                                asym_cap = v13.asymmetric_centering_cap(tier)
+                                asym_blocked = (
+                                    f_min <= 0.0
+                                    and f_max >= float(spec["touch"])
+                                    and (
+                                        f_max >= asym_cap
+                                        or float(tactile_frame.peak_cell_adc) >= 0.75 * float(spec["effective"][1])
+                                        or self.tactile_guard._asym_ticks > 20
+                                    )
+                                ) or (
+                                    float(tactile_frame.total_force_adc) >= 0.85 * float(spec["effective"][0])
+                                    and not v13.safe_contact(tactile_frame, tier)
+                                )
+                                if asym_blocked:
+                                    self._gripper_cmd_deg = grip_before
+                                    self._v13_last_block_reason = "v13_asymmetric"
+                                    if now_mono - self._v13_last_warn_mono >= 0.5:
+                                        self._v13_last_warn_mono = now_mono
+                                        log_hub_event(
+                                            "rt_daemon",
+                                            "v13_tactile_guard_block",
+                                            level="WARNING",
+                                            summary=f"V13 close paused (v13_asymmetric); L={tactile_frame.left_force_adc:.0f}, R={tactile_frame.right_force_adc:.0f}, peak={tactile_frame.peak_cell_adc:.0f}",
+                                            data={
+                                                "reason": "v13_asymmetric",
+                                                "tier": tier,
+                                                "left_adc": round(float(tactile_frame.left_force_adc), 1),
+                                                "right_adc": round(float(tactile_frame.right_force_adc), 1),
+                                                "total_adc": round(float(tactile_frame.total_force_adc), 1),
+                                                "peak_adc": round(float(tactile_frame.peak_cell_adc), 1),
+                                                "gripper_deg": round(float(grip_before), 2),
+                                                "asym_ticks": self.tactile_guard._asym_ticks,
+                                            },
+                                        )
+                                else:
+                                    self._v13_last_block_reason = ""
                     elif self._gripper_cmd_deg < grip_before - .01:
                         # Never allow an unguarded closing step to bypass SEN0705.
                         self._gripper_cmd_deg = grip_before
                     if closing or self._v13_held:
                         m7 = self.robot_cfg.motors[6]
-                        kp7 = m7.kp * spec["kp"]
+                        in_v13_tactile_pick = self._lease.holder in (
+                            "grasp_pick_close",
+                            "grasp_pick",
+                            "grasp_pick_return",
+                            "grasp_place",
+                        )
+                        if in_v13_tactile_pick:
+                            # Compliant J7 MIT gains (aligned with original rebot_grasp soft tactile physics)
+                            kp7 = (20.0 if self._v13_held else 12.0) * spec["kp"]
+                            kd7 = 2.2 if self._v13_held else 1.8
+                        else:
+                            kp7 = m7.kp * spec["kp"]
+                            kd7 = float(m7.kd)
                         max_delta = math.degrees(spec["torque"] / max(kp7, .001))
                         unclamped_close = self._gripper_cmd_deg < grip_before - 0.01
                         self._gripper_cmd_deg = max(self._gripper_cmd_deg, fb.gripper_deg - max_delta)
                         free_air_fast = bool(
                             closing
                             and not self._v13_held
-                            and mode in (ControlMode.VISUAL_SERVO, ControlMode.SAFE_HOMING)
+                            and not in_v13_tactile_pick
+                            and (
+                                mode in (ControlMode.VISUAL_SERVO, ControlMode.SAFE_HOMING, ControlMode.TCP_PIVOT)
+                                or self._lease.holder == "calib_gripper_jog"
+                            )
                             and v13.ready(tactile_frame)
                             and not tactile_frame.slip_detected
                             and max(tactile_frame.left_force_adc, tactile_frame.right_force_adc) < spec["touch"] * 0.75
                             and tactile_frame.peak_cell_adc < spec["touch"] * 0.60
                             and unclamped_close
                         )
-                        kd7 = min(float(m7.kd), 0.35) if free_air_fast else float(m7.kd)
+                        if free_air_fast:
+                            kd7 = min(float(m7.kd), 0.35)
                         gripper_mit = (math.radians(self._gripper_cmd_deg), 0., kp7, kd7, 0.)
                 trigger = fault if not self._estop_latched else ""
                 if verdict.latched and not self._motion_fault_recorded:
                     trigger = verdict.reason
                 self._motion_fault_recorded = verdict.latched
+                self._record_command = (
+                    {"q": shm_cmd.q_des_rad, "dq": shm_cmd.dq_des_rad_s,
+                     "max_speed": shm_cmd.max_speed_rad_s, "timestamp_ns": shm_cmd.monotonic_ns,
+                     "shield": self._dynamic.reason if self._lease.holder == "dynamic_sdp_sysid" else "",
+                     "lag_rad": self._dynamic.error if self._lease.holder == "dynamic_sdp_sysid" else None}
+                    if cmd_valid and shm_cmd is not None else {})
                 self._record_motion(fb, q_send, dq_send, tau_ff, mode, trigger)
                 if fault and not self._estop_latched:
                     self.trigger_estop(fault)
@@ -3822,7 +4659,7 @@ class ReBotRTDaemon:
                     mode = ControlMode.ESTOP_LATCHED
                     gripper_mit = None
                     self.gripper_force.release()
-                    if fault:
+                    if fault and fb.can_ok:
                         self._q_cmd = fb.q_act.copy()
                         self._gripper_cmd_deg = float(fb.gripper_deg)
                     q_send = self._q_cmd.copy()
@@ -3830,6 +4667,14 @@ class ReBotRTDaemon:
                     kp = np.array([60., 60., 60., 25., 20., 15.])
                     kd = np.array([18.,18.,18.,5.,5.,5.])
                     tau_ff = self.dyn.compute_p3_gravity_tau(fb.q_act, dt_s, self.robot_cfg.mit_v15)
+                elif self._transient_can_freeze:
+                    # Safety-budget-bounded pure-stale CAN jitter: freeze motion immediately with damping.
+                    self._q_cmd = fb.q_act.copy()
+                    q_send = fb.q_act.copy()
+                    dq_send = np.zeros(6)
+                    self._dq_prev_send[:] = 0.0
+                    kd = np.maximum(kd, np.array([18., 18., 18., 5., 5., 5.]))
+                    tau_ff = gravity_only
                 elif self._guarded and self._wall_status[2] is not None and self._wall_status[2] < self.right_wall.margin + .035:
                     # Only throttle/damp when moving closer to the -Y wall; allow pure +Y inward retreat.
                     cur_min = self._wall_status[0]
@@ -3841,6 +4686,13 @@ class ReBotRTDaemon:
                         dq_send = ratio*dq_send
                         kd = np.maximum(kd, (1.-ratio)*np.array([18.,18.,18.,5.,5.,5.]))
                         tau_ff = ratio*tau_ff + (1.-ratio)*gravity_only
+                if not fb.can_ok and (self._estop_latched or self._transient_can_freeze):
+                    # No restoring spring to stale coordinates. Retain damping and
+                    # bounded gravity on the last complete pose, never raw partial data.
+                    kp = np.zeros(6)
+                    dq_send = np.zeros(6)
+                    tau_ff = gravity_only
+                    gripper_mit = (0., 0., 0., 1., 0.)
                 with self._state_lock:
                     if (self._guarded and not self._estop_latched and not self._lease.lease_id
                             and self._mode == ControlMode.HOLD_GRAVITY and self._trim_probe is None
@@ -3879,6 +4731,10 @@ class ReBotRTDaemon:
                             "velocity_rad_s": fb.dq_act.tolist(), "desired_velocity_rad_s": dq_send.tolist(),
                         }
                         self.trigger_estop("calibration_can_write_failed")
+                elif isinstance(self.backend, RealB601RSBackend) and self._lease.holder != "digital_twin_v15":
+                    # No homing or torque cut through a failing transport.
+                    if self.can_monitor.record_failure():
+                        self.trigger_estop("CAN 写入失败")
                 elif self._lease.holder == "digital_twin_v15":
                     self.can_monitor.record_failure()
                     self.trigger_estop("v15:can_write_failed")
@@ -3914,6 +4770,7 @@ class ReBotRTDaemon:
             m6_fault_latched=verdict.latched,
             estop_latched=self._estop_latched,
             thermal_speed_scale=float(verdict.thermal_speed_scale),
+            safety_fault_epoch=int(self._safety_fault_epoch),
             seq=self._state_seq,
             monotonic_ns=time.monotonic_ns(),
         )
@@ -4092,11 +4949,16 @@ class ReBotRTDaemon:
                     )
                 self._perf_last_log_mono = now
                 self._perf_ticks = 0
+            if not self.backend.enabled and (now - self._last_idle_gc_mono) >= 60.0:
+                self._last_idle_gc_mono = now
+                gc.collect(0)
             next_t += period
             sleep_s = next_t - time.perf_counter()
             if sleep_s > 0.0:
                 time.sleep(sleep_s)
             else:
+                if isinstance(self.backend, RealB601RSBackend) and self.backend.enabled:
+                    time.sleep(0.0015)
                 next_t = time.perf_counter()
 
     # ── Unix Domain Socket Control Plane RPC ──────────────────────────────
@@ -4165,6 +5027,8 @@ class ReBotRTDaemon:
                     enabled=req.get("enabled"),
                     force_tier=req.get("force_tier"),
                 )
+            if op == "get_tactile_guard_status":
+                return self.get_tactile_guard_status()
             if op == "set_cartesian_impedance_config":
                 return self.set_cartesian_impedance_config(
                     req.get("config"),
@@ -4357,6 +5221,12 @@ class ReBotRTDaemon:
                 self.enable_motors()
 
             self._stop_evt.clear()
+            if self._saved_gc_threshold is None:
+                self._saved_gc_threshold = gc.get_threshold()
+            gc.set_threshold(50000, 50, 50)
+            if isinstance(self.backend, RealB601RSBackend):
+                gc.collect()
+                gc.freeze()
             if self.keyboard_adapter is not None:
                 self.keyboard_adapter.start(self._on_safety_event)
             self._ctrl_thread = threading.Thread(target=self._control_loop, daemon=True, name="rebot-rt-ctrl")
@@ -4393,7 +5263,7 @@ class ReBotRTDaemon:
                     if not self._estop_latched:
                         try:
                             self.request_safe_home(disable_on_done=True)
-                            deadline = time.monotonic() + self._home_duration_s + 1.5
+                            deadline = time.monotonic() + self._home_duration_s + 2.5
                             while time.monotonic() < deadline and self.backend.enabled:
                                 time.sleep(0.02)
                         except Exception as exc:
@@ -4444,6 +5314,12 @@ class ReBotRTDaemon:
                             ch.unlink()
                         except Exception:
                             pass
+            if self._saved_gc_threshold is not None:
+                try:
+                    gc.set_threshold(*self._saved_gc_threshold)
+                except Exception:
+                    pass
+                self._saved_gc_threshold = None
 
 
 class RTDaemonClient:

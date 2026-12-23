@@ -76,13 +76,14 @@ def _add_fixed_attachment(root: ET.Element, spec: ComponentSpec, mesh_stl: Path 
     else:
         sx, sy, sz = spec.box_size_m
         ET.SubElement(vgeom, "box", {"size": f"{sx:.5f} {sy:.5f} {sz:.5f}"})
-    if spec.category == "wrist_mount":
+    if spec.category in ("wrist_mount", "custom"):
         collision = ET.SubElement(link, "collision")
         box_el = vgeom.find("box")
         if box_el is not None and box_el.get("size"):
             ET.SubElement(ET.SubElement(collision, "geometry"), "box", size=box_el.get("size"))
         elif mesh_stl is not None:
-            mesh_stl = CAD / (spec.mesh_name + "_hull.stl")
+            mesh_stl = (mesh_stl.with_name(spec.component_id + "_collision_hull.stl")
+                        if spec.category == "custom" else CAD / (spec.mesh_name + "_hull.stl"))
             ET.SubElement(ET.SubElement(collision, "geometry"), "mesh", {"filename": str(mesh_stl.resolve())})
     mat = ET.SubElement(vis, "material", {"name": f"mat_{spec.component_id}"})
     ET.SubElement(mat, "color", {"rgba": " ".join(f"{c:.3f}" for c in spec.rgba)})
@@ -139,7 +140,9 @@ def assemble_urdf(
     assets_root = get_assets_root()
     ee_spec = get_component(assembly.end_effector)
     wrist_spec = get_component(assembly.wrist_mount) if assembly.wrist_mount else get_component("none")
-    tactile_spec = get_component(assembly.tactile_pads) if assembly.tactile_pads else None
+    from rebot_contracts.grippers import GRIPPERS
+    assembly.tactile_pads = GRIPPERS[assembly.end_effector].pads
+    tactile_spec = get_component(assembly.tactile_pads)
 
     if (get_component(assembly.arm_base).category != "arm_base" or ee_spec.category != "end_effector"
             or wrist_spec.category != "wrist_mount" or
@@ -156,6 +159,8 @@ def assemble_urdf(
 
     # Version the compiler and its model inputs so replacement CAD cannot reuse stale calibration.
     digest = hashlib.sha256(b"b601-assembly-v9")
+    if assembly.custom_attachments:
+        digest.update(b"cad-hull-v2")
     canonical = assembly.model_dump(mode="json")
     canonical["camera_model"] = wrist.resolve_camera(assembly)
     digest.update(json.dumps(canonical, sort_keys=True, allow_nan=False).encode())
@@ -168,7 +173,14 @@ def assemble_urdf(
             raise ValueError("支架网格与 CAD 参数不一致")
     if is_v13:
         sources.extend(sorted(MESH_ROOT.glob("*.stl")))
-    sources.extend(Path(a["mesh_path"]) for a in assembly.custom_attachments if a.get("mesh_path"))
+    for a in assembly.custom_attachments:
+        mp = a.get("mesh_path")
+        if mp:
+            p = Path(mp)
+            sources.append(p)
+            hull = p.with_name(p.name.replace("_visual.stl", "_collision_hull.stl"))
+            if hull != p and hull.is_file():
+                sources.append(hull)
     for path in sources:
         digest.update(path.read_bytes())
     assembly_hash = digest.hexdigest()[:12]
@@ -184,7 +196,7 @@ def assemble_urdf(
     _rewrite_mesh_paths_absolute(root, template_urdf)
     if is_v13:
         install_v13(root, assembly.v13_finger_mass_kg, assembly.tactile_pads == "sen0705_tactile_pads")
-        tactile_spec = None
+
 
     attached: list[ComponentSpec] = []
     affected: set[str] = set(ee_spec.affects_calibrations)
@@ -194,13 +206,10 @@ def assemble_urdf(
         attached.append(part)
         affected.update(part.affects_calibrations)
 
-    if tactile_spec is not None and tactile_spec.component_id != "none" and tactile_spec.mass_kg > 0.0:
-        _add_fixed_attachment(root, tactile_spec)
-        attached.append(tactile_spec)
-        affected.update(tactile_spec.affects_calibrations)
 
     # Custom user CAD attachments (.stl / .3mf / .obj)
     custom_mesh_dir = out_dir / "custom_meshes"
+    custom_inertia_sources: dict[str, str] = {}
     for idx, item in enumerate(assembly.custom_attachments):
         cid = str(item.get("id", f"custom_{idx}"))
         if not cid or not all(c.isalnum() or c in "_-" for c in cid):
@@ -214,12 +223,16 @@ def assemble_urdf(
         diag_inertia = (2.0e-5, 2.0e-5, 2.0e-5)
         com = (0.0, 0.0, 0.0)
         extents = (0.04, 0.04, 0.04)
+        inertia_source = "box"
         if mesh_path:
-            analysis = convert_cad_to_stl(mesh_path, custom_mesh_dir, cid, mass_kg=mass_kg)
+            analysis = convert_cad_to_stl(mesh_path, custom_mesh_dir, cid, mass_kg=mass_kg,
+                                         auto_mm_to_m=not item.get("normalized_m", False))
             visual_stl = analysis.visual_stl
             diag_inertia = analysis.estimated_inertia_diag
             com = analysis.center_of_mass_m
             extents = analysis.extents_m
+            inertia_source = analysis.inertia_source
+        custom_inertia_sources[cid] = inertia_source
 
         c_spec = ComponentSpec(
             component_id=cid,
@@ -229,7 +242,9 @@ def assemble_urdf(
             mount_xyz_m=mount_xyz,
             mount_rpy_rad=mount_rpy,
             mass_kg=mass_kg,
-            com_xyz_m=com,
+            com_xyz_m=tuple(item.get("com_m") or com),
+            mesh_name=cid if visual_stl else "",
+            products=analysis.products if visual_stl else (0., 0., 0.),
             diag_inertia=diag_inertia,
             box_size_m=extents,
             affects_calibrations=("gravity", "mit_gains"),
@@ -257,6 +272,7 @@ def assemble_urdf(
                 "urdf_path": str(urdf_out),
                 "mesh_files": mesh_files,
                 "components": [ee_spec.component_id] + [c.component_id for c in attached],
+                "custom_inertia_sources": custom_inertia_sources,
                 "payload_mass_kg": round(total_mass, 5),
                 "payload_com_link6_m": [round(x, 5) for x in payload_com],
             },

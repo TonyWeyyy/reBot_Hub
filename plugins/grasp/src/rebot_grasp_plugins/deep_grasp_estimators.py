@@ -259,10 +259,10 @@ def _passes_base_safety(
     if tip is not None and tip[2] < max(0.005, min_grasp_z - 0.01):
         return False
     for p in (pre, grasp, *([retreat] if retreat is not None else [])):
-        if not (0.08 <= p[0] <= 0.60 and -0.40 <= p[1] <= 0.40 and p[2] <= 0.52):
+        if not (0.08 <= p[0] <= 0.64 and -0.40 <= p[1] <= 0.40 and p[2] <= 0.52):
             return False
     r_xy = math.hypot(grasp[0], grasp[1])
-    if r_xy < 0.06 or r_xy > 0.58:
+    if r_xy < 0.06 or r_xy > 0.64:
         return False
     approach = R_base[:, 0] / max(float(np.linalg.norm(R_base[:, 0])), 1e-8)
     downward = np.array([0.0, 0.0, -1.0], dtype=np.float64)
@@ -390,10 +390,16 @@ def estimate_obb_grasps(
     allow_synthetic_fallback: bool = False,
     depth_quantile: float = 0.50,
     approach_mode: str = "camera_z",
+    diag_out: dict[str, Any] | None = None,
+    v13_pad_offset_m: float = 0.0,
 ) -> list[GraspCandidate]:
     """Estimate OBB short-axis parallel-jaw grasps using segmentation mask + metric depth (rebot_grasp parity)."""
     candidates: list[GraspCandidate] = []
     clear_bonus = float(obstacle_clear_fn(obj.position_base_m)) if callable(obstacle_clear_fn) else 0.5
+    reject_reasons: list[str] = []
+    if diag_out is not None:
+        diag_out.clear()
+        diag_out["reject_reasons"] = reject_reasons
 
     # Real depth + mask/bbox OBB refinement (mirroring rebot_grasp/utils/ordinary_grasp.py)
     if depth_m is not None and meta is not None and float(meta.fx) > 1.0:
@@ -409,9 +415,13 @@ def estimate_obb_grasps(
                 mask_u8[y1:y2, x1:x2] = 255
 
         contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if contours:
+        if not contours:
+            reject_reasons.append("empty_mask_contour")
+        else:
             cnt = max(contours, key=cv2.contourArea)
-            if len(cnt) >= 3:
+            if len(cnt) < 3:
+                reject_reasons.append("degenerate_contour")
+            else:
                 rect = cv2.minAreaRect(cnt.astype(np.float32))
                 box_pts = cv2.boxPoints(rect).astype(np.float64)
                 edges = [float(np.linalg.norm(box_pts[(i + 1) % 4] - box_pts[i])) for i in range(4)]
@@ -443,7 +453,26 @@ def estimate_obb_grasps(
                         & (depth_m > meta.depth_valid_min_m)
                         & (depth_m < meta.depth_valid_max_m)
                     ]
-                if d_vals.size > 0:
+                # Hollow cups/rims can have invalid depth inside the mask; sample a 3 px rim ring.
+                used_rim_dilate = False
+                if d_vals.size == 0:
+                    dilated = cv2.dilate(mask_u8, np.ones((7, 7), np.uint8), iterations=1)
+                    ring_m = (dilated > 0) & (eroded == 0)
+                    d_ring = depth_m[
+                        ring_m
+                        & np.isfinite(depth_m)
+                        & (depth_m > meta.depth_valid_min_m)
+                        & (depth_m < meta.depth_valid_max_m)
+                    ]
+                    if d_ring.size >= 5:
+                        d_vals = d_ring
+                        used_rim_dilate = True
+                if diag_out is not None:
+                    diag_out["d_valid_count"] = int(d_vals.size)
+                    diag_out["used_rim_dilate"] = used_rim_dilate
+                if d_vals.size == 0:
+                    reject_reasons.append("no_valid_depth_in_mask")
+                else:
                     dq = float(np.clip(depth_quantile, 0.0, 1.0))
                     z_cam = float(np.quantile(d_vals, dq))
                     pos_cam = np.array(
@@ -455,6 +484,8 @@ def estimate_obb_grasps(
                         dtype=np.float64,
                     )
                     T_cam2base = np.asarray(meta.t_cam2base_flat16, dtype=np.float64).reshape(4, 4)
+                    pos_base_est = (T_cam2base[:3, :3] @ pos_cam + T_cam2base[:3, 3]).astype(np.float64)
+                    r_xy_est = math.hypot(float(pos_base_est[0]), float(pos_base_est[1]))
                     open_3d = np.array(
                         [
                             float(short_dir_uv[0]) * z_cam / max(float(meta.fx), 1.0),
@@ -464,24 +495,34 @@ def estimate_obb_grasps(
                         dtype=np.float64,
                     )
                     jaw_width_m = float(np.clip(np.linalg.norm(open_3d * grasp_span_px), 0.015, 0.088))
+                    if diag_out is not None:
+                        diag_out["pos_base_m"] = [round(float(v), 4) for v in pos_base_est]
+                        diag_out["r_xy_m"] = round(r_xy_est, 4)
+                        diag_out["jaw_width_m"] = round(jaw_width_m, 4)
                     if str(approach_mode).lower() == "ray":
                         nrm = float(np.linalg.norm(pos_cam))
                         base_approach = (-pos_cam / nrm) if nrm > 1e-6 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
                     else:
                         base_approach = np.array([0.0, 0.0, -1.0], dtype=np.float64)
                     open_axis = open_3d - float(np.dot(open_3d, base_approach)) * base_approach
-                    if float(np.linalg.norm(open_axis)) > 1e-6:
+                    if float(np.linalg.norm(open_axis)) <= 1e-6:
+                        reject_reasons.append("degenerate_open_axis")
+                    else:
                         open_axis /= float(np.linalg.norm(open_axis))
                         if open_axis[0] < 0.0:
                             open_axis = -open_axis
                         grip_axis = np.cross(open_axis, base_approach)
                         gn = float(np.linalg.norm(grip_axis))
-                        if gn > 1e-6:
+                        if gn <= 1e-6:
+                            reject_reasons.append("degenerate_grip_axis")
+                        else:
                             grip_axis /= gn
                             open_axis = np.cross(base_approach, grip_axis)
                             open_axis /= max(float(np.linalg.norm(open_axis)), 1e-8)
                             tcp_rot_cam = grasp_axes_to_rebot_tcp_rotation(grip_axis, open_axis, base_approach)
+                            cam_tilt_seen = False
                             for tilt_deg, ins_m, bonus in ((0.0, 0.020, 0.08), (12.0, 0.015, 0.03), (-12.0, 0.015, 0.02)):
+                                eff_ins_m = max(0.002, float(ins_m) - max(0.0, float(v13_pad_offset_m)))
                                 c, s = math.cos(math.radians(tilt_deg)), math.sin(math.radians(tilt_deg))
                                 R_tilt = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
                                 pre, grp, ret, quat, R_base = _camera_to_base_grasp_triplet(
@@ -489,10 +530,16 @@ def estimate_obb_grasps(
                                     tcp_rot_cam @ R_tilt,
                                     T_cam2base,
                                     pregrasp_offset_m=0.080,
-                                    insertion_depth_m=ins_m,
+                                    insertion_depth_m=eff_ins_m,
                                     retreat_dz_m=0.100,
                                     min_grasp_z=min_grasp_z,
                                 )
+                                approach_b = R_base[:, 0] / max(float(np.linalg.norm(R_base[:, 0])), 1e-8)
+                                tilt_from_vert = float(
+                                    np.degrees(np.arccos(np.clip(float(np.dot(approach_b, [0.0, 0.0, -1.0])), -1.0, 1.0)))
+                                )
+                                if tilt_deg == 0.0 and diag_out is not None:
+                                    diag_out["camera_tilt_deg"] = round(tilt_from_vert, 1)
                                 if _passes_base_safety(
                                     pre, grp, R_base, jaw_width_m, min_grasp_z=min_grasp_z, retreat=ret, max_tilt_deg=55.0
                                 ):
@@ -510,6 +557,75 @@ def estimate_obb_grasps(
                                             planner_layer="obb",
                                         )
                                     )
+                                elif tilt_from_vert > 55.0:
+                                    cam_tilt_seen = True
+                                    if "camera_tilt_exceeded" not in reject_reasons:
+                                        reject_reasons.append(f"camera_tilt_exceeded({tilt_from_vert:.1f}deg)")
+                                else:
+                                    ws_tag = f"workspace_bounds(p={grp},r_xy={r_xy_est:.3f}m)"
+                                    if ws_tag not in reject_reasons:
+                                        reject_reasons.append(ws_tag)
+
+                            # Oblique wrist camera fallback: if depth-grounded position is inside workspace
+                            # and rejected only by approach tilt > 55 deg, synthesize world-vertical top-down
+                            # grasps on the measured base position & projected mask open axis.
+                            if (
+                                not candidates
+                                and not allow_synthetic_fallback
+                                and cam_tilt_seen
+                                and 0.08 <= float(pos_base_est[0]) <= 0.64
+                                and -0.40 <= float(pos_base_est[1]) <= 0.40
+                                and 0.06 <= r_xy_est <= 0.64
+                                and float(pos_base_est[2]) <= 0.46
+                            ):
+                                open_base = T_cam2base[:3, :3] @ open_3d
+                                open_xy = np.array([float(open_base[0]), float(open_base[1]), 0.0], dtype=np.float64)
+                                if float(np.linalg.norm(open_xy)) < 1e-6:
+                                    open_xy = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                                open_xy /= float(np.linalg.norm(open_xy))
+                                if open_xy[1] < 0.0:
+                                    open_xy = -open_xy
+                                tcp_x_vert = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+                                tcp_z_vert = np.cross(tcp_x_vert, open_xy)
+                                tcp_z_vert /= max(float(np.linalg.norm(tcp_z_vert)), 1e-8)
+                                open_xy = np.cross(tcp_z_vert, tcp_x_vert)
+                                R_vert_base = canonicalize_parallel_gripper_tcp_rotation(
+                                    np.column_stack([tcp_x_vert, open_xy, tcp_z_vert])
+                                )
+                                for tilt_deg, ins_m, bonus in ((0.0, 0.015, 0.04), (15.0, 0.012, 0.01), (-15.0, 0.012, 0.0)):
+                                    eff_ins_m = max(0.002, float(ins_m) - max(0.0, float(v13_pad_offset_m)))
+                                    c, s = math.cos(math.radians(tilt_deg)), math.sin(math.radians(tilt_deg))
+                                    R_tilt = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+                                    R_cand = canonicalize_parallel_gripper_tcp_rotation(R_vert_base @ R_tilt)
+                                    tcp_x = R_cand[:, 0]
+                                    grp_p = pos_base_est + tcp_x * eff_ins_m
+                                    grp_p[2] = max(float(min_grasp_z), float(grp_p[2]))
+                                    pre_p = grp_p - tcp_x * 0.080
+                                    pre_p[2] = min(0.46, max(float(min_grasp_z) + 0.02, float(pre_p[2])))
+                                    ret_p = np.array([grp_p[0], grp_p[1], min(0.46, float(grp_p[2]) + 0.100)], dtype=np.float64)
+                                    pre = (round(float(pre_p[0]), 4), round(float(pre_p[1]), 4), round(float(pre_p[2]), 4))
+                                    grp = (round(float(grp_p[0]), 4), round(float(grp_p[1]), 4), round(float(grp_p[2]), 4))
+                                    ret = (round(float(ret_p[0]), 4), round(float(ret_p[1]), 4), round(float(ret_p[2]), 4))
+                                    if _passes_base_safety(
+                                        pre, grp, R_cand, jaw_width_m, min_grasp_z=min_grasp_z, retreat=ret, max_tilt_deg=55.0
+                                    ):
+                                        candidates.append(
+                                            GraspCandidate(
+                                                grasp_id=f"obb_{uuid.uuid4().hex[:6]}",
+                                                pregrasp_pos_m=pre,
+                                                grasp_pos_m=grp,
+                                                retreat_pos_m=ret,
+                                                quat_wxyz=rotation_matrix_to_quat_wxyz(R_cand),
+                                                width_m=round(jaw_width_m, 4),
+                                                score=round(0.72 + bonus + 0.14 * clear_bonus, 4),
+                                                recommended_force_tier=obj.fragility_hint,
+                                                planner_layer="obb",
+                                            )
+                                        )
+                                if candidates and diag_out is not None:
+                                    diag_out["used_oblique_topdown_fallback"] = True
+    elif depth_m is None or meta is None:
+        reject_reasons.append("missing_depth_or_meta")
 
     # Synthetic geometric synthesis ONLY when running mock sensors (never fabricate fake grasps on real HW!)
     if not candidates and allow_synthetic_fallback:
@@ -560,10 +676,13 @@ def estimate_sidecup_grasps(
     allow_synthetic_fallback: bool = False,
     sensor_pad_offset_m: float = 0.0171,
     radial_bias_m: float = -0.010,
+    diag_out: dict[str, Any] | None = None,
 ) -> list[GraspCandidate]:
     """Full point-cloud oblique side-body grasp planner for upright hollow cups (ported from cup_grasp_utils)."""
     candidates: list[GraspCandidate] = []
     clear_bonus = float(obstacle_clear_fn(obj.position_base_m)) if callable(obstacle_clear_fn) else 0.5
+    if diag_out is not None:
+        diag_out.clear()
 
     if depth_m is not None and meta is not None and float(meta.fx) > 1.0:
         h, w = depth_m.shape[:2]
@@ -576,9 +695,13 @@ def estimate_sidecup_grasps(
             max_points=100000,
         )
         if len(pts_cam) < 40:
+            if diag_out is not None:
+                diag_out.update({"reason": "too_few_scene_pts", "scene_pts": int(len(pts_cam))})
             return []
         sel = tgt_px[vs, us]
         if int(np.count_nonzero(sel)) < 40:
+            if diag_out is not None:
+                diag_out.update({"reason": "too_few_mask_pts", "mask_pts": int(np.count_nonzero(sel))})
             return []
 
         T_cam2base = np.asarray(meta.t_cam2base_flat16, dtype=np.float64).reshape(4, 4)
@@ -587,6 +710,8 @@ def estimate_sidecup_grasps(
         pts_base = pts_base[finite]
         pts_base = pts_base[pts_base[:, 2] >= -0.01]
         if len(pts_base) < 30:
+            if diag_out is not None:
+                diag_out.update({"reason": "too_few_above_table_pts", "pts": int(len(pts_base))})
             return []
 
         z_vals = pts_base[:, 2]
@@ -594,6 +719,8 @@ def estimate_sidecup_grasps(
         z_hi = float(np.percentile(z_vals, 98))
         cup_height = z_hi - z_lo
         if cup_height < 0.055:
+            if diag_out is not None:
+                diag_out.update({"reason": "cup_too_short", "cup_height_m": round(cup_height, 4)})
             # Flat or lying on its side -> let primary OBB / GraspNet / AnyGrasp handle it
             return []
 
@@ -604,6 +731,8 @@ def estimate_sidecup_grasps(
         med_xy = np.median(mid_pts[:, :2], axis=0)
         med_norm = float(np.hypot(med_xy[0], med_xy[1]))
         if med_norm < 1e-4:
+            if diag_out is not None:
+                diag_out.update({"reason": "degenerate_radial_dir"})
             return []
         u_rad = med_xy / med_norm
         u_lat = np.array([-u_rad[1], u_rad[0]], dtype=np.float64)
@@ -613,6 +742,8 @@ def estimate_sidecup_grasps(
         lat_hi = float(np.percentile(lat_proj, 95))
         mid_width = lat_hi - lat_lo
         if mid_width > 0.087:
+            if diag_out is not None:
+                diag_out.update({"reason": "cup_too_wide", "mid_width_m": round(mid_width, 4)})
             return []
 
         est_radius = float(np.clip(0.5 * mid_width, 0.022, 0.044))
@@ -658,6 +789,14 @@ def estimate_sidecup_grasps(
                     planner_layer="sidecup",
                 )
             )
+        if not candidates and diag_out is not None:
+            diag_out.update({
+                "reason": "workspace_bounds",
+                "center_xy": [round(cx, 4), round(cy, 4)],
+                "r_xy_m": round(math.hypot(cx, cy), 4),
+                "mid_width_m": round(mid_width, 4),
+                "cup_height_m": round(cup_height, 4),
+            })
         return candidates
 
     if allow_synthetic_fallback:
@@ -769,6 +908,7 @@ def estimate_graspnet_grasps(
     min_grasp_z: float = 0.02,
     color_rgb: np.ndarray | None = None,
     vis_out: dict[str, Any] | None = None,
+    v13_pad_offset_m: float = 0.0,
 ) -> list[GraspCandidate]:
     """Estimate 6-DoF collision-checked parallel-jaw grasps via GraspNet-baseline."""
     if depth_m is None or meta is None:
@@ -853,7 +993,7 @@ def estimate_graspnet_grasps(
             tcp_rot_cam,
             T_cam2base,
             pregrasp_offset_m=0.080,
-            insertion_depth_m=0.020,
+            insertion_depth_m=max(0.002, 0.020 - max(0.0, float(v13_pad_offset_m))),
             retreat_dz_m=0.100,
             min_grasp_z=min_grasp_z,
         )
@@ -1044,6 +1184,7 @@ def estimate_anygrasp_grasps(
     min_grasp_z: float = 0.02,
     color_rgb: np.ndarray | None = None,
     vis_out: dict[str, Any] | None = None,
+    v13_pad_offset_m: float = 0.0,
 ) -> list[GraspCandidate]:
     """Estimate collision-free 6-DoF grasps using AnyGrasp SDK + segmentation region steering."""
     if depth_m is None or meta is None:
@@ -1133,7 +1274,7 @@ def estimate_anygrasp_grasps(
             tcp_rot_cam,
             T_cam2base,
             pregrasp_offset_m=0.080,
-            insertion_depth_m=0.020,
+            insertion_depth_m=max(0.002, 0.020 - max(0.0, float(v13_pad_offset_m))),
             retreat_dz_m=0.100,
             min_grasp_z=min_grasp_z,
         )

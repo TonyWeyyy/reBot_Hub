@@ -179,16 +179,18 @@ def test_lost_status_distinct_from_no_feedback(arm, monkeypatch):
 def test_watch_filters_old_and_partial_frames(monkeypatch):
     watch = feedback_watch.FeedbackWatch.__new__(feedback_watch.FeedbackWatch)
     watch.rx = dict.fromkeys(range(1, 8), 0.)
+    watch.drive_status = {}
     watch.not_before = 99.99
     monkeypatch.setattr(feedback_watch, "time", SimpleNamespace(time=lambda: 100.))
     def packet(mid, ns):
-        return (struct.pack("=IB3x8x", 0x820000FD | mid << 8, 8),
+        return (struct.pack("=IB3x8x", 0x828000FD | mid << 8, 8),
                 [(feedback_watch.socket.SOL_SOCKET, 35, struct.pack("=qq", 99, ns))], 0, None)
     watch.sock = Mock()
     watch.sock.recvmsg.side_effect = [packet(i, 999000000) for i in range(1,7)] + [
         packet(7, 988000000), BlockingIOError(), packet(7, 999000000), BlockingIOError()]
     assert not watch.recent()
     assert watch.recent()
+    assert watch.drive_status == dict.fromkeys(range(1, 8), 0x80)
     monkeypatch.setattr(feedback_watch, "time", SimpleNamespace(time=lambda: 100.021))
     assert not watch.fresh_ids()
 
@@ -199,6 +201,9 @@ def test_initial_handshake_uses_fake_handles_only(arm, monkeypatch, slow):
     wait_until(lambda: arm.bridge.live_safety_status().can_feedback_fresh)
     watch = Mock()
     watch.rx = dict.fromkeys(range(1,8),time.time())
+    watch.drive_status = dict.fromkeys(watch.rx, 0x80)
+    watch._mono_rx = dict.fromkeys(watch.rx, time.monotonic())
+    watch.ages_s.return_value = dict.fromkeys(watch.rx, .005)
     watch.fresh_ids.return_value = tuple(watch.rx)
     watch.recent.side_effect = (lambda: False) if slow else lambda: watch.recent.call_count > 2
     monkeypatch.setattr(feedback_watch, "FeedbackWatch", lambda cfg: watch)

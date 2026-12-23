@@ -24,8 +24,7 @@ from rebot_sensor_daemon.daemon import ReBotSensorDaemon
 DEFAULT_PROFILE = get_hub_root() / "configs" / "profiles" / "b601_rs_gemini305_soft_tactile.yaml"
 
 
-def _make_gateway_ctx(tmp_path: Path, *, persist_profile_changes: bool = False, auth_enforced: bool = False):
-    src_profile = DEFAULT_PROFILE
+def _make_gateway_ctx(tmp_path: Path, *, persist_profile_changes: bool = False, auth_enforced: bool = False, src_profile=DEFAULT_PROFILE):
     prof_path = tmp_path / "profile_copy.yaml"
     shutil.copy2(src_profile, prof_path)
     uid = uuid.uuid4().hex[:8]
@@ -173,7 +172,15 @@ def test_stage_a1_split_rt_process_isolation(tmp_path: Path) -> None:
 # ── STAGE A2: Calibration Persistence, Hot-Reload & Android Mic Permissions ──
 
 def test_stage_a2_calib_persistence_and_android_v12(tmp_path: Path) -> None:
-    ctx, prof_path = _make_gateway_ctx(tmp_path, persist_profile_changes=True)
+    from rebot_contracts.grippers import sync_gripper
+    import yaml
+    prof = load_profile(DEFAULT_PROFILE)
+    prof.assembly.end_effector = "tactile_gripper_v13"
+    sync_gripper(prof)
+    prof.primary_robot().calibration_status.tactile_stale = True
+    tactile = tmp_path / "v13.yaml"
+    tactile.write_text(yaml.safe_dump(prof.model_dump(mode="json")))
+    ctx, prof_path = _make_gateway_ctx(tmp_path, persist_profile_changes=True, src_profile=tactile)
     ctx.start()
     try:
         app = create_gateway_app(ctx)
@@ -181,7 +188,7 @@ def test_stage_a2_calib_persistence_and_android_v12(tmp_path: Path) -> None:
 
         r_tac = client.post("/api/calib/tactile")
         assert r_tac.status_code == 200
-        assert r_tac.json()["profile_persisted"] is True
+        assert r_tac.json()["profile_persisted"] is False  # simulated V13 cannot certify a physical pair
 
         r_grav = client.post("/api/calib/gravity")
         assert r_grav.status_code == 200
@@ -194,7 +201,7 @@ def test_stage_a2_calib_persistence_and_android_v12(tmp_path: Path) -> None:
         # Reload profile from disk and confirm stale flags were persisted as False
         reloaded = load_profile(prof_path)
         cs = reloaded.primary_robot().calibration_status
-        assert cs.tactile_stale is False
+        assert cs.tactile_stale is True
         assert cs.gravity_stale is False
         assert cs.handeye_stale is False
     finally:

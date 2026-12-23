@@ -12,92 +12,31 @@ nodes:
     plugin: "teleop.gripper_set"
     params:
       action: "open"
-    next: "move_home"
-  - id: "move_home"
+    next: "move_observe"
+  - id: "move_observe"
     kind: "action"
     plugin: "teleop.move_ready"
     params:
       use_vision_obs_pose: true
-      settle_s: 0.4
-    next: "scan_1"
-  - id: "scan_1"
+      settle_s: 0.35
+    next: "plan_batch"
+  - id: "plan_batch"
     kind: "action"
-    plugin: "perception.detect_scene"
+    plugin: "sorting.plan_batch"
     params:
+      rescan: true
       cam_id: "wrist_rgbd"
-      query: "red_block"
-    next: "obs_1"
-  - id: "obs_1"
+    next: "execute_batch"
+  - id: "execute_batch"
     kind: "action"
-    plugin: "perception.update_obstacles"
+    plugin: "sorting.execute_batch"
     params:
-      exclude_label: "red_block"
-    next: "plan_1"
-  - id: "plan_1"
-    kind: "action"
-    plugin: "grasp.plan_candidates"
-    params:
-      target: "red_block"
-    next: "pick_1"
-  - id: "pick_1"
-    kind: "pipeline_stage"
-    plugin: "grasp.execute_pick"
-    streaming_nodes:
-      - plugin: "force.cbf_filter_toggle"
-        enabled: true
-      - plugin: "tactile_guard"
-        enabled: true
-    params:
-      target: "red_block"
-      force_tier: "L4_standard"
-    next: "place_1"
-  - id: "place_1"
-    kind: "action"
-    plugin: "grasp.execute_place"
-    params:
-      destination: "green_tray"
-      rim_clearance_m: 0.09
-    next: "scan_2"
-  - id: "scan_2"
-    kind: "action"
-    plugin: "perception.detect_scene"
-    params:
+      rescan_each_cycle: true
+      max_retries_per_item: 1
       cam_id: "wrist_rgbd"
-      query: "blue_cup"
-    next: "obs_2"
-  - id: "obs_2"
-    kind: "action"
-    plugin: "perception.update_obstacles"
-    params:
-      exclude_label: "blue_cup"
-    next: "plan_2"
-  - id: "plan_2"
-    kind: "action"
-    plugin: "grasp.plan_candidates"
-    params:
-      target: "blue_cup"
-    next: "pick_2"
-  - id: "pick_2"
-    kind: "pipeline_stage"
-    plugin: "grasp.execute_pick"
-    streaming_nodes:
-      - plugin: "force.cbf_filter_toggle"
-        enabled: true
-      - plugin: "tactile_guard"
-        enabled: true
-    params:
-      target: "blue_cup"
-      force_tier: "L2_fragile"
-    next: "place_2"
-  - id: "place_2"
-    kind: "action"
-    plugin: "grasp.execute_place"
-    params:
-      destination: "left_zone"
-      place_pos_m: [0.25, 0.16, 0.055]
-      rim_clearance_m: 0.10
     next: "ready_end"
   - id: "ready_end"
     kind: "action"
     plugin: "teleop.move_ready"
-    params: {}
+    params:
+      use_vision_obs_pose: true

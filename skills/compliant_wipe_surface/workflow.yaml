@@ -5,21 +5,25 @@ execution_mode: "REAL_DRY_RUN"
 global_safety:
   cbf_enabled: false
   tactile_guard: true
+  max_speed_rad_s: 0.35
 nodes:
   - id: "ready"
     kind: "action"
     plugin: "teleop.move_ready"
-    params: {}
+    params:
+      use_vision_obs_pose: true
     next: "wipe"
   - id: "wipe"
     kind: "action"
     plugin: "force.constant_force_wipe"
     params:
-      center_m: [0.26, 0.0, 0.05]
-      normal_force_n: 4.0
+      half_extent_x_m: 0.05
+      half_extent_y_m: 0.07
+      normal_force_n: 3.5
       cycles: 2
     next: "return_ready"
   - id: "return_ready"
     kind: "action"
     plugin: "teleop.move_ready"
-    params: {}
+    params:
+      use_vision_obs_pose: true

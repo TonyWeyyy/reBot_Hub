@@ -53,6 +53,15 @@ export interface LeaseInfo {
 }
 
 export interface SafetyStatus {
+  safety_fault_epoch?: number;
+  reset_ready?: boolean;
+  reset_blockers?: string[];
+  reset_checks?: Record<string, boolean>;
+  feedback_trusted?: boolean;
+  feedback_jump_ids?: number[];
+  secondary_faults?: string[];
+  home_status?: "idle" | "planning" | "running" | "arrived" | "arm_arrived" | "failed";
+  home_error?: string;
   right_clearance_m?: number | null;
   predicted_clearance_m?: number | null;
   right_guard_reason?: string;
@@ -145,7 +154,12 @@ export interface UICardSchema {
     | "JobProgressCard"
     | "TrainingMonitorCard"
     | "ErrorReplanCard"
-    | "ResultSummaryCard";
+    | "ResultSummaryCard"
+    | "SortingCard"
+    | "ForceControlCard"
+    | "EskfTrackCard"
+    | "PanoramicScanCard"
+    | "AutotuneReportCard";
   title: string;
   summary: string;
   risk_tier: RiskTier;
@@ -155,8 +169,12 @@ export interface UICardSchema {
 
 export interface TaskNodeSpec {
   id: string;
-  kind: "action" | "pipeline_stage" | "condition" | "loop" | "human_gate" | "agent_replan";
+  kind: "action" | "pipeline_stage" | "condition" | "loop" | "human_gate" | "agent_replan" | "skill";
   plugin: string;
+  skill_name?: string | null;
+  label?: string | null;
+  collapsed?: boolean;
+  position?: { x: number; y: number } | null;
   params: Record<string, unknown>;
   breakpoint: boolean;
   streaming_nodes: Array<{ plugin: string; enabled?: boolean; [k: string]: unknown }>;
@@ -193,6 +211,147 @@ export interface GraphRunState {
   >;
   pending_card: UICardSchema | null;
   logs: Array<{ ts: number; level: string; message: string }>;
+  macro_states?: Record<
+    string,
+    {
+      skill_name: string;
+      label: string;
+      status: string;
+      completed_count: number;
+      total_count: number;
+      child_ids: string[];
+    }
+  >;
+  authoring_graph?: HybridTaskGraphSpec | null;
+}
+
+export interface GraphValidationResult {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  expanded_node_count: number;
+  risk_tier: string;
+  safety_scope: string;
+}
+
+export interface ObjectTrack6D {
+  track_id?: number;
+  obj_id?: number;
+  label: string;
+  color_tag?: string;
+  position_m?: [number, number, number];
+  position_base_m?: [number, number, number];
+  linear_vel_m_s?: [number, number, number];
+  velocity_base_m_s?: [number, number, number];
+  predicted_pos_m?: [number, number, number];
+  speed_m_s?: number;
+  confidence?: number;
+  hits?: number;
+  coasting?: boolean;
+  bbox_xyxy?: [number, number, number, number];
+}
+
+export interface EskfTrackSessionState {
+  running: boolean;
+  hz: number;
+  frame_count?: number;
+  tracks: ObjectTrack6D[];
+  config?: {
+    cam_id?: string;
+    target_label?: string;
+    alpha?: number;
+    beta?: number;
+    lead_s?: number;
+    hz?: number;
+    preplan_grasp?: boolean;
+  };
+  last_error?: string;
+}
+
+export interface SortingZone {
+  zone_id: string;
+  label: string;
+  source: "vision" | "taught";
+  pos_m: [number, number, number];
+  rim_clearance_m?: number;
+  color_hint?: string;
+  category_hint?: string;
+}
+
+export interface SortingRule {
+  rule_id?: string;
+  match_type?: string;
+  match_value?: string;
+  zone_id?: string;
+  force_tier?: string;
+  compliant_fragile?: boolean;
+}
+
+export interface SortingSessionState {
+  status: string;
+  plan?: {
+    items?: Array<Record<string, unknown>>;
+    rule_mode?: string;
+    zones_resolved?: SortingZone[];
+    summary?: string;
+  } | null;
+  last_result?: Record<string, unknown> | null;
+  error?: string;
+  config?: {
+    rule_mode?: string;
+    zones?: SortingZone[];
+    rules?: SortingRule[];
+    max_retries_per_item?: number;
+    rescan_each_cycle?: boolean;
+  };
+}
+
+export interface SkillWorkspaceState {
+  config?: {
+    patrol_waypoints?: Array<{ wp_id: string; name: string; pos_m: [number, number, number]; q_rad?: number[] }>;
+    patrol_collision_torque_nm?: number;
+    wipe_patch?: { center_m?: [number, number, number]; half_extent_x_m?: number; half_extent_y_m?: number; normal_force_n?: number; cycles?: number };
+    place_spot?: { pos_m?: [number, number, number]; use_current_xy?: boolean; stiffness_z?: number; contact_torque_nm?: number; down_force_n?: number };
+    handover_pose?: { pos_m?: [number, number, number]; pull_torque_nm?: number; collision_torque_nm?: number; wait_timeout_s?: number };
+    panoramic_viewpoints?: Array<{ vp_id: string; name: string; q_rad: number[]; enabled?: boolean }>;
+  };
+  teach_state?: { active: boolean; target: string; label: string; last_message?: string };
+  handover_waiting?: boolean;
+}
+
+export interface MitAutotuneState {
+  running?: boolean;
+  doctor?: {
+    ok?: boolean;
+    summary_zh?: string;
+    items_zh?: Array<{ name: string; status: string; detail: string }>;
+  } | null;
+  last_report?: {
+    style?: string;
+    backend?: string;
+    comparison_rows?: Array<{
+      joint: string;
+      kp_before: number;
+      kp_after: number;
+      kd_near_before: number;
+      kd_near_after: number;
+      kd_far_before: number;
+      kd_far_after: number;
+      overshoot_pct: number;
+      zeta: number;
+      steady_err_deg: number;
+      r2: number;
+    }>;
+    summary_metrics?: {
+      max_overshoot_pct: number;
+      min_zeta: number;
+      max_steady_err_deg: number;
+      mean_r2: number;
+    };
+  } | null;
+  previous_gains?: Record<string, unknown> | null;
+  applied?: boolean;
+  error?: string;
 }
 
 export interface PluginManifest {
@@ -276,7 +435,22 @@ export type AgentStreamEvent =
   | { type: "done"; [k: string]: unknown }
   | { type: "error"; error: string };
 
+export interface AgentOptions {
+  request_id:string; session_id:string; mode:string; panel:string; control:string; draft?:HardwareCombination;
+  image?:string; attachment?:string; web:boolean; cloud:boolean; share:boolean;
+}
+export interface AgentExtras {
+  mode?:string; plan?:string[]; sources?:string[]; job?:string; open_panel?:string; topic?:string; title?:string;
+  research_error?:string; suggested_note?:{category:string;body:string}; tool_calls?:{tool:string;summary:string;ok:boolean}[];
+}
+export interface AgentJob {
+  id:string; goal:string; state:string; events:string[]; plan?:string[]; summary?:string;
+  created?:number; updated?:number;
+  checks:{check:string;ok:boolean;output:string}[];
+  diff:string; risk:string[]; dependencies?:string[]; revision?:string;
+}
 export interface AgentTurnResponse {
+  extra?:AgentExtras;
   turn_id: string;
   tier: "reflex" | "habit" | "llm";
   reply: string;
@@ -754,6 +928,16 @@ export interface CameraSlotAssignment {
   last_product_name?: string;
 }
 
+export interface OfflineConfiguredCamera {
+  cam_id: string;
+  mount_slot: string;
+  product_name: string;
+  expected_serial: string;
+  last_usb_port?: string;
+  status: string;
+  advice: string;
+}
+
 export interface CameraHardwareScanResult {
   ok: boolean;
   detected: DetectedUsbCameraItem[];
@@ -761,9 +945,41 @@ export interface CameraHardwareScanResult {
   recommended: Record<"wrist" | "front" | "side", string>;
   active_camera_ids: string[];
   awaiting_manual_slots?: Array<"front" | "side">;
+  offline_configured_cameras?: OfflineConfiguredCamera[];
 }
 
+export interface HardwareCombination {
+  end_effector: string; gripper: string; tactile_pads: string; wrist_mount: string;
+  camera_model: string | null; camera: string; mount: string; image: string;
+}
+export interface HardwareConflictDetail {
+  attachment_id: string;
+  body_a: string;
+  body_b: string;
+  pose: string;
+  opening_mm: number;
+  penetration_mm: number;
+  label: string;
+}
+export interface HardwareChangeItem {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+export interface HardwarePreview {
+  ok: boolean; conflicts: string[]; conflict_details?: HardwareConflictDetail[];
+  assembly_hash: string; changes: Record<string,[unknown,unknown]>;
+  changes_readable?: HardwareChangeItem[];
+  mass_kg: number; com_m: number[]; recommended_calibrations: string[];
+  recommended_calibrations_labels?: string[]; parity: boolean;
+}
+export interface GripperCapabilities {
+  end_effector: string; name: string; tactile: boolean; pads: string;
+  sensor: string | null; supports_finger_mass_override: boolean; disabled_skills: string[];
+}
 export interface CustomCadAttachment {
+  com_m?: number[];
   id: string;
   name: string;
   parent_link: string;
@@ -774,6 +990,7 @@ export interface CustomCadAttachment {
 }
 
 export interface CustomCadPartItem {
+  inertia_source?: string;
   component_id: string;
   name: string;
   source_filename: string;
@@ -1094,6 +1311,7 @@ export interface PalmFollowV14Status {
   visible: boolean;
   frozen: boolean;
   cam_id: string;
+  enable_gripper?: boolean;
   detector_backend: string;
   distance_m: number;
   target_depth_m: number;
@@ -1353,10 +1571,15 @@ export interface VisionGraspSessionState {
   last_error: string;
   guard_reason?: string;
   tactile_warning?: string;
+  stale_calibrations?: string[];
+  calibration_status?: Record<string, unknown>;
+  right_wall_verified?: boolean;
+  right_wall_reason?: string;
   updated_at?: number;
 }
 
 export interface HubStateSnapshot {
+  has_tactile?: boolean;
   assembly_hash?: string;
   app_version?: string;
   robot_id: string;
@@ -1377,6 +1600,11 @@ export interface HubStateSnapshot {
   twin_rehearsal?: TwinRehearsalPlan | null;
   active_graph: GraphRunState;
   vram_status: Partial<VramStatus>;
+  skill_workspace?: SkillWorkspaceState;
+  sorting_session?: SortingSessionState;
+  eskf_tracking?: EskfTrackSessionState;
+  mit_autotune?: MitAutotuneState;
+  tracks_6d?: ObjectTrack6D[];
   llm?: {
     primary_backend: string;
     active_backend: string;

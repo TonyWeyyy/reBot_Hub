@@ -191,7 +191,7 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
           <span className="rb-kpi-label">4090 D 显存调度</span>
           <span className="rb-kpi-val rb-mono" style={{ fontSize: 14 }}>
             {vram?.cloud_failover_active
-              ? `云端接管 (${vram.cloud_failover_provider})`
+              ? "本地推理已让出显存，云端需授权"
               : `${Math.round((vram?.hw_used_mb ?? 0) / 1024)} / ${Math.round((vram?.total_mb ?? 49140) / 1024)} GB`}
           </span>
         </div>

@@ -101,6 +101,13 @@ flowchart TB
 - `list_teach_paths`
 - `propose_teach_path_replay`
 
+### 2.7 Phase 6：硬件装配工作台升级与智能 Agent 重构（v1.0 之后）
+
+- **统一硬件兼容规则**：`rebot_contracts/grippers.py` 新增 `TACTILE_ONLY_SKILLS`（`auto_tactile_zero_calib`、`fragile_gentle_pick_place`、`pick_and_place_tactile`）与 `gripper_capabilities()`；硬/软爪关闭采集、移除 18 g 触觉质量并在前后端与 Agent 统一禁用 3 个触觉技能；历史预设保留旧 ID 并修正中文名称。
+- **硬件工作台与自定义 CAD 升级**：24 组合库增加夹爪/相机/支架三维筛选与草稿差异条；新增复用弹窗 `HubActionDialog.tsx` 替换原生 `confirm`/`prompt`；`workbench.py` 扩展为 5 姿态 × 3 开度凸包干涉检查并输出 `conflict_details` 与中文 `changes_readable`；`CadMountPreview.tsx` 支持 3D 冲突连杆与附件标红高亮；`urdf_assembler.py` 将自定义 CAD 视觉/凸包 STL 字节内容纳入装配哈希；网关支持导入命名与 `PATCH /api/urdf/custom_meshes/{id}` 重命名。
+- **ReBot Agent 混合双轨 ReAct 与 8 组工具**：`tool_registry.py` 正式注册 `query_hub_features`、`search_hub_knowledge`、`read_project_file`、`inspect_hardware_workbench`、`diagnose_runtime_anomalies`、`navigate_hub_panel`、`search_public_web`、`fetch_public_doc`、`inspect_dev_jobs`、`start_isolated_dev_job`、`inspect_dev_job_review`，按模式硬隔离（`help`/`diagnose`/`research` 零运动工具）；`assistant.py` 兼顾快路径与多步工具循环；`knowledge.py` 覆盖 `configs/` 并补齐符号加权、前缀过滤及结构化功能元数据；`research.py` 升级为 SearXNG/Tavily/Brave 优先 + arXiv/GitHub/DuckDuckGo 免密钥回退，SSRF 黑名单兼容 TUN Fake-IP。
+- **隔离开发助手（DevJobs）**：`development.py` 新增 SQLite 持久化（`dev_jobs.sqlite`）、按目标文件 SHA-256 校验合入冲突（无关文件修改不误拦）、24 步多工具循环（`plan`/`list_files`/`search`/`read`/`edits`/`run_check`/`finish`）与 `mobile_typecheck`；`AgentWorkspace.tsx` 增加持久化开发任务抽屉、代码差异着色、记忆分类筛选、工具执行轨迹与一键保存诊断记忆。详细指南见 [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md)。
+
 ## 3. 仓库模块清单
 
 ### 核心包（`packages/`，10 个）

@@ -170,7 +170,15 @@ def test_step_and_stp_conversion_with_freecad_fallback_and_gateway_mount(
         listed = client.get("/api/urdf/custom_meshes").json()
         assert any(it["component_id"] == "step_mount" for it in listed["items"])
 
-        # Mount into URDF assembly and verify parity
+        # A colliding bracket must not replace the installed assembly.
+        invalid = {"custom_attachments": [{"id":"step_mount", "mesh_path":imp_body["visual_mesh"],
+                                            "mount_xyz_m":[0.01, 0.0, 0.05]}]}
+        before = ctx.profile.assembly.model_dump()
+        check = client.post("/api/urdf/preview", json=invalid).json()
+        assert check["conflicts"] and not check["ok"]
+        assert client.post("/api/urdf/assemble", json=invalid).status_code == 400
+        assert ctx.profile.assembly.model_dump() == before
+        # Mount a clear fixture and verify parity
         asm = client.post(
             "/api/urdf/assemble",
             json={
@@ -179,7 +187,7 @@ def test_step_and_stp_conversion_with_freecad_fallback_and_gateway_mount(
                         "id": "step_mount",
                         "name": "fixture_bracket",
                         "parent_link": "link6",
-                        "mount_xyz_m": [0.01, 0.0, 0.05],
+                        "mount_xyz_m": [0.15, 0.0, 0.05],
                         "mount_rpy_rad": [0.0, 0.0, 0.0],
                         "mass_kg": 0.15,
                         "mesh_path": imp_body["visual_mesh"],

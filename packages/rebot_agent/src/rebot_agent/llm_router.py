@@ -77,7 +77,7 @@ MODEL_CATALOG: tuple[ModelSpec, ...] = (
         supports_vision=True,
         context_window="32K",
         tier_tag="本地 4090 D",
-        description="本地 RTX 4090 D 48GB vLLM 视觉语言主模型（训练时自动让出显存热切云端）",
+        description="本地 RTX 4090 D 48GB vLLM 视觉语言主模型（训练时释放显存，云端按次授权）",
     ),
     ModelSpec(
         id="ollama",
@@ -1082,7 +1082,7 @@ class MultiBackendLLMRouter:
                 preferred_order.append(k)
         return preferred_order
 
-    def _build_candidate_chain(self, *, allow_blocking: bool = True) -> list[str]:
+    def _build_candidate_chain(self, *, allow_blocking: bool = True, cloud: bool = False) -> list[str]:
         if self.active_backend == "mock":
             return ["mock"]
 
@@ -1133,6 +1133,15 @@ class MultiBackendLLMRouter:
         order.append("mock")
         deduped: list[str] = []
         for bid in order:
+            spec = self._get_spec(bid)
+            if not spec:
+                continue
+            if spec.protocol != "mock":
+                from urllib.parse import urlsplit
+                host = urlsplit(self._get_effective_base_url(spec)).hostname
+                local = spec.provider_id in ("ollama", "local_vllm") and host in ("127.0.0.1","localhost","::1")
+                if local == cloud:
+                    continue
             if bid and bid not in deduped:
                 deduped.append(bid)
         return deduped
@@ -1359,12 +1368,14 @@ class MultiBackendLLMRouter:
             "max_tokens": max_tokens,
             "stream": True,
         }
+        if messages and str(messages[0].get("content","")).startswith("You are the ReBot Hub engineer"):
+            payload["response_format"] = {"type":"json_object"}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
         url = f"{base_url.rstrip('/')}/chat/completions"
-        with httpx.Client(timeout=httpx.Timeout(timeout_s, connect=10.0)) as client:
+        with httpx.Client(timeout=httpx.Timeout(timeout_s, connect=10.0), trust_env=False) as client:
             with client.stream("POST", url, headers=headers, json=payload) as resp:
                 resp.raise_for_status()
                 for raw_line in resp.iter_lines():
@@ -1637,6 +1648,9 @@ class MultiBackendLLMRouter:
         temperature: float = 0.2,
         max_tokens: int = 2048,
         timeout_s: float = 90.0,
+        cloud: bool = False,
+        vision: bool = False,
+        structured: bool = False,
     ) -> LLMToolTurnResult:
         """Execute one ReAct turn with streaming tokens/thoughts and native tool calling."""
         if self._test_tool_llm is not None:
@@ -1648,8 +1662,10 @@ class MultiBackendLLMRouter:
             )
 
         failover_reasons: list[str] = []
-        for bid in self._build_candidate_chain(allow_blocking=True):
+        for bid in self._build_candidate_chain(allow_blocking=True, cloud=cloud):
             spec = self._get_spec(bid)
+            if vision and spec and not spec.supports_vision:
+                continue
             if spec is None or spec.protocol == "mock":
                 continue
 
@@ -1661,6 +1677,87 @@ class MultiBackendLLMRouter:
                     failover_reasons.append(f"{spec.id} offline")
                     continue
                 try:
+                    if spec.provider_id == "ollama" and not vision:
+                        # Ollama native /api/chat expects tool_calls[].function.arguments as a dict (not JSON string)
+                        # and does not expect OpenAI's tool_call_id field on role="tool" messages.
+                        ollama_messages: list[dict[str, Any]] = []
+                        for m in messages:
+                            mm = dict(m)
+                            if mm.get("role") == "assistant" and isinstance(mm.get("tool_calls"), list):
+                                norm_tcs = []
+                                for tc in mm["tool_calls"]:
+                                    tc_copy = dict(tc)
+                                    fn = dict(tc_copy.get("function") or {})
+                                    raw_a = fn.get("arguments")
+                                    if isinstance(raw_a, str):
+                                        try:
+                                            fn["arguments"] = json.loads(raw_a)
+                                        except json.JSONDecodeError:
+                                            fn["arguments"] = {}
+                                    elif raw_a is None:
+                                        fn["arguments"] = {}
+                                    tc_copy["function"] = fn
+                                    tc_copy.pop("id", None)
+                                    norm_tcs.append(tc_copy)
+                                mm["tool_calls"] = norm_tcs
+                            elif mm.get("role") == "tool":
+                                mm.pop("tool_call_id", None)
+                            ollama_messages.append(mm)
+                        if not tools:
+                            body = {"model": model_id, "messages": ollama_messages, "stream": False, "think": False,
+                                    "options": {"temperature": temperature, "num_predict": max_tokens, "num_ctx": 16384}}
+                            if structured:
+                                body["format"] = "json"
+                            if on_token and not structured:
+                                body["stream"] = True
+                                pieces = []
+                                with httpx.stream("POST", self._ollama_root_url() + "/api/chat", json=body,
+                                                  trust_env=False, timeout=timeout_s) as response:
+                                    response.raise_for_status()
+                                    for line in response.iter_lines():
+                                        if not line:
+                                            continue
+                                        chunk = json.loads(line)
+                                        if chunk.get("error"):
+                                            raise RuntimeError(chunk["error"])
+                                        piece = chunk.get("message", {}).get("content", "")
+                                        if piece:
+                                            pieces.append(piece)
+                                            on_token(piece)
+                                        if chunk.get("done"):
+                                            break
+                                return LLMToolTurnResult(content="".join(pieces), backend_used=spec.id, model_id=model_id)
+                            reply = httpx.post(self._ollama_root_url() + "/api/chat", json=body,
+                                               trust_env=False, timeout=timeout_s)
+                            reply.raise_for_status()
+                            return LLMToolTurnResult(content=reply.json()["message"]["content"],
+                                                     backend_used=spec.id, model_id=model_id)
+                        # Native tool-calling via Ollama /api/chat avoids /v1 think-token bloat on qwen3.
+                        body = {"model": model_id, "messages": ollama_messages, "tools": tools, "stream": False, "think": False,
+                                "options": {"temperature": temperature, "num_predict": max_tokens, "num_ctx": 16384}}
+                        reply = httpx.post(self._ollama_root_url() + "/api/chat", json=body,
+                                           trust_env=False, timeout=timeout_s)
+                        reply.raise_for_status()
+                        msg = reply.json().get("message", {}) or {}
+                        tcs: list[ToolCallRequest] = []
+                        for idx, tc in enumerate(msg.get("tool_calls") or []):
+                            fn = tc.get("function") or {}
+                            raw_args = fn.get("arguments") or {}
+                            if isinstance(raw_args, str):
+                                try:
+                                    raw_args = json.loads(raw_args)
+                                except json.JSONDecodeError:
+                                    raw_args = {}
+                            if fn.get("name"):
+                                tcs.append(ToolCallRequest(
+                                    id=str(tc.get("id") or f"ollama_call_{idx}"),
+                                    name=str(fn["name"]),
+                                    arguments=raw_args if isinstance(raw_args, dict) else {},
+                                ))
+                        content = str(msg.get("content") or "")
+                        if content and on_token and not tcs:
+                            on_token(content)
+                        return LLMToolTurnResult(content=content, tool_calls=tcs, backend_used=spec.id, model_id=model_id)
                     res = self._call_openai_tools_stream(
                         base_url=base_url,
                         api_key="EMPTY",
@@ -1761,7 +1858,7 @@ class MultiBackendLLMRouter:
         image_jpeg: bytes | None = None,
         fallback_reply: str = "",
     ) -> LLMResult:
-        """Invoke active backend with automatic VRAM & multi-provider cloud failover chain."""
+        """Invoke active backend with local-only fallbacks."""
         failover_reasons: list[str] = []
         order = self._build_candidate_chain(allow_blocking=True)
         if self.vram is not None and self.vram.cloud_failover_active:

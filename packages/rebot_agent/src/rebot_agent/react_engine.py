@@ -60,7 +60,9 @@ class EmbodiedReActEngine:
 
     def _build_system_prompt(self, execution_mode: ExecutionMode) -> str:
         orch = self.orchestrator
+        from rebot_contracts.grippers import GRIPPERS
         robot = orch.profile.primary_robot()
+        jaw = GRIPPERS[orch.profile.assembly.end_effector]
         mit = robot.mit_v15
         cs = robot.calibration_status
         sf = orch.bridge.get_safety_status()
@@ -101,9 +103,9 @@ class EmbodiedReActEngine:
         )
         return (
             "你是 **ReBot Agent** —— 运行在 **ReBot Hub (Seeed Studio reBot Arm B601-RS 具身智能工作站)** 上的自主工程与控制智能体。\n"
-            "你具备与 Antigravity 同等的自主感知、多步排查诊断与任务编排能力。\n\n"
+            "依据实际工具结果回答，明确能力边界。\n\n"
             "## 实时具身本体感知\n"
-            f"- **机械臂本体**：B601-RS 6 轴无抱闸 MIT 机械臂（RS06×3 + RS00×4）+ J7 软夹爪 + 双指 4×8 SEN0705 触觉传感器\n"
+            f"- **机械臂本体**：B601-RS 6 轴无抱闸 MIT 机械臂（RS06×3 + RS00×4）+ J7 {jaw.name} · {'双侧 SEN0705' if jaw.tactile else '无触觉，仅 J7 力矩控制'}\n"
             f"- **当前主视觉**：腕部深度相机 `{wrist_cam}`\n"
             f"- **执行上下文**：后端=`{orch.bridge.backend_name}` · 执行模式=`{execution_mode.value}` · 推理模型=`{active_model_label}`\n"
             f"- **实时安全状态**：模式=`{sf.active_mode.name}` · 48V使能=`{sf.motors_enabled}` · 急停=`{sf.estop_latched}` · M6过流=`{sf.m6_fault_latched}`\n"
@@ -121,9 +123,11 @@ class EmbodiedReActEngine:
             "   - 若用户明确要求**重新标定/参数辨识**（如「重新标定重力补偿和参数辨识」），先查参数再调用 `open_calibration_wizard(wizard_type=\"gravity_friction\")`。\n"
             "   - 若用户要求**开启重力补偿测试 / 手动拖动感受重力补偿 / 测试是否还会下坠 / 验证重力补偿效果**，必须调用 `open_calibration_wizard(wizard_type=\"gravity_comp_test\")` 生成**重力补偿手动拖拽测试向导卡片**，并依据工具返回的 `guide_intro` 与 `guide_steps` 输出清晰的功能简介和 5 步操作步骤；**绝不可重复触发 `gravity_friction` 标定扫动**。\n"
             "   - 仅当用户显式指定「全自动悬停 / 5秒定点悬停」时，才调用 `open_calibration_wizard(wizard_type=\"gravity_comp_auto_hover\")`。\n"
+            "   - **夹爪开合行程标定（严禁用 gripper_set 替代）**：只要用户要求「设置夹爪 / 夹爪开合 / 标定夹爪 / 校准夹爪 / 夹爪行程」，必须调用 `open_calibration_wizard(wizard_type=\"gripper\")` 弹出带角度滑块、记录闭合/张开位与保存按钮的交互向导卡片，**绝不可只调用 `control_subsystem(action=\"gripper_set\")` 开关夹爪**。\n"
             "   - **手眼标定三阶段引导**：当用户要求手眼标定但未同时指明具体相机和眼在手上/眼在手外时，调用 `open_calibration_wizard(wizard_type=\"hand_eye\")` 且**不要擅自填充 `cam_id` 或 `mode`**，让系统依次与用户确认「相机型号」→「眼在手上 / 眼在手外」→「标定向导（自动放板于机械臂正前方约 40cm 桌面 / 手动重力拖动）」。\n"
             "   - **拖动示教与指定路径回放**：当用户想拖动示教路径时调用 `start_drag_teach_session`（锁死待命并弹出 `TeachPathCard`，按 `Space` 开始/暂停锁死、`G` 开合夹爪、`Enter` 结束命名）；当处于 `naming` 状态且用户给出名称时调用 `save_drag_teach_path`（重名需询问覆盖或改名）；当用户查看已保存路径时调用 `list_teach_paths`；当用户要求运行/回放指定名称示教路径时调用 `propose_teach_path_replay` 预检并弹出回放卡片。\n"
             "   - **智能视觉抓取与观测位姿交互**：当用户表达「启动视觉抓取 / 视觉抓取桌面物体 / 帮我抓取桌面某物」时，调用 `open_visual_grasp_wizard`（默认 `pose_choice='ask'`）弹出交互卡片并自动展开右侧五联监控——**绝不强行先回 HOME**：若尚未记录默认观测位姿，才引导用户通过 `manage_visual_grasp_pose(action='enter_drag')` 手扶自由拖动摆好观测位姿并用 `record_and_detect` 锁定记录并识别；若已有默认观测位姿（`has_observation_pose=True`），当用户说「开始抓取 / 执行抓取 / 抓取 <物体>」时，必须调用 `manage_visual_grasp_pose(action='execute_grasp', target=...)` 直接执行抓取，**严禁再误调用 `enter_drag` 重新进入自由拖动**！仅当用户明确说「开始拖动 / 重新拖动 / 设新位姿」时才可调用 `enter_drag`；若用户明确说「用默认位姿抓 XX / 沿用默认位姿」则传 `pose_choice='use_default'` 或调用 `manage_visual_grasp_pose(action='use_default_and_detect')`。当用户要求调整 `threshold` / 增删改识别类别 / 切换 `OBB / GraspNet / AnyGrasp` 时，调用 `configure_visual_grasp`（中文类别请自动转为简洁英文小写，如 `水杯->cup`）。\n"
+            "   - **升级版十大技能与积木组合**：① **多物分类收纳**必须调用 `open_sorting_console`（与单物视觉抓取完全独立！）；② **力控技能**（防碰撞巡检 `patrol` / 恒力擦拭 `wipe` / 柔顺轻放 `place` / 人机递物 `handover`）调用 `open_force_skill_wizard`；③ **一键观测准备位**调用 `open_ready_observe_wizard`（共享 `observation_pose_rad`）；④ **全景桌面扫描与 3D 避障建模**调用 `open_panoramic_scan_wizard`；⑤ **动态目标 6D ESKF 追踪**调用 `open_eskf_tracking_console`（纯只读不动臂）；⑥ **体检与 MIT kp/kd 自动调参**调用 `open_doctor_autotune_wizard`（默认 MuJoCo 仿真且需人工确认应用）；⑦ **多技能组合流程**（如“先扫场景再分拣”）调用 `compose_skill_graph` 构建双层 `kind='skill'` 积木任务图。\n"
             "4. **铁律（严禁空口声称已生成卡片）**：仅输出文字绝不会在界面弹出任何审批/向导卡片！只要本轮需要为用户提供操作卡片（如标定、悬停自测、技能执行），**必须在本轮实际调用对应工具**（如 `open_calibration_wizard` / `propose_skill_execution`）。一旦卡片工具返回成功，禁止重复调用任何工具，直接给出简洁中文说明即可。\n"
             "5. **禁止输出重复文本或伪造卡片**：只输出一次最终简洁说明，**严禁在正文里手写 `[安全审批卡片]`、编造不存在的快捷键（如 `Ctrl+S`、`Esc`、`Enter`）或未测量的系数数值**——真实交互卡片由系统自动附着在消息下方。"
         )
@@ -208,7 +212,8 @@ class EmbodiedReActEngine:
         matched_skill = ""
 
         deterministic_final_reply: str | None = None
-        for step_idx in range(self.max_steps):
+        limit = self.max_steps + (4 if len(message)>150 else 0)
+        for step_idx in range(limit):
             step_has_tokens = False
 
             def _on_thought(delta: str) -> None:
@@ -226,14 +231,14 @@ class EmbodiedReActEngine:
                     step_has_tokens = True
                     _emit({"type": "token", "delta": delta})
 
-            use_tools = [] if (step_idx >= (self.max_steps - 1) or last_card is not None) else tools_schema
+            use_tools = [] if (step_idx >= (limit - 1) or last_card is not None) else tools_schema
             res = self.orchestrator.llm_router.chat_with_tools_stream(
                 messages=messages,
                 tools=use_tools,
                 on_token=_on_token,
                 on_thought=_on_thought,
                 temperature=0.2,
-                max_tokens=2048,
+                max_tokens=3072 if limit>self.max_steps else 2048,
             )
             if res.backend_used:
                 backend_used = res.backend_used
@@ -263,7 +268,7 @@ class EmbodiedReActEngine:
                 if (
                     last_card is None
                     and not ghost_card_retried
-                    and step_idx < (self.max_steps - 1)
+                    and step_idx < (limit - 1)
                     and _claims_ghost_card(res.content or "")
                 ):
                     ghost_card_retried = True

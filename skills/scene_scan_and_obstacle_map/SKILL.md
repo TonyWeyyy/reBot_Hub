@@ -2,14 +2,17 @@
 name: scene_scan_and_obstacle_map
 title: 全景桌面扫描与 3D 避障建模
 category: 感知巡检
-description: 移动至全景观测位，扫描桌面全部物体、运行 6D ESKF 滤波并生成 CBF-QP 3D 球体障碍场发布到 L0 实时核。
-triggers: ["全景扫描", "障碍物建模", "更新障碍", "扫描桌面", "obstacle map", "scene scan"]
+description: 支持 2–5 个独立示教的全景观测视角，逐点采集并在 base_link 下做 3D 空间去重融合，生成统一 ObstacleField 发布至 L0 100 Hz CBF-QP 并在 3D 数字孪生高亮显示。
+triggers: ["全景扫描", "障碍物建模", "更新障碍", "多视角扫描", "3D避障建模", "obstacle map", "scene scan"]
 risk_tier: L1_SIM_OR_FILTER
 ---
 
 # 全景桌面扫描与 3D 避障建模
 
-1. 抬臂至观测准备位；
-2. 调用 `perception.detect_scene` 识别全部桌面物体；
-3. 调用 `perception.track_6d_eskf` 平滑 6D 位姿估计；
-4. 调用 `perception.update_obstacles` 将 3D 避障场下发至 L0 100 Hz CBF-QP。
+## 这是干嘛用的
+解决单视角盲区问题。机械臂依次前往多个用户设定的观测视角拍摄桌面物体，把不同角度看到的同一物体去重融合为一份准确的 3D 避障场，同步给 L0 实时核 CBF-QP 防撞与 3D 数字孪生显示。
+
+## 操作步骤
+1. 在卡片中查看预设「左 / 中 / 右」视角，也可点击 **「拖动新增观测视角」** 自定义 2–5 个查看位置；
+2. 点击 **「3D 孪生预演」** 或 **「批准执行」** 开始多视角扫查与融合；
+3. 完成后切换到 **「3D 数字孪生」** 面板勾选 `障碍物` 图层查看融合后的避障球体/包络框。

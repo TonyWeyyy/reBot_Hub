@@ -15,6 +15,7 @@ class FeedbackWatch:
     def __init__(self, cfg):
         self.not_before = time.time()
         self._mono_not_before = time.monotonic()
+        self.drive_status = {}
         self.rx = {m.motor_id: 0. for m in cfg.motors}
         self._mono_rx = {m.motor_id: 0. for m in cfg.motors}
         if len(self.rx) != 7:
@@ -31,21 +32,38 @@ class FeedbackWatch:
             sock.close()
             raise
 
-    def fresh_ids(self):
+    def fresh_ids(self, max_age_s: float = 0.020):
         now = time.time()
         mono_now = time.monotonic() if hasattr(self, "_mono_rx") else 0.0
         mono_rx = getattr(self, "_mono_rx", None)
         mono_nb = getattr(self, "_mono_not_before", 0.0)
+        limit = max(0.0, float(max_age_s))
         fresh = []
         for mid, ts in self.rx.items():
-            if ts >= self.not_before and 0 <= now - ts <= .020:
+            if ts >= self.not_before and 0 <= now - ts <= limit:
                 fresh.append(mid)
             elif mono_rx is not None and (now < self.not_before or now < ts):
                 # Fallback to monotonic receive time only when CLOCK_REALTIME jumped backward (NTP step).
                 mts = mono_rx.get(mid, 0.0)
-                if mts >= mono_nb and 0 <= mono_now - mts <= .020:
+                if mts >= mono_nb and 0 <= mono_now - mts <= limit:
                     fresh.append(mid)
         return tuple(fresh)
+
+    def ages_s(self) -> dict[int, float]:
+        now = time.time()
+        mono_now = time.monotonic() if hasattr(self, "_mono_rx") else 0.0
+        mono_rx = getattr(self, "_mono_rx", None)
+        mono_nb = getattr(self, "_mono_not_before", 0.0)
+        ages: dict[int, float] = {}
+        for mid, ts in self.rx.items():
+            if ts >= self.not_before and now >= ts:
+                ages[mid] = float(now - ts)
+            elif mono_rx is not None and (now < self.not_before or now < ts):
+                mts = mono_rx.get(mid, 0.0)
+                ages[mid] = float(mono_now - mts) if (mts >= mono_nb and mono_now >= mts) else float("inf")
+            else:
+                ages[mid] = float("inf")
+        return ages
 
     def recent(self):
         mono_rx = getattr(self, "_mono_rx", None)
@@ -59,6 +77,9 @@ class FeedbackWatch:
                     if level == socket.SOL_SOCKET and kind == 35:
                         sec, ns = struct.unpack("=qq", stamp)
                         self.rx[mid] = sec + ns * 1e-9
+                        # Type 2 extended ID: bits 23..22 drive mode, 21..16 faults.
+                        if hasattr(self, "drive_status"):
+                            self.drive_status[mid] = (struct.unpack_from("=I", raw)[0] >> 16) & 255
                         if mono_rx is not None:
                             mono_rx[mid] = time.monotonic()
         except BlockingIOError:

@@ -1,3 +1,8 @@
+import { completedDynamicStep, type DynamicRun } from "./utils/dynamicCalibration";
+import { agentId, AgentWorkspace, AssistantText, Evidence } from "./components/AgentWorkspace";
+import { HubActionDialog, type HubActionDialogState } from "./components/HubActionDialog";
+import { PalmTrackingWindow } from "./components/PalmTrackingWindow";
+import type { AgentOptions, AgentExtras, HardwareCombination } from "@rebot/protocol-sdk";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -13,6 +18,7 @@ import {
   ExternalLink,
   GitBranch,
   Home,
+  LayoutGrid,
   Maximize2,
   Mic,
   MicOff,
@@ -20,7 +26,9 @@ import {
   OctagonAlert,
   PanelLeftClose,
   PanelLeftOpen,
+  Paperclip,
   Play,
+  Plus,
   Power,
   PowerOff,
   QrCode,
@@ -50,6 +58,7 @@ import {
   type PairingQRInfo,
   type PluginManifest,
   type SkillItem,
+  type TaughtPathMeta,
   type UICardSchema,
 } from "@rebot/protocol-sdk";
 import {
@@ -76,6 +85,7 @@ import { TwinVisualGraspBar } from "./components/TwinVisualGraspBar";
 import { CartesianImpedanceLiveBar, CartesianImpedancePanel } from "./components/CartesianImpedancePanel";
 import { TcpPivotLiveBar, TcpPivotPanel } from "./components/TcpPivotPanel";
 import { SkillsLibraryView } from "./components/SkillsLibraryView";
+import { HardwareProfiles } from "./components/HardwareProfiles";
 import { UrdfHotSwapCard } from "./components/UrdfHotSwapCard";
 import { UsbCameraAssignCard } from "./components/UsbCameraAssignCard";
 import {
@@ -88,6 +98,7 @@ import { installStudioTooltips } from "./utils/studioTooltip";
 type TabId = "monitor" | "twin" | "skills" | "graph" | "urdf" | "motors" | "calib" | "mlrl" | "mcap";
 
 interface ChatEntry {
+  extra?:AgentExtras;
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -251,6 +262,10 @@ export const App: React.FC = () => {
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [agentWsTab, setAgentWsTab] = useState("");
+  const [agentWsMeta, setAgentWsMeta] = useState<{ pendingReviewCount: number; filesCount?: number }>({ pendingReviewCount: 0 });
+  const composerFileRef = useRef<HTMLInputElement | null>(null);
+  const prevHandEyeActiveRef = useRef(false);
   const [modelSearch, setModelSearch] = useState("");
   const [modelSwitchingId, setModelSwitchingId] = useState<string | null>(null);
   const [modelSettingsFocus, setModelSettingsFocus] = useState<{
@@ -475,14 +490,66 @@ export const App: React.FC = () => {
   const [connected, setConnected] = useState(false);
   const [snapshot, setSnapshot] = useState<HubStateSnapshot | null>(null);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>("SIM_RUN");
-  const [profiles, setProfiles] = useState<
-    Array<{ profile_id: string; description: string; assembly: Record<string, string>; wrist?: {camera: string; mount: string} | null; active: boolean }>
-  >([]);
+  const [profiles, setProfiles] = useState<Awaited<ReturnType<ReBotClient["getProfiles"]>>["profiles"]>([]);
+  const [actionDialog, setActionDialog] = useState<HubActionDialogState | null>(null);
+  const switchHardware = async (id: string) => {
+    const report = await client.previewHardware({}, id);
+    const targetName = profiles.find((p) => p.profile_id === id)?.description || id;
+    await new Promise<void>((resolve, reject) => {
+      setActionDialog({
+        mode: "diff",
+        title: `切换硬件档案：${targetName}`,
+        preview: report,
+        confirmLabel: "确认切换",
+        onCancel: () => {
+          setActionDialog(null);
+          resolve();
+        },
+        onConfirm: () => {
+          setActionDialog(null);
+          client
+            .switchProfile(id)
+            .then(async () => {
+              await refreshMetadata();
+              setProfileRev((v) => v + 1);
+              resolve();
+            })
+            .catch(reject);
+        },
+      });
+    });
+  };
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [taughtPaths, setTaughtPaths] = useState<TaughtPathMeta[]>([]);
   const [graph, setGraph] = useState<HybridTaskGraphSpec>(DEFAULT_GRAPH);
 
   // Chat state
+  const [agentOptions,setAgentOptions]=useState<AgentOptions>(()=>({mode:"auto",panel:"",control:"",session_id:agentId(),request_id:"",web:false,cloud:false,share:false}));
+  const lastControl=useRef("");
+  const draftContext=useRef<HardwareCombination|undefined>(undefined);
+  useEffect(()=>{
+    const remember=(event:Event)=>{
+      const target=(event.target as HTMLElement)?.closest?.(".rb-card button, .rb-card select, .rb-card input, .rb-card summary, .rb-card label");
+      if(target && !target.closest(".rb-composer-wrap,.rb-chat-list")){
+        lastControl.current=[target.closest(".rb-card")?.querySelector("strong,.rb-card-title")?.textContent,
+          target.closest(".rb-field")?.querySelector("label")?.textContent,target.getAttribute("title")||target.textContent].filter(Boolean).join(" · ").slice(0,100);
+      }
+    };
+    const draft=(event:Event)=>{draftContext.current=(event as CustomEvent).detail};
+    document.addEventListener("pointerdown",remember);
+    window.addEventListener("hub-draft",draft);
+    return ()=>{document.removeEventListener("pointerdown",remember);window.removeEventListener("hub-draft",draft)};
+  },[]);
+  const gotoFeature=(panel:string,key:string)=>{
+    openPanel(panel as TabId);
+    window.setTimeout(()=>{
+      const element=document.getElementById("hub-"+key);
+      if(element instanceof HTMLDetailsElement)element.open=true;
+      element?.scrollIntoView({behavior:"smooth",block:"center"});
+      element?.animate([{outline:"2px solid #378cf8"},{outline:"2px solid transparent"}],{duration:1700});
+    },180);
+  };
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const chatListRef = useRef<HTMLDivElement | null>(null);
@@ -564,9 +631,28 @@ export const App: React.FC = () => {
   });
   const confirmResolverRef = useRef<((ok: boolean) => void) | null>(null);
   const [profileRev, setProfileRev] = useState<number>(0);
-  const [dynStepByHash, setDynStepByHash] = useState<Record<string, 0 | 1 | 2>>({});
+  const [dynStep, setDynStep] = useState<0 | 1 | 2>(0);
+  const [dynRun, setDynRun] = useState<DynamicRun | null>(null);
+  const dynKey = JSON.stringify([snapshot?.backend, snapshot?.assembly_hash, profileRev,
+    snapshot?.safety?.right_wall_signature, snapshot?.safety?.right_wall_measurements,
+    snapshot?.safety?.safety_fault_epoch]);
+  const locked = Boolean(snapshot?.safety?.estop_latched || snapshot?.safety?.m6_fault_latched
+    || snapshot?.safety?.rt_connected === false);
+  useEffect(() => {
+    setDynStep(0);
+    setDynRun(null);
+  }, [dynKey, locked]);
+  useEffect(() => {
+    if (!dynRun) return;
+    const step = completedDynamicStep(dynRun, dynKey, locked, snapshot?.active_graph);
+    if (step === null) return;
+    setDynStep(step);
+    setDynRun(null);
+  }, [dynKey, dynRun, locked, snapshot?.active_graph]);
   const prevConnectedRef = useRef<boolean>(false);
   const palmStateRef = useRef<HubStateSnapshot["palm_follow"] | undefined>(undefined);
+  const [palmWindowMinimized, setPalmWindowMinimized] = useState(false);
+  const prevPalmActiveRef = useRef(false);
   const twinStateRef = useRef<HubStateSnapshot["twin_teleop"] | undefined>(undefined);
   const tcpPivotStateRef = useRef<HubStateSnapshot["tcp_pivot"] | undefined>(undefined);
   const teachStateRef = useRef<HubStateSnapshot["free_teach"] | undefined>(undefined);
@@ -580,6 +666,20 @@ export const App: React.FC = () => {
   const graphCardMapRef = useRef<Record<string, string>>({});
   const seenCompletedRunsRef = useRef<Set<string> | null>(null);
   palmStateRef.current = snapshot?.palm_follow;
+  useEffect(() => {
+    const isActive = Boolean(snapshot?.palm_follow?.active);
+    if (isActive && !prevPalmActiveRef.current) {
+      setPalmWindowMinimized(false);
+    }
+    prevPalmActiveRef.current = isActive;
+  }, [snapshot?.palm_follow?.active]);
+  useEffect(() => {
+    const heActive = Boolean(snapshot?.handeye_session?.active);
+    if (heActive && !prevHandEyeActiveRef.current) {
+      openPanel("calib");
+    }
+    prevHandEyeActiveRef.current = heActive;
+  }, [snapshot?.handeye_session?.active, openPanel]);
   twinStateRef.current = snapshot?.twin_teleop;
   tcpPivotStateRef.current = snapshot?.tcp_pivot;
   teachStateRef.current = snapshot?.free_teach;
@@ -656,6 +756,18 @@ export const App: React.FC = () => {
       opts?: { disable_on_done?: boolean }
     ) => {
       let res: unknown = null;
+      if (op === "clear_estop" && snapshot?.backend === "real") {
+        if (!snapshot.safety?.reset_ready) {
+          setUiError(snapshot.safety?.reset_blockers?.join(" · ") || "请等待实时层确认复位条件");
+          return null;
+        }
+        if (!await requestConfirm({
+          title: "手动复位急停及故障", tone: "danger", badge: "48V REAL",
+          description: "复位会清除锁存，不会恢复旧任务或启动归位。",
+          checklist: ["已排除现场故障，确认运动范围内无人", "七轴位置与实体姿态一致，机械臂已静止"],
+          confirmLabel: "确认复位",
+        })) return null;
+      }
       if (op === "disable") {
         setUiError("");
         try {
@@ -694,7 +806,7 @@ export const App: React.FC = () => {
       }
       return res;
     },
-    [client, runSafe, requestConfirm, reportError]
+    [client, runSafe, requestConfirm, reportError, snapshot?.backend, snapshot?.safety]
   );
 
   const refreshMetadata = useCallback(async () => {
@@ -714,6 +826,7 @@ export const App: React.FC = () => {
       setPairing(qrRes);
       setModelCatalog(mdlRes.models);
       setModelProviders(mdlRes.providers);
+      void client.listTeachPaths().then((r) => setTaughtPaths(r.paths ?? [])).catch(() => {});
       if (mdlRes.llm) {
         setLlmFallback(mdlRes.llm);
         setSnapshot((prev) => (prev ? { ...prev, llm: mdlRes.llm } : prev));
@@ -734,6 +847,9 @@ export const App: React.FC = () => {
           snap.backend,
           snap.mock_sensors,
           snap.safety?.estop_latched,
+          snap.safety?.reset_ready,
+          snap.safety?.home_status,
+          snap.safety?.safety_fault_epoch,
           snap.safety?.m6_fault_latched,
           snap.safety?.watchdog_tripped,
           snap.safety?.can_consecutive_failures,
@@ -1327,6 +1443,8 @@ export const App: React.FC = () => {
   const sendChat = async (text?: string) => {
     const msg = (text ?? chatInput).trim();
     if (!msg || chatBusy) return;
+    const options={...agentOptions,request_id:agentId(),panel:activePanel||"",control:lastControl.current,draft:draftContext.current};
+    setAgentOptions({...agentOptions,cloud:false,web:false,share:false,image:"",attachment:""});
     setChatInput("");
     const assistantTempId = `stream_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setMessages((prev) => [
@@ -1375,23 +1493,19 @@ export const App: React.FC = () => {
           updateStreamMsg((cur) => ({ ...cur, card: ev.card }));
           if (ev.card.card_type === "VisualGraspCard" || ev.card.card_id.startsWith("wizard_grasp_")) {
             openPanel("monitor");
-          } else if (
-            ev.card.card_id.startsWith("wizard_he_") &&
-            !ev.card.card_id.startsWith("wizard_he_cam_") &&
-            !ev.card.card_id.startsWith("wizard_he_mode_")
-          ) {
+          } else if (ev.card.card_id.startsWith("wizard_he_")) {
             openPanel("calib");
           }
         } else if (ev.type === "graph") {
           setGraph(ev.graph);
           updateStreamMsg((cur) => ({ ...cur, graph: ev.graph }));
         }
-      });
+      },undefined,options);
 
       if (res.proposed_graph) {
         setGraph(res.proposed_graph);
       }
-      const resOpenPanel = (res as unknown as { extra?: { open_panel?: string } }).extra?.open_panel;
+      const resOpenPanel = res.extra?.mode ? undefined : res.extra?.open_panel;
       if (resOpenPanel === "twin" || res.reflex_action === "visual_grasp_twin_rehearse") {
         setRehearsalProgress(0);
         setRehearsalPlaying(true);
@@ -1402,17 +1516,12 @@ export const App: React.FC = () => {
         res.approval_card?.card_id.startsWith("wizard_grasp_")
       ) {
         openPanel("monitor");
-      } else if (
-        res.approval_card &&
-        res.approval_card.card_id.startsWith("wizard_he_") &&
-        !res.approval_card.card_id.startsWith("wizard_he_cam_") &&
-        !res.approval_card.card_id.startsWith("wizard_he_mode_")
-      ) {
+      } else if (res.approval_card && res.approval_card.card_id.startsWith("wizard_he_")) {
         openPanel("calib");
       }
       updateStreamMsg((cur) => ({
         ...cur,
-        id: res.turn_id || cur.id,
+        id: res.turn_id || cur.id, extra:res.extra,
         streaming: false,
         statusText: "",
         content: res.reply || cur.content,
@@ -1428,11 +1537,11 @@ export const App: React.FC = () => {
     } catch (streamErr) {
       // Fallback gracefully to synchronous /api/agent/chat if SSE stream interrupted
       try {
-        const res: AgentTurnResponse = await client.chat(msg, executionMode);
+        const res: AgentTurnResponse = await client.chat(msg, executionMode,options);
         if (res.proposed_graph) {
           setGraph(res.proposed_graph);
         }
-        const fbOpenPanel = (res as unknown as { extra?: { open_panel?: string } }).extra?.open_panel;
+        const fbOpenPanel = res.extra?.mode ? undefined : res.extra?.open_panel;
         if (fbOpenPanel === "twin" || res.reflex_action === "visual_grasp_twin_rehearse") {
           setRehearsalProgress(0);
           setRehearsalPlaying(true);
@@ -1446,7 +1555,7 @@ export const App: React.FC = () => {
         }
         updateStreamMsg((cur) => ({
           ...cur,
-          id: res.turn_id || cur.id,
+          id: res.turn_id || cur.id, extra:res.extra,
           streaming: false,
           statusText: "",
           content: res.reply,
@@ -2225,7 +2334,8 @@ export const App: React.FC = () => {
     } else if (dynNode) {
       const ns = dynNode[1];
       const out = (ns.output || {}) as Record<string, unknown>;
-      const phase = String(out.phase || "full_collect_and_id");
+      const defParams = (nodeDefs.get(dynNode[0])?.params || {}) as Record<string, unknown>;
+      const phase = String(out.phase || defParams.phase || "full_collect_and_id");
       const preflight = (out.preflight_report && typeof out.preflight_report === "object"
         ? out.preflight_report
         : null) as Record<string, unknown> | null;
@@ -2267,15 +2377,21 @@ export const App: React.FC = () => {
         const spdInfo = (out.spd_info as Record<string, unknown> | undefined) || {};
         const accepted = Boolean(out.accepted);
         const appliedRt = Boolean(out.applied_to_rt);
+        const candidateReady = Boolean(out.candidate_ready);
         const persisted = Boolean(out.profile_persisted);
         const rmseStr = typeof valM.rmse_nm === "number" ? `${valM.rmse_nm.toFixed(4)} Nm` : "-";
         const r2Str = typeof valM.r2 === "number" ? valM.r2.toFixed(4) : "-";
+        const stateLabel = appliedRt
+          ? `已热生效至 L0 RT (_id_arm6_model)${persisted ? "，已持久化" : ""}`
+          : candidateReady
+          ? "候选模型已暂存（请到「标定与调参」点击「④ 验证并应用候选模型」生效）"
+          : "未生效至 RT";
         resultText =
           `${accepted ? "✅" : "⚠️"} **阶段二物理可行性 SDP 全动力学辨识${accepted ? "完成并验收通过" : "未通过验收"}**：` +
           `cond=${String(suff.cond_norm ?? "-")} · 验证 RMSE=${rmseStr} · R²=${r2Str} · M(q)正定=${String(spdInfo.n_spd ?? 0)}/${String(spdInfo.n_poses ?? 0)}。\n` +
           `- 库仑摩擦 fc (Nm)：\`${fmtArr(out.fc_nm)}\`\n` +
           `- 粘滞摩擦 fv (Nms/rad)：\`${fmtArr(out.fv_nms_rad)}\`\n` +
-          `- 状态：${appliedRt ? "已热生效至 L0 RT (_id_arm6_model)" : "未生效至 RT"}${persisted ? "，已持久化" : ""}`;
+          `- 状态：${stateLabel}`;
         resultCard = {
           card_id: `res_${ag.run_id}`,
           card_type: "ResultSummaryCard",
@@ -2336,8 +2452,11 @@ export const App: React.FC = () => {
           { match: "触觉合力", fallbackName: "触觉合力", value: `${res.total_force_adc.toFixed(1)} ADC` },
         ]);
         setCardStatus(card.card_id, {
-          tone: "ok",
-          text: `已${label} → 当前 ${res.current_gripper_deg.toFixed(1)}° · 触觉 ${res.total_force_adc.toFixed(1)} ADC`,
+          tone: res.contact_stopped ? "warn" : "ok",
+          text:
+            res.contact_stopped && res.note
+              ? `${res.note} · 触觉 ${res.total_force_adc.toFixed(1)} ADC`
+              : `已${label} → 当前 ${res.current_gripper_deg.toFixed(1)}° · 触觉 ${res.total_force_adc.toFixed(1)} ADC`,
           busy: false,
         });
       } catch (err) {
@@ -2379,6 +2498,108 @@ export const App: React.FC = () => {
   const handleCardAction = async (action: string, card: UICardSchema) => {
     const graphIdField = card.fields.find((f) => f.name === "graph_id")?.value;
     await runSafe(`审批卡片操作 (${action})`, async () => {
+      // ── Overhauled Skills Actions ──
+      if (action.startsWith("ws_teach_enter_drag:")) {
+        const tgt = action.slice("ws_teach_enter_drag:".length);
+        const r = (await client.workspaceTeachEnterDrag(tgt)) as { skill_workspace?: Record<string, unknown> };
+        if (r.skill_workspace) setSnapshot((prev) => (prev ? { ...prev, skill_workspace: r.skill_workspace as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: `已进入自由拖动示教 (${tgt})，摆好位置后点击「锁定并记录点位」`, busy: false });
+        return;
+      }
+      if (action.startsWith("ws_teach_record:")) {
+        const tgt = action.slice("ws_teach_record:".length);
+        const r = (await client.workspaceTeachRecord(tgt)) as { pos_m?: number[]; skill_workspace?: Record<string, unknown>; sorting_session?: Record<string, unknown> };
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(r.skill_workspace ? { skill_workspace: r.skill_workspace as never } : {}),
+                ...(r.sorting_session ? { sorting_session: r.sorting_session as never } : {}),
+              }
+            : prev
+        );
+        setCardStatus(card.card_id, { tone: "ok", text: `已记录点位 ${tgt}${r.pos_m ? ` (${r.pos_m.join(", ")} m)` : ""}`, busy: false });
+        return;
+      }
+      if (action === "ws_teach_cancel") {
+        const r = (await client.workspaceTeachCancelDrag()) as { skill_workspace?: Record<string, unknown> };
+        if (r.skill_workspace) setSnapshot((prev) => (prev ? { ...prev, skill_workspace: r.skill_workspace as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: "已取消拖动并锁紧保位", busy: false });
+        return;
+      }
+      if (action === "handover_confirm_release") {
+        await client.confirmHandoverRelease();
+        setCardStatus(card.card_id, { tone: "ok", text: "已发送「已接住 · 松爪」信号", busy: false });
+        return;
+      }
+      if (action === "pano_reset_presets") {
+        const r = await client.updateSkillWorkspaceConfig({ reset_panoramic_presets: true });
+        setSnapshot((prev) => (prev ? { ...prev, skill_workspace: r.skill_workspace as never } : prev));
+        setCardStatus(card.card_id, { tone: "ok", text: "已恢复左/中/右全景观测视角预设", busy: false });
+        return;
+      }
+      if (action === "mit_autotune_run_sim") {
+        setCardStatus(card.card_id, { tone: "info", text: "正在运行中文体检与 MuJoCo 闭环仿真调参…", busy: true });
+        const r = (await client.runMitAutotune({ backend: "mujoco" })) as { mit_autotune?: Record<string, unknown>; summary?: string };
+        if (r.mit_autotune) setSnapshot((prev) => (prev ? { ...prev, mit_autotune: r.mit_autotune as never } : prev));
+        setCardStatus(card.card_id, { tone: "ok", text: r.summary || "仿真调参完成，请核对 6 轴对比表后手动确认应用", busy: false });
+        return;
+      }
+      if (action === "mit_autotune_apply") {
+        const r = (await client.applyMitAutotune()) as { mit_autotune?: Record<string, unknown> };
+        if (r.mit_autotune) setSnapshot((prev) => (prev ? { ...prev, mit_autotune: r.mit_autotune as never } : prev));
+        setCardStatus(card.card_id, { tone: "ok", text: "已确认应用并持久化 MIT kp/kd 增益", busy: false });
+        return;
+      }
+      if (action === "mit_autotune_rollback") {
+        const r = (await client.rollbackMitAutotune()) as { mit_autotune?: Record<string, unknown> };
+        if (r.mit_autotune) setSnapshot((prev) => (prev ? { ...prev, mit_autotune: r.mit_autotune as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: "已回滚至上一组 MIT 增益", busy: false });
+        return;
+      }
+      if (action === "sorting_plan") {
+        const r = (await client.planSorting({ rescan: true })) as { sorting_session?: Record<string, unknown>; summary?: string };
+        if (r.sorting_session) setSnapshot((prev) => (prev ? { ...prev, sorting_session: r.sorting_session as never } : prev));
+        setCardStatus(card.card_id, { tone: "ok", text: r.summary || "已生成批量分拣计划", busy: false });
+        return;
+      }
+      if (action === "sorting_execute") {
+        const r = (await client.executeSorting({ execution_mode: executionMode })) as { sorting_session?: Record<string, unknown> };
+        if (r.sorting_session) setSnapshot((prev) => (prev ? { ...prev, sorting_session: r.sorting_session as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: `已启动批量分拣 (${executionMode})`, busy: false });
+        return;
+      }
+      if (action === "sorting_cancel") {
+        const r = (await client.cancelSorting()) as { sorting_session?: Record<string, unknown> };
+        if (r.sorting_session) setSnapshot((prev) => (prev ? { ...prev, sorting_session: r.sorting_session as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: "已中止分拣任务", busy: false });
+        return;
+      }
+      if (action === "sorting_enter_drag_zone") {
+        const r = (await client.workspaceTeachEnterDrag("sorting_zone", "示教分区")) as { skill_workspace?: Record<string, unknown> };
+        if (r.skill_workspace) setSnapshot((prev) => (prev ? { ...prev, skill_workspace: r.skill_workspace as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: "已进入拖动示教分区，摆好投放区后点「锁定并保存分区」", busy: false });
+        return;
+      }
+      if (action === "sorting_record_zone") {
+        const r = (await client.workspaceTeachRecord("sorting_zone", "示教分区")) as { sorting_session?: Record<string, unknown> };
+        if (r.sorting_session) setSnapshot((prev) => (prev ? { ...prev, sorting_session: r.sorting_session as never } : prev));
+        setCardStatus(card.card_id, { tone: "ok", text: "已保存新分拣目标区", busy: false });
+        return;
+      }
+      if (action === "eskf_start") {
+        const r = (await client.startEskfTracking({})) as { eskf_tracking?: Record<string, unknown> };
+        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
+        openPanel("monitor");
+        setCardStatus(card.card_id, { tone: "ok", text: "已启动后台 6D ESKF 追踪（只读不动臂）", busy: false });
+        return;
+      }
+      if (action === "eskf_stop") {
+        const r = (await client.stopEskfTracking()) as { eskf_tracking?: Record<string, unknown> };
+        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: "已停止 6D ESKF 追踪", busy: false });
+        return;
+      }
       if (
         (action === "approve_run" || action === "approve_run_real" || action === "approve_run_sim") &&
         typeof graphIdField === "string"
@@ -2996,13 +3217,29 @@ export const App: React.FC = () => {
         } catch (err) {
           setCardStatus(card.card_id, { tone: "danger", text: parseApiErrorMessage(err), busy: false });
         }
-      } else if (action === "gripper_save_range") {
-        setCardStatus(card.card_id, { tone: "info", text: "正在保存夹爪行程并热更新…", busy: true });
+      } else if (action === "gripper_save_range" || action === "gripper_confirm_current") {
+        const confirmCurrent = action === "gripper_confirm_current";
+        setCardStatus(card.card_id, {
+          tone: "info",
+          text: confirmCurrent ? "正在确认当前已验收夹爪行程…" : "正在保存夹爪行程并热更新…",
+          busy: true,
+        });
         try {
-          const res = await client.saveGripperRange({});
+          const res = await client.saveGripperRange(confirmCurrent ? { confirm_current: true } : {});
+          if (res.calibration_status) {
+            setSnapshot((prev) =>
+              prev ? { ...prev, calibration_status: res.calibration_status } : prev
+            );
+          }
+          // Refresh visual grasp session immediately so stale_calibrations clears without delay
+          void client.getVisionGraspSession().then((vg) => {
+            setSnapshot((prev) =>
+              prev && vg.vision_grasp_session ? { ...prev, vision_grasp_session: vg.vision_grasp_session } : prev
+            );
+          }).catch(() => undefined);
           const nextFields: Array<{ match: string; fallbackName: string; value: unknown }> = [
             { match: "配置", fallbackName: "当前配置 闭合/张开", value: `${res.closed_deg}° / ${res.open_deg}°` },
-            { match: "草稿", fallbackName: "草稿 闭合/张开", value: "已应用并持久化" },
+            { match: "草稿", fallbackName: "草稿 闭合/张开", value: confirmCurrent ? "已沿用当前行程" : "已应用并持久化" },
           ];
           if (typeof res.current_gripper_deg === "number") {
             nextFields.unshift({
@@ -3016,9 +3253,14 @@ export const App: React.FC = () => {
             nextFields,
             card.title.replace(/（已保存）$/, "") + "（已保存）"
           );
+          const needsWall = res.right_wall_verified === false;
           setCardStatus(card.card_id, {
-            tone: "ok",
-            text: `✅ 新行程 [${res.closed_deg}°, ${res.open_deg}°] 已保存并热更新，可点「测试闭合 / 测试张开」验证`,
+            tone: needsWall ? "warn" : "ok",
+            text: needsWall
+              ? `⚠️ 新行程 [${res.closed_deg}°, ${res.open_deg}°] 已保存，但装配签名已改变：请前往「电机与总线 → 右侧边界现场验收」重新核对（${res.right_wall_reason || "签名不符"}）`
+              : confirmCurrent
+              ? `✅ 已沿用当前行程 [${res.closed_deg}°, ${res.open_deg}°] 并清除 gripper_stale（未改动装配签名）`
+              : `✅ 新行程 [${res.closed_deg}°, ${res.open_deg}°] 已保存并热更新，可点「测试闭合 / 测试张开」验证`,
             busy: false,
           });
           setMessages((prev) => [
@@ -3026,7 +3268,11 @@ export const App: React.FC = () => {
             {
               id: `grip_save_${Date.now()}`,
               role: "assistant",
-              content: `✅ 已保存新夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]**（持久化=${res.profile_persisted}），已热更新至 L0 守护与手掌捏合映射。`,
+              content: needsWall
+                ? `⚠️ 已保存新夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]**（持久化=${res.profile_persisted}）。因行程改变导致整机装配签名更新，请前往 **电机与总线 → 右侧边界现场验收** 重新核对后再执行视觉抓取。`
+                : confirmCurrent
+                ? `✅ 已确认沿用当前夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]** 并清除 \`gripper_stale\`，右侧边界验收签名保持不变。`
+                : `✅ 已保存新夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]**（持久化=${res.profile_persisted}），已热更新至 L0 守护与手掌捏合映射。`,
             },
           ]);
         } catch (err) {
@@ -3542,6 +3788,8 @@ export const App: React.FC = () => {
     const js = snapshot.joint_state;
     const rad = Array.isArray(js?.q_act_rad) ? js.q_act_rad : [];
     const jointsDeg = rad.length === 6 ? rad.map((r) => (r * 180) / Math.PI) : undefined;
+    const tauExtArr = Array.isArray(js?.tau_ext_gmo_nm) ? js.tau_ext_gmo_nm : [];
+    const tauExtNormNm = Math.sqrt(tauExtArr.reduce((acc, v) => acc + Number(v || 0) ** 2, 0));
     return {
       gripperDeg: typeof js?.gripper_deg === "number" ? js.gripper_deg : undefined,
       jointsDeg,
@@ -3556,6 +3804,13 @@ export const App: React.FC = () => {
       visionGraspSession: snapshot.vision_grasp_session,
       detectedObjects: snapshot.detected_objects ?? [],
       tactileOnline: snapshot.tactile?.sensor_ok ?? snapshot.mock_sensors !== false,
+      skillWorkspace: snapshot.skill_workspace as Record<string, unknown> | undefined,
+      sortingSession: snapshot.sorting_session as Record<string, unknown> | undefined,
+      eskfTracking: snapshot.eskf_tracking as Record<string, unknown> | undefined,
+      mitAutotune: snapshot.mit_autotune as Record<string, unknown> | undefined,
+      tauExtNormNm,
+      rightWallVerified: snapshot.safety?.right_wall_verified,
+      rightWallReason: snapshot.safety?.right_wall_reason,
     };
   }, [snapshot, executionMode]);
 
@@ -3605,6 +3860,20 @@ export const App: React.FC = () => {
         activePanel={activePanel}
         onOpenTuning={() => openPanel("twin")}
       />
+      {snapshot?.handeye_session?.active && activePanel !== "calib" && (
+        <div className="rb-live-bar is-cyan">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span className="rb-pill rb-pill-ok">手眼标定实时会话</span>
+            <span className="rb-mono rb-muted" style={{ fontSize: 11.5 }}>
+              {snapshot.handeye_session.cam_id} · {snapshot.handeye_session.mode === "eye_to_hand" ? "ETH" : "EIH"} · 样本{" "}
+              {snapshot.handeye_session.valid_count}/{snapshot.handeye_session.sample_count}
+            </span>
+          </div>
+          <button type="button" className="rb-btn rb-btn-primary" onClick={() => openPanel("calib")}>
+            查看手眼实时画面
+          </button>
+        </div>
+      )}
 
       <div
         ref={bodyRef}
@@ -3639,15 +3908,13 @@ export const App: React.FC = () => {
                           onClick={async () => {
                             setProfileMenuOpen(false);
                             await runSafe("切换硬件档案", async () => {
-                              await client.switchProfile(p.profile_id);
-                              await refreshMetadata();
-                              setProfileRev((v) => v + 1);
+                              await switchHardware(p.profile_id);
                             });
                           }}
                           title={p.description}
                         >
                           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {p.profile_id.replace(/^b601_rs_/, "")}
+                            {p.description || p.profile_id}
                           </span>
                           {active && <Check size={11} style={{ flexShrink: 0 }} />}
                         </button>
@@ -3742,7 +4009,8 @@ export const App: React.FC = () => {
                 type="button"
                 className="rb-safety-btn"
                 onClick={() => void execRobotCommand("安全归位", "safe_home")}
-                title="Drop-proof 安全归位（快捷键: RightCtrl+RightAlt+H）"
+                disabled={locked || ["planning", "running"].includes(snapshot?.safety?.home_status || "")}
+                title={locked ? "请先排除故障并手动复位" : "安全归位（RightCtrl+RightAlt+H）"}
               >
                 <Home size={13} />
                 {!navCollapsed && <span>归位</span>}
@@ -3753,6 +4021,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className="rb-safety-estop is-reset"
+                disabled={snapshot?.backend === "real" && !snapshot.safety?.reset_ready}
                 onClick={() => void execRobotCommand("复位急停 / 清除故障", "clear_estop")}
                 title={
                   snapshot?.safety?.estop_latched
@@ -3873,7 +4142,22 @@ export const App: React.FC = () => {
               <button
                 className="rb-icon-btn"
                 title="清空对话与 Agent 短期记忆"
-                onClick={() => {
+                onClick={async () => {
+                  const ok = await requestConfirm({
+                    title: "清空当前会话与短期记忆",
+                    badge: "SESSION RESET",
+                    tone: "warning",
+                    description: "将清除当前对话记录与短期上下文记忆，不会影响已保存的技能库、标定参数或历史归档会话。",
+                    checklist: [
+                      "已保存的示教路径与长期技能保留不变",
+                      "如需保留当前对话，可点击「取消」后改用「+ 新会话」",
+                    ],
+                    confirmLabel: "确认清空",
+                    cancelLabel: "取消",
+                  });
+                  if (!ok) return;
+                  void client.removeHistory("sessions",agentOptions.session_id).catch(()=>{});
+                  setAgentOptions({...agentOptions,session_id:agentId()});
                   void client.clearAgentMemory().catch(() => {});
                   setMessages([
                     {
@@ -3896,21 +4180,31 @@ export const App: React.FC = () => {
             const faults: Array<{ severity: "danger" | "warn"; text: string; actionLabel?: string; onAction?: () => void }> = [];
             if (snapshot?.backend === "real" && sf?.rt_connected === false) {
               faults.push({ severity: "danger", text: (sf.can_error || "实时服务离线") + "。电机状态未知，无法确认软件急停。请检查现场安全和硬件急停。" });
-            } else if (sf?.estop_latched) {
-              faults.push({
-                severity: "danger",
-                text: `急停已锁存 (${sf.estop_source || "L0"})。请确认机械臂状态及现场安全，排除故障后再手动复位。`,
-                actionLabel: "复位急停",
-                onAction: () => void execRobotCommand("复位急停", "clear_estop"),
-              });
+            } else if (sf && (sf.estop_latched || sf.m6_fault_latched)) {
+              const cause = sf.estop_source || sf.m6_reason || "L0";
+              const part = cause === "right_wall:attach_wrist_camera" ? "腕部相机右墙制动余量不足" : cause;
+              const stop = sf.right_guard_details?.predicted_clearance_m;
+              const secondary = [...new Set([...(sf.secondary_faults || []), sf.m6_reason])]
+                .filter((reason) => reason && reason !== cause);
+              faults.push({ severity: "danger", text: [
+                "运动已锁定 · 等待人工复位",
+                "首次故障 · " + part + (typeof stop === "number" ? `（预计停止间隙 ${(stop * 1000).toFixed(1)} mm）` : ""),
+                secondary.length ? "后续故障 · " + secondary.join("、") : "",
+                snapshot?.backend === "real" ? `七轴反馈 · ${sf.can_feedback_count ?? 0}/7${sf.can_missing_ids?.length ? "，缺失 " + sf.can_missing_ids.join("、") : ""}` : "",
+                sf.feedback_jump_ids?.length ? "反馈跳变 · " + sf.feedback_jump_ids.map(id => "J" + id).join("、")
+                  : snapshot?.backend === "real" ? (sf.feedback_trusted ? "反馈检查通过" : "姿态等待核实") : "",
+                ...Object.entries(sf.reset_checks || {}).map(([item, ok]) => (ok ? "✓ " : "待检查 · ") + item),
+                ...(sf.reset_blockers || []).map(reason => "待处理 · " + reason),
+                sf.home_status === "failed" ? "归位失败 · " + sf.home_error : "归位 · 等待复位",
+                sf.reset_ready ? "复位条件已满足，请核实现场。复位后需单独请求归位。" : "",
+              ].filter(Boolean).join("\n"),
+              actionLabel: sf.reset_ready ? "复位急停及故障" : undefined,
+              onAction: () => void execRobotCommand("复位急停及故障", "clear_estop") });
             }
-            if (sf?.m6_fault_latched) {
-              faults.push({
-                severity: "danger",
-                text: `M6 伺服跟踪/外力保护故障 (${sf.m6_reason || "tracking_fault"})：已锁定运动指令以防飞车。`,
-                actionLabel: "清除 M6 故障",
-                onAction: () => void execRobotCommand("清除 M6 故障", "clear_estop"),
-              });
+            if (sf?.home_status && sf.home_status !== "idle" && !locked) {
+              const messages = { planning: "检查归位路径", running: "归位中，请等待到位确认",
+                arrived: "已确认归位", arm_arrived: "机械臂已到位，触觉保护阻止夹爪闭合", failed: "归位失败 · " + sf.home_error };
+              faults.push({severity: sf.home_status === "failed" ? "danger" : "warn", text: messages[sf.home_status]});
             }
             if (sf?.watchdog_tripped) {
               faults.push({
@@ -3930,10 +4224,10 @@ export const App: React.FC = () => {
                 text: `电机温升限速已激活（最高 MOS ${(sf.max_mos_temp_c ?? 0).toFixed(0)}°C · 速度系数 ${(sf.thermal_speed_scale * 100).toFixed(0)}%）。`,
               });
             }
-            if (snapshot?.mock_sensors === false && snapshot?.tactile?.sensor_ok === false) {
+            if (snapshot?.has_tactile && snapshot?.mock_sensors === false && snapshot?.tactile?.sensor_ok === false) {
               faults.push({
                 severity: "warn",
-                text: "SEN0705 触觉指垫离线（/dev/tactile_left / /dev/tactile_right 未响应，请检查 CH343P 接线）：L1/L2 轻柔抓取将自动降级为限宽 + J7 低力矩保护闭环。",
+                text: "SEN0705 触觉指垫离线（/dev/tactile_left / /dev/tactile_right 未响应，请检查 CH343P 接线）：V13.1 抓取需恢复双侧触觉并通过核验。",
               });
             }
             if (snapshot?.backend === "real" && sf?.evdev_active_devices === 0) {
@@ -3968,7 +4262,7 @@ export const App: React.FC = () => {
                       {faults.map((f, idx) => (
                         <div key={idx} className="rb-fault-row">
                           <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
-                          <span>{f.text}</span>
+                          <span style={{whiteSpace: "pre-line"}}>{f.text}</span>
                           {f.actionLabel && f.onAction && (
                             <button type="button" className="rb-btn rb-btn-primary" style={{ padding: "2.5px 9px", fontSize: 11 }} onClick={f.onAction}>
                               <RotateCcw size={11} />
@@ -4035,7 +4329,7 @@ export const App: React.FC = () => {
                         latencyMs={m.latencyMs}
                       />
                       {m.content ? (
-                        <div className="rb-assistant-text">{renderFormattedText(m.content)}</div>
+                        <><AssistantText text={m.content}/>{m.extra&&<Evidence client={client} extra={m.extra} go={gotoFeature}/>}</>
                       ) : m.streaming ? (
                         <div className="rb-assistant-skeleton" aria-hidden="true">
                           <span />
@@ -4269,39 +4563,6 @@ export const App: React.FC = () => {
                   </div>
                 );
               })()}
-              <div className="rb-quick-prompts">
-                <button className="rb-chip" onClick={() => void sendChat("我想做视觉抓取")}>
-                  视觉抓取
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("我想做机械臂追踪手掌")}>
-                  手掌追踪
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("我想做数字孪生控制机械臂")}>
-                  数字孪生
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("我要设置home位置")}>
-                  设置 HOME
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("我要设置夹爪开合")}>
-                  设置夹爪
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("我要做摄像头手眼标定")}>
-                  手眼标定
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("检查重力补偿和系统参数状态")}>
-                  重力补偿诊断
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("我想开启重力补偿手动拖拽测试，看看移动不同位置是否稳定不下坠")}>
-                  重力补偿测试
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("识别桌面有什么物体")}>
-                  观察场景
-                </button>
-                <button className="rb-chip" onClick={() => void sendChat("安全归位")}>
-                  安全归位
-                </button>
-              </div>
-
               {(voiceListening || voiceTranscribing) && (
                 <div className="rb-voice-banner">
                   <div className="rb-row" style={{ gap: 8, width: "100%" }}>
@@ -4366,6 +4627,21 @@ export const App: React.FC = () => {
                 </div>
               )}
 
+              <AgentWorkspace
+                client={client}
+                busy={chatBusy}
+                tab={agentWsTab}
+                setTab={setAgentWsTab}
+                config={agentOptions}
+                setConfig={setAgentOptions}
+                go={gotoFeature}
+                onQuickPrompt={(prompt) => void sendChat(prompt)}
+                onMeta={setAgentWsMeta}
+                restore={history => setMessages(history.length ? history.flatMap((turn, i): ChatEntry[] => [
+                  { id: "u" + i, role: "user", content: turn.question },
+                  { id: "a" + i, role: "assistant", content: turn.answer, extra: turn.extra },
+                ]) : [{ id: "welcome", role: "assistant", content: WELCOME_MESSAGE }])}
+              />
               <div
                 className="rb-composer rb-prism-rim"
                 onPointerMove={(e) => {
@@ -4378,18 +4654,70 @@ export const App: React.FC = () => {
                   e.currentTarget.style.setProperty("--py", "-999px");
                 }}
               >
+                {(agentOptions.attachment || agentOptions.image) && (
+                  <div className="rb-composer-attach-row">
+                    <span className="rb-composer-attach-chip">
+                      <Paperclip size={11} />
+                      <span>{agentOptions.image ? "已附加截图" : "已附加文件"}</span>
+                      <button
+                        type="button"
+                        aria-label="移除附件"
+                        onClick={() => setAgentOptions({ ...agentOptions, image: "", attachment: "" })}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  </div>
+                )}
                 <textarea
-                  placeholder="向 ReBot Agent 下达自然语言任务… (Enter 发送)"
+                  placeholder="向 ReBot Agent 下达指令… (Enter 发送，/ 快捷任务)"
                   value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setChatInput(val);
+                    if (val === "/") {
+                      setAgentWsTab("快捷指令");
+                    } else if (agentWsTab === "快捷指令" && !val) {
+                      setAgentWsTab("");
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
+                      setAgentWsTab("");
                       void sendChat();
+                    } else if (e.key === "Escape" && agentWsTab) {
+                      setAgentWsTab("");
                     }
                   }}
                 />
+                <input
+                  ref={composerFileRef}
+                  type="file"
+                  hidden
+                  accept=".md,.txt,.py,.tsx,.ts,.json,.yaml,.log,.jpg,.jpeg,.png"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      if (/image\/(jpeg|png)/.test(file.type)) {
+                        if (file.size <= 4000000) {
+                          const reader = new FileReader();
+                          reader.onload = () => setAgentOptions({ ...agentOptions, image: String(reader.result) });
+                          reader.readAsDataURL(file);
+                        } else {
+                          reportError("添加附件", "图片上限为 4 MB");
+                        }
+                      } else if (file.size <= 18000) {
+                        void file.text().then((txt) => setAgentOptions({ ...agentOptions, attachment: `${file.name}\n${txt}` }));
+                      } else {
+                        reportError("添加附件", "文本附件上限为 18 KB");
+                      }
+                    }
+                    e.target.value = "";
+                  }}
+                />
                 <div className="rb-composer-foot">
+                  <div className="rb-composer-left-bar">
                   <div className="rb-composer-model" ref={modelPickerRef}>
                     {(() => {
                       const llm = snapshot?.llm ?? llmFallback;
@@ -4589,7 +4917,67 @@ export const App: React.FC = () => {
                       );
                     })()}
                   </div>
-                  <div className="rb-row" style={{ gap: 6 }}>
+                  <span className="rb-composer-divider" aria-hidden="true" />
+                  <select
+                    aria-label="助手模式"
+                    className="rb-composer-mode-pill"
+                    disabled={chatBusy}
+                    value={agentOptions.mode}
+                    onChange={(e) => setAgentOptions({ ...agentOptions, mode: e.target.value })}
+                    title="切换 Agent 工作模式"
+                  >
+                    {["auto", "help", "diagnose", "operate", "research", "develop"].map((m, i) => (
+                      <option key={m} value={m}>
+                        {["自动", "助手", "诊断", "操作", "研究", "开发"][i]}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className={`rb-composer-icon-btn ${agentWsTab === "快捷指令" ? "active" : ""}`}
+                    onClick={() => setAgentWsTab((t) => (t === "快捷指令" ? "" : "快捷指令"))}
+                    title="快捷指令（也可输入 /）"
+                    aria-label="快捷指令"
+                  >
+                    <Sparkles size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="rb-composer-icon-btn"
+                    onClick={() => composerFileRef.current?.click()}
+                    title="添加附件或截图"
+                    aria-label="添加附件"
+                  >
+                    <Paperclip size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="rb-composer-icon-btn"
+                    disabled={chatBusy}
+                    onClick={() => {
+                      setMessages([{ id: "welcome", role: "assistant", content: WELCOME_MESSAGE }]);
+                      setAgentOptions({ ...agentOptions, session_id: agentId(), image: "", attachment: "", web: false, cloud: false, share: false });
+                      setAgentWsTab("");
+                    }}
+                    title="新建会话"
+                    aria-label="新建会话"
+                  >
+                    <Plus size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`rb-composer-icon-btn ${agentWsTab && agentWsTab !== "快捷指令" ? "active" : ""}`}
+                    onClick={() => setAgentWsTab((t) => (t && t !== "快捷指令" ? "" : "历史"))}
+                    title="工作台（历史 · 记忆 · 功能目录 · 开发任务 · 本次授权）"
+                    aria-label="打开工作台"
+                  >
+                    <LayoutGrid size={14} />
+                    {(agentWsMeta.pendingReviewCount > 0 || agentOptions.web || agentOptions.cloud) && (
+                      <span className={`rb-dot-badge ${agentOptions.cloud || agentOptions.web ? "is-warn" : ""}`} />
+                    )}
+                  </button>
+                  </div>
+                  <div className="rb-row" style={{ gap: 6, flexShrink: 0 }}>
                     <button
                       type="button"
                       className={`rb-mic-btn ${voiceListening ? "listening" : ""}`}
@@ -4769,7 +5157,7 @@ export const App: React.FC = () => {
 
               {activePanel === "skills" && (
                 <SkillsLibraryView
-                  skills={skills}
+                  skills={snapshot?.has_tactile === false ? skills.filter(s => !["auto_tactile_zero_calib","pick_and_place_tactile","fragile_gentle_pick_place"].includes(s.name)) : skills}
                   executionMode={executionMode}
                   client={client}
                   freeTeach={snapshot?.free_teach ?? null}
@@ -4784,26 +5172,86 @@ export const App: React.FC = () => {
                     setGraph(wf);
                     openPanel("graph");
                   }}
+                  onAddBlockToGraph={(sk) => {
+                    setGraph((prev) => {
+                      const nodes = [...prev.nodes];
+                      const nid = `blk_${sk.name.slice(0, 14)}_${nodes.length + 1}`;
+                      const last = nodes[nodes.length - 1];
+                      if (last && !last.next && last.kind !== "condition") {
+                        nodes[nodes.length - 1] = { ...last, next: nid };
+                      }
+                      nodes.push({
+                        id: nid,
+                        kind: "skill",
+                        skill_name: sk.name,
+                        label: sk.title,
+                        plugin: sk.name,
+                        params: {},
+                        breakpoint: false,
+                        streaming_nodes: [],
+                        position: { x: 40 + (nodes.length % 4) * 245, y: 100 + Math.floor(nodes.length / 4) * 145 },
+                      });
+                      const next = { ...prev, nodes };
+                      void runSafe("添加技能积木", () => client.updateGraph(next));
+                      return next;
+                    });
+                    openPanel("graph");
+                  }}
                   onRunSkill={async (sk) => {
                     if (!sk.workflow) return;
+                    if (sk.name === "auto_handeye_calibration") {
+                      try {
+                        const r = await client.updateHandEyeSession({ active: true, workflow_mode: "auto" });
+                        setSnapshot((prev) => (prev ? { ...prev, handeye_session: r.handeye_session } : prev));
+                      } catch {
+                        /* non-fatal */
+                      }
+                      openPanel("calib");
+                      void sendChat("[skill:auto_handeye_calibration]");
+                      return;
+                    }
                     const wf = { ...sk.workflow, execution_mode: executionMode };
                     if (!ensureRealMotorsEnabled(wf, executionMode)) return;
                     setGraph(wf);
                     await client.runGraph(wf);
-                    const isImpedanceOrPivotSkill = wf.nodes?.some(
-                      (n) => n.plugin === "force.cartesian_impedance" || n.plugin === "teleop.tcp_pivot_orbit"
+                    const hasPlugin = (pred: (p: string) => boolean) => wf.nodes?.some((n) => pred(n.plugin));
+                    const isTwinOrPivot = hasPlugin(
+                      (p) =>
+                        p === "force.cartesian_impedance" ||
+                        p === "teleop.tcp_pivot_orbit" ||
+                        p === "teleop.digital_twin_v15" ||
+                        p === "visual_servo.palm_follow_v14"
                     );
-                    const isGraspSkill = wf.nodes?.some(
-                      (n) => n.plugin.startsWith("grasp.") || n.plugin.startsWith("perception.detect")
-                    );
-                    openPanel(isImpedanceOrPivotSkill ? "twin" : isGraspSkill ? "monitor" : "graph");
+                    const isGraspSkill = hasPlugin((p) => p.startsWith("grasp."));
+                    const isDetectOnly = hasPlugin((p) => p.startsWith("perception.detect"));
+                    openPanel(isTwinOrPivot || isGraspSkill ? "twin" : isDetectOnly ? "monitor" : "graph");
                   }}
-                  onSendToAgent={(prompt) => setChatInput(prompt)}
+                  onSendToAgent={(prompt) => void sendChat(prompt)}
+                  onInvokeSkillInAgent={(sk) => {
+                    if (sk.name === "auto_handeye_calibration") {
+                      void client
+                        .updateHandEyeSession({ active: true, workflow_mode: "auto" })
+                        .then((r) => setSnapshot((prev) => (prev ? { ...prev, handeye_session: r.handeye_session } : prev)))
+                        .catch(() => undefined);
+                      openPanel("calib");
+                    } else if (
+                      sk.name === "digital_twin_teleop_v15" ||
+                      sk.name === "palm_vision_tracking" ||
+                      sk.name === "tcp_pivot_multi_pose" ||
+                      sk.name === "cartesian_impedance" ||
+                      sk.name.includes("pick") ||
+                      sk.name === "tabletop_bin_sorting"
+                    ) {
+                      openPanel("twin");
+                    }
+                    void sendChat(`[skill:${sk.name}]`);
+                  }}
                 />
               )}
 
               {activePanel === "twin" && (
                 <div className="rb-stack">
+                  <div className={`rb-twin-operator-split ${snapshot?.twin_teleop?.active ? "is-twin-open" : ""}`}>
                   <DigitalTwinViewport
                     snapshot={snapshot}
                     palmFollow={snapshot?.palm_follow ?? null}
@@ -4837,19 +5285,23 @@ export const App: React.FC = () => {
                           )
                         : null
                     }
-                    cameraPipUrl={
-                      snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window
-                        ? null
-                        : snapshot?.palm_follow?.active
-                        ? `${client.baseUrl}/stream/camera/${snapshot.palm_follow.cam_id || "wrist_rgbd"}`
-                        : snapshot?.vision_grasp_session?.active ||
-                          snapshot?.twin_rehearsal ||
-                          (snapshot?.detected_objects?.length ?? 0) > 0
-                        ? `${client.baseUrl}/stream/rgb`
-                        : null
-                    }
+                    cameraPipUrl={`${client.baseUrl}/stream/rgb`}
                     livePoseClient={client}
                     pointCloudClient={client}
+                    onTwinModeChange={(mode) => {
+                      if (snapshot?.backend === "real") {
+                        void client
+                          .twinOperator("preview", { mode })
+                          .then((res) => {
+                            if (res.twin_teleop) {
+                              setSnapshot((prev) => (prev ? { ...prev, twin_teleop: res.twin_teleop } : prev));
+                            }
+                          })
+                          .catch((err) => reportError("切换孪生模式", err));
+                      } else {
+                        void client.sendTwinTeleopCommand({ mode }).catch((err) => reportError("切换孪生模式", err));
+                      }
+                    }}
                     visionGraspSession={snapshot?.vision_grasp_session ?? null}
                     rehearsalPlaying={rehearsalPlaying}
                     rehearsalProgress={rehearsalProgress}
@@ -4981,7 +5433,7 @@ export const App: React.FC = () => {
                               void runSafe("关闭数字孪生控制", () => client.closeTwinTeleopV15());
                             } else {
                               void runSafe("开启数字孪生控制 (v15)", () =>
-                                client.openTwinTeleopV15({ mode: "JOINT", max_speed_deg_s: 25.0 })
+                                client.openTwinTeleopV15({ mode: "IK_3D", max_speed_deg_s: 25.0 })
                               );
                             }
                           }}
@@ -5108,6 +5560,45 @@ export const App: React.FC = () => {
                       </>
                     }
                   />
+                  <div className="rb-twin-side-controls">
+                    <DigitalTwinControlPanel
+                      allowRealMotion={executionMode === "REAL_STEP" || executionMode === "REAL_AUTO"}
+                      client={client}
+                      snapshot={snapshot}
+                      runSafe={runSafe}
+                      onTwinState={(twinState) =>
+                        setSnapshot((prev) => (prev ? { ...prev, twin_teleop: twinState } : prev))
+                      }
+                      onSaveVirtualObservePose={(qRad) => {
+                        void runSafe("将虚拟臂位姿存为视觉抓取观测位姿", async () => {
+                          const r = await client.visionGraspRecordPoseAndDetect({
+                            q_rad: qRad,
+                            auto_detect: false,
+                          });
+                          if (r.vision_grasp_session) {
+                            setSnapshot((prev) =>
+                              prev ? { ...prev, vision_grasp_session: r.vision_grasp_session } : prev
+                            );
+                          }
+                        });
+                      }}
+                      onSwitchPalmReal={async () => {
+                        if (!ensureRealMotorsEnabled(null, "REAL_AUTO")) return;
+                        setExecutionMode("REAL_AUTO");
+                        await runSafe("切至真机手掌跟随", () =>
+                          client.startPalmFollowV14({
+                            cam_id: "wrist_rgbd",
+                            distance_m: 0.35,
+                            enable_gripper: true,
+                            move_to_home: true,
+                            virtual_preview: false,
+                          })
+                        );
+                      }}
+                      onOpenPalmWindow={() => setPalmWindowMinimized(false)}
+                    />
+                  </div>
+                  </div>
                   <TwinVisualGraspBar
                     snapshot={snapshot}
                     executionMode={executionMode}
@@ -5205,6 +5696,8 @@ export const App: React.FC = () => {
                         }
                       });
                     }}
+                    onOpenGripperCalib={() => void sendChat("我要设置夹爪开合")}
+                    onOpenCalibCenter={() => openPanel("calib")}
                   />
                   <CartesianImpedancePanel client={client} snapshot={snapshot} runSafe={runSafe} />
                   <TcpPivotPanel client={client} snapshot={snapshot} runSafe={runSafe} />
@@ -5223,41 +5716,6 @@ export const App: React.FC = () => {
                         <span className="rb-text-danger"> · {snapshot.safety.right_guard_reason}</span>
                       )}
                     </div>}
-                  <DigitalTwinControlPanel
-                    allowRealMotion={executionMode === "REAL_STEP" || executionMode === "REAL_AUTO"}
-                    client={client}
-                    snapshot={snapshot}
-                    runSafe={runSafe}
-                    onTwinState={(twinState) =>
-                      setSnapshot((prev) => (prev ? { ...prev, twin_teleop: twinState } : prev))
-                    }
-                    onSaveVirtualObservePose={(qRad) => {
-                      void runSafe("将虚拟臂位姿存为视觉抓取观测位姿", async () => {
-                        const r = await client.visionGraspRecordPoseAndDetect({
-                          q_rad: qRad,
-                          auto_detect: false,
-                        });
-                        if (r.vision_grasp_session) {
-                          setSnapshot((prev) =>
-                            prev ? { ...prev, vision_grasp_session: r.vision_grasp_session } : prev
-                          );
-                        }
-                      });
-                    }}
-                    onSwitchPalmReal={async () => {
-                      if (!ensureRealMotorsEnabled(null, "REAL_AUTO")) return;
-                      setExecutionMode("REAL_AUTO");
-                      await runSafe("切至真机手掌跟随", () =>
-                        client.startPalmFollowV14({
-                          cam_id: "wrist_rgbd",
-                          distance_m: 0.35,
-                          enable_gripper: true,
-                          move_to_home: true,
-                          virtual_preview: false,
-                        })
-                      );
-                    }}
-                  />
                 </div>
               )}
 
@@ -5266,24 +5724,43 @@ export const App: React.FC = () => {
                   graph={graph}
                   runState={snapshot?.active_graph}
                   plugins={plugins}
+                  skills={skills}
+                  taughtPaths={taughtPaths}
                   executionMode={executionMode}
                   themePreset={themePreset}
                   onChangeGraph={(next) => {
                     setGraph(next);
                     void runSafe("同步任务图", () => client.updateGraph(next));
                   }}
+                  onValidateGraph={async (g) => {
+                    try {
+                      return await client.validateGraph(g);
+                    } catch {
+                      return null;
+                    }
+                  }}
+                  onExpandGraph={async (g) => {
+                    try {
+                      const r = await client.expandGraph(g);
+                      return r.graph;
+                    } catch {
+                      return null;
+                    }
+                  }}
                   onRun={(g) => {
                     if (!ensureRealMotorsEnabled(g, g.execution_mode)) return;
                     void runSafe("运行任务图", () => client.runGraph(g));
                   }}
                   onControl={(op) => void runSafe(`任务图控制 (${op})`, () => client.graphControl(op))}
-                  onSaveSkill={async (name, title, g) => {
+                  onSaveSkill={async (name, title, g, meta) => {
                     await runSafe("保存 Skill", async () => {
                       await client.saveSkill({
                         name,
                         title,
-                        description: `Saved from Web Studio (${g.nodes.length} nodes)`,
-                        triggers: [name],
+                        description: meta?.description || `Saved from Web Studio (${g.nodes.length} nodes)`,
+                        category: meta?.category || "自定义组合",
+                        risk_tier: meta?.risk_tier || "L2_REAL_MOTION",
+                        triggers: meta?.triggers?.length ? meta.triggers : [name],
                         graph: g,
                       });
                       await refreshMetadata();
@@ -5341,7 +5818,7 @@ export const App: React.FC = () => {
                   <UrdfHotSwapCard
                     assemblyHash={snapshot?.assembly_hash}
                     client={client}
-                    onBuilt={(r) => setUrdfResult(r)}
+                    onBuilt={(r) => {setUrdfResult(r);setProfileRev(v=>v+1)}}
                     onRefreshProfiles={refreshMetadata}
                     refreshKey={profileRev}
                   />
@@ -5355,57 +5832,11 @@ export const App: React.FC = () => {
                     }}
                   />
 
-                  <div className="rb-card">
-                    <div className="rb-card-head">
-                      <span className="rb-card-title">
-                        <Wrench size={14} className="rb-text-accent" />
-                        硬件档案列表 (Hardware Profiles)
-                      </span>
-                    </div>
-                    <div className="rb-table-wrap">
-                      <table className="rb-table">
-                        <thead>
-                          <tr>
-                            <th>Profile ID</th>
-                            <th>末端执行器</th>
-                            <th>腕部相机</th>
-                            <th>相机支架</th>
-                            <th>状态</th>
-                            <th>操作</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {profiles.map((p) => (
-                            <tr key={p.profile_id}>
-                              <td className="rb-mono">{p.profile_id}</td>
-                              <td>{({rigid_gripper_official: "硬爪", soft_gripper_tpu: "软爪", tactile_gripper_v13: "自研触觉夹爪"} as Record<string, string>)[p.assembly?.end_effector ?? ""] ?? p.assembly?.end_effector}</td>
-                              <td>{p.wrist?.camera ?? "无"}</td>
-                              <td>{p.wrist?.mount ?? "无"}</td>
-                              <td>{p.active ? <span className="rb-pill rb-pill-ok">ACTIVE</span> : <span className="rb-pill">备选</span>}</td>
-                              <td>
-                                <button
-                                  className="rb-mini-btn"
-                                  onClick={async () => {
-                                    await runSafe("切换硬件档案", async () => {
-                                      await client.switchProfile(p.profile_id);
-                                      await refreshMetadata();
-                                      setProfileRev((v) => v + 1);
-                                    });
-                                  }}
-                                >
-                                  切换
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+                  <HardwareProfiles client={client} profiles={profiles} refresh={refreshMetadata} onSwitch={switchHardware}/>
 
                   <CustomCadManagerCard
                     client={client}
-                    onBuilt={(r) => setUrdfResult(r)}
+                    onBuilt={(r) => {setUrdfResult(r);setProfileRev(v=>v+1)}}
                     onRefreshProfiles={refreshMetadata}
                     refreshKey={profileRev}
                   />
@@ -5492,7 +5923,7 @@ export const App: React.FC = () => {
                     estopLatched={Boolean(snapshot?.safety?.estop_latched)}
                     m6Latched={Boolean(snapshot?.safety?.m6_fault_latched)}
                     onSafeHomeDisable={() => void execRobotCommand("安全归位并失能", "safe_home", { disable_on_done: true })}
-                    onClearEstop={() => void execRobotCommand("复位急停 / 清除故障", "clear_estop")}
+                    onClearEstop={snapshot?.safety?.reset_ready ? () => void execRobotCommand("复位急停及故障", "clear_estop") : undefined}
                     onOpenWall={() => openPanel("motors")}
                     onOpenTwin={() => openPanel("twin")}
                     key={snapshot?.assembly_hash}
@@ -5510,15 +5941,15 @@ export const App: React.FC = () => {
                     onHandEyeSessionUpdate={(next) =>
                       setSnapshot((prev) => (prev ? { ...prev, handeye_session: next } : prev))
                     }
-                    dynStep={dynStepByHash[snapshot?.assembly_hash || "default"] ?? 0}
-                    onDynStepChange={(step) => {
-                      const key = snapshot?.assembly_hash || "default";
-                      setDynStepByHash((prev) => (prev[key] === step ? prev : { ...prev, [key]: step }));
-                    }}
+                    dynStep={dynStep}
+                    dynRunning={Boolean(dynRun)}
                     onRunAutoGraph={async (g) => {
                       if (!ensureRealMotorsEnabled(g, g.execution_mode)) throw new Error("真机预检未通过，任务未启动");
                       setGraph(g);
-                      await client.runGraph(g);
+                      const stageTwo = g.nodes.some(n => n.plugin === "calibration.dynamic_sdp_sysid");
+                      if (stageTwo) setDynStep(0);
+                      const started = await client.runGraph(g);
+                      if (stageTwo) setDynRun({id: String(started.run_id || ""), previous: snapshot?.active_graph?.run_id, key: dynKey});
                       openPanel("graph");
                     }}
                   />
@@ -5905,6 +6336,33 @@ export const App: React.FC = () => {
         onConfirm={() => settleConfirm(true)}
         onCancel={() => settleConfirm(false)}
       />
+      <HubActionDialog dialog={actionDialog} />
+      {snapshot?.palm_follow?.active && (
+        <PalmTrackingWindow
+          client={client}
+          palm={snapshot.palm_follow}
+          backend={snapshot.backend}
+          minimized={palmWindowMinimized}
+          onMinimizedChange={setPalmWindowMinimized}
+          onClose={() => runSafe("停止手掌追踪", () => client.stopPalmFollowV14())}
+          onEstop={() => execRobotCommand("全局急停", "estop")}
+          onStateChange={(pf) => setSnapshot((prev) => (prev ? { ...prev, palm_follow: pf } : prev))}
+          onSwitchReal={async () => {
+            if (!ensureRealMotorsEnabled(null, "REAL_AUTO")) return;
+            setExecutionMode("REAL_AUTO");
+            await runSafe("切至真机手掌跟随", () =>
+              client.startPalmFollowV14({
+                cam_id: "wrist_rgbd",
+                distance_m: 0.35,
+                enable_gripper: true,
+                move_to_home: true,
+                virtual_preview: false,
+              })
+            );
+          }}
+          runSafe={runSafe}
+        />
+      )}
     </div>
   );
 };

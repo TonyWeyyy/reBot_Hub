@@ -556,8 +556,25 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                   {imgDims.w}×{imgDims.h}
                 </span>
                 <span className="rb-pill rb-pill-accent rb-mono">{objs.length} Objects</span>
+                {(snapshot?.eskf_tracking?.running || (snapshot?.eskf_tracking?.tracks?.length ?? 0) > 0) && (
+                  <span className="rb-pill rb-pill-ok rb-mono">
+                    ESKF {snapshot?.eskf_tracking?.tracks?.length ?? 0} 追踪
+                  </span>
+                )}
               </div>
             </div>
+            {(snapshot?.eskf_tracking?.running || (snapshot?.eskf_tracking?.tracks?.length ?? 0) > 0) && (
+              <div className="rb-eskf-hud rb-mono">
+                {(snapshot?.eskf_tracking?.tracks ?? []).slice(0, 4).map((t) => (
+                  <span key={t.track_id} className="rb-eskf-chip">
+                    #{t.track_id} {t.label} → {((t.speed_m_s ?? 0) * 100).toFixed(1)}cm/s
+                  </span>
+                ))}
+                {(snapshot?.eskf_tracking?.tracks?.length ?? 0) === 0 && (
+                  <span className="rb-muted">ESKF 追踪中 · 等待目标进入视野</span>
+                )}
+              </div>
+            )}
             <div ref={rgbStageRef} className="rb-stream-stage rb-cinema-stage">
               {snapshot?.palm_follow?.active &&
               snapshot?.palm_follow?.dedicated_window &&
@@ -738,7 +755,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
           </section>
 
           {/* 3. SEN0705 Dual 4x8 Tactile Force Instrument */}
-          <section className="rb-stream-card rb-panel-tactile">
+          {snapshot?.has_tactile === false ? <section className="rb-stream-card rb-panel-tactile">当前夹爪无触觉 · J7 力矩模式</section> :           <section className="rb-stream-card rb-panel-tactile">
             <div className="rb-stream-head">
               <span className="rb-card-title">
                 <Hand size={13} className="rb-text-ok" />
@@ -796,7 +813,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                 ))}
               </div>
             </div>
-          </section>
+          </section>}
 
           {/* 4. 3D Pointcloud & Parallel-Jaw Grasp Forks */}
           <section className="rb-stream-card rb-panel-pc">

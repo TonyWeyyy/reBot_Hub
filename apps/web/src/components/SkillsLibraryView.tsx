@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Bot,
   Check,
   Edit3,
   FolderOpen,
@@ -42,6 +43,8 @@ interface SkillsLibraryViewProps {
   onOpenInGraph: (graph: HybridTaskGraphSpec) => void;
   onRunSkill: (skill: SkillItem) => Promise<void>;
   onSendToAgent: (prompt: string) => void;
+  onInvokeSkillInAgent?: (skill: SkillItem) => void;
+  onAddBlockToGraph?: (skill: SkillItem) => void;
   onConfirm?: (options: ConfirmDialogOptions) => Promise<boolean>;
 }
 
@@ -54,6 +57,7 @@ const CATEGORIES = [
   "视觉遥操",
   "安全动作",
   "标定运维",
+  "自定义组合",
 ] as const;
 
 const SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.2] as const;
@@ -130,6 +134,8 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
     onOpenInGraph,
     onRunSkill,
     onSendToAgent,
+    onInvokeSkillInAgent,
+    onAddBlockToGraph,
     onConfirm,
   }) => {
     const [activeCat, setActiveCat] = useState<string>("全部");
@@ -152,8 +158,18 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
 
     const nameInputRef = useRef<HTMLInputElement | null>(null);
     const pathsSectionRef = useRef<HTMLDivElement | null>(null);
+    const teachConsoleRef = useRef<HTMLElement | null>(null);
+    const prevTeachStateRef = useRef<string>("idle");
 
     const tState = freeTeach?.state || "idle";
+    useEffect(() => {
+      if (tState !== "idle" && prevTeachStateRef.current === "idle") {
+        window.setTimeout(() => {
+          teachConsoleRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }, 60);
+      }
+      prevTeachStateRef.current = tState;
+    }, [tState]);
     const isTeachActive = tState !== "idle";
     const isRecordingOrPaused = tState === "armed" || tState === "recording" || tState === "paused";
     const isReplaying = tState === "replaying" || tState === "replay_paused";
@@ -535,7 +551,7 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
 
         {/* Inline Live Kinesthetic Drag-Teaching Console */}
         {showTeachConsole && client && (
-          <section className="rb-card rb-teach-console">
+          <section ref={teachConsoleRef} className="rb-card rb-teach-console">
             <div className="rb-card-head">
               <span className="rb-card-title">
                 <Hand size={14} className="rb-text-accent" />
@@ -737,6 +753,9 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                         void runTeachOp("rp_pause", async () => {
                           const res = await client.toggleTeachReplayPause("web_ui");
                           applyFreeTeach(res.free_teach);
+                          window.setTimeout(() => {
+                            teachConsoleRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                          }, 60);
                         })
                       }
                     >
@@ -751,6 +770,9 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                         void runTeachOp("rp_stop", async () => {
                           const res = await client.stopTeachReplay("web_ui");
                           applyFreeTeach(res.free_teach);
+                          window.setTimeout(() => {
+                            teachConsoleRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                          }, 60);
                           setToast({
                             tone: res.stopped ? "info" : "warn",
                             text: res.stopped ? "已中止示教路径回放。" : "未确认回放已停止，请检查实时状态。",
@@ -825,24 +847,50 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                   ))}
                 </div>
 
-                <div className="rb-skill-card-foot">
+                <div className="rb-skill-card-foot" style={{ flexWrap: "wrap", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="rb-btn rb-btn-primary"
+                    style={{ flex: 1, minWidth: 96 }}
+                    onClick={() => {
+                      if (onInvokeSkillInAgent) {
+                        onInvokeSkillInAgent(sk);
+                      } else {
+                        onSendToAgent(`[skill:${sk.name}]`);
+                      }
+                    }}
+                    title={`交由 Agent 引导交互并生成「${sk.title}」专属卡片`}
+                  >
+                    <Bot size={12} />
+                    Agent 引导
+                  </button>
+                  {onAddBlockToGraph && (
+                    <button
+                      type="button"
+                      className="rb-btn"
+                      onClick={() => onAddBlockToGraph(sk)}
+                      title="作为技能积木添加到混合任务图编辑器"
+                    >
+                      + 积木
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="rb-btn"
-                    style={{ flex: 1 }}
                     onClick={() => {
                       if (sk.workflow) {
                         onOpenInGraph({ ...sk.workflow, execution_mode: executionMode });
                       }
                     }}
+                    title="在混合任务图编辑器中查看或修改底层节点"
                   >
                     <GitBranch size={12} />
-                    编辑任务图
+                    编辑图
                   </button>
                   <button
                     type="button"
-                    className="rb-btn rb-btn-primary"
-                    style={{ flex: 1 }}
+                    className="rb-btn"
+                    style={{ flex: 1, minWidth: 80 }}
                     disabled={Boolean(runningSkill) || !sk.workflow}
                     onClick={async () => {
                       if (isDragTeachSkill) {
@@ -852,6 +900,9 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                         try {
                           const res = await client.openTeachSession();
                           applyFreeTeach(res.free_teach);
+                          window.setTimeout(() => {
+                            teachConsoleRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                          }, 60);
                           setToast({
                             tone: "ok",
                             text: "已打开拖动示教台并锁臂待命（HOLD_GRAVITY）。按 Space 开始拖动，G 切换夹爪，Enter 结束命名。",
@@ -873,6 +924,14 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                             ? "请在下方「已录制示教路径」专区选择一条路径进行预演、回放或编辑任务图。"
                             : "当前暂无已录制路径，请先点击上方「开启拖动示教」录制并命名一条路径。",
                         });
+                        return;
+                      }
+                      if (sk.name === "auto_handeye_calibration") {
+                        if (onInvokeSkillInAgent) {
+                          onInvokeSkillInAgent(sk);
+                        } else {
+                          onSendToAgent("[skill:auto_handeye_calibration]");
+                        }
                         return;
                       }
 
@@ -915,12 +974,12 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                     {isBusy
                       ? "启动中..."
                       : isDragTeachSkill
-                      ? "开始示教"
+                      ? "示教"
                       : isReplayTemplateSkill
-                      ? "选择路径"
+                      ? "选路径"
                       : executionMode === "REAL_DRY_RUN"
-                      ? "影子预演"
-                      : "一键执行"}
+                      ? "预演"
+                      : "执行"}
                   </button>
                 </div>
               </article>

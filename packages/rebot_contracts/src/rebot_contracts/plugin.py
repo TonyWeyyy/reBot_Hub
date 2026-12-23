@@ -66,6 +66,11 @@ class UICardSchema(BaseModel):
         "TrainingMonitorCard",
         "ErrorReplanCard",
         "ResultSummaryCard",
+        "SortingCard",
+        "ForceControlCard",
+        "EskfTrackCard",
+        "PanoramicScanCard",
+        "AutotuneReportCard",
     ]
     title: str
     summary: str = ""
@@ -76,8 +81,12 @@ class UICardSchema(BaseModel):
 
 class TaskNodeSpec(BaseModel):
     id: str
-    kind: Literal["action", "pipeline_stage", "condition", "loop", "human_gate", "agent_replan"]
+    kind: Literal["action", "pipeline_stage", "skill", "condition", "loop", "human_gate", "agent_replan"]
     plugin: str = ""
+    skill_name: str = ""
+    label: str = ""
+    collapsed: bool = True
+    position: dict[str, float] | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     breakpoint: bool = False
     streaming_nodes: list[dict[str, Any]] = Field(default_factory=list)

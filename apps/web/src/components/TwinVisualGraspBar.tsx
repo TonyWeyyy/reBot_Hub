@@ -58,6 +58,8 @@ interface TwinVisualGraspBarProps {
   onExecuteRehearsed: () => void;
   onClearRehearsal: () => void;
   onScanNow: () => void;
+  onOpenGripperCalib?: () => void;
+  onOpenCalibCenter?: () => void;
 }
 
 export const TwinVisualGraspBar: React.FC<TwinVisualGraspBarProps> = ({
@@ -76,6 +78,8 @@ export const TwinVisualGraspBar: React.FC<TwinVisualGraspBarProps> = ({
   onExecuteRehearsed,
   onClearRehearsal,
   onScanNow,
+  onOpenGripperCalib,
+  onOpenCalibCenter,
 }) => {
   const vgSess = visionGraspSession ?? snapshot?.vision_grasp_session ?? null;
   const vgCfg = vgSess?.config;
@@ -91,9 +95,38 @@ export const TwinVisualGraspBar: React.FC<TwinVisualGraspBarProps> = ({
   const destText = vgCfg?.destination || reh?.destination || "tray";
   const stageInfo = resolveStageAtProgress(snapshot, rehearsalProgress);
   const sc = reh?.safety_check;
+  const staleCalibs =
+    snapshot?.backend === "real" ? (vgSess?.stale_calibrations ?? []) : [];
+  const staleLabels: Record<string, string> = {
+    gripper: "夹爪行程",
+    tactile: "双指触觉",
+    handeye: "手眼标定",
+    gravity: "重力补偿",
+    mit_gains: "MIT增益",
+  };
 
   return (
     <div className="rb-twin-vg-dock">
+      {staleCalibs.length > 0 && (
+        <div className="rb-twin-safety-strip is-warn" role="alert">
+          <span className="rb-twin-safety-badge">
+            <AlertTriangle size={12} />
+            <strong>实机校准待确认</strong>
+          </span>
+          <span>
+            {staleCalibs.map((s) => staleLabels[s] ?? s).join("、")}需确认后方可真机抓取
+          </span>
+          {staleCalibs.includes("gripper") && onOpenGripperCalib ? (
+            <button type="button" className="rb-mini-btn active" onClick={onOpenGripperCalib}>
+              去校准夹爪
+            </button>
+          ) : onOpenCalibCenter ? (
+            <button type="button" className="rb-mini-btn active" onClick={onOpenCalibCenter}>
+              去标定中心
+            </button>
+          ) : null}
+        </div>
+      )}
       <div className="rb-twin-vg-top">
         <div className="rb-twin-vg-pills">
           <span className="rb-twin-vg-chip is-pick" title="在上方 3D 画布直接左键点击物体可修改抓取目标">

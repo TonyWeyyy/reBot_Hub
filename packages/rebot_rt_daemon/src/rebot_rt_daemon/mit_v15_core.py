@@ -363,6 +363,66 @@ class PinocchioDynamicsModel:
             return None
         return tau
 
+    def eval_calibrated_static_gravity(
+        self,
+        q6: np.ndarray,
+        cfg: MITv15Config,
+    ) -> np.ndarray | None:
+        """Evaluate active Stage-1 static gravity (static_base_v2 OR legacy base_delta_v1/scale/bias).
+
+        Returns None when no Stage-1 calibration is active (so default nominal CAD models stay exact).
+        """
+        tau_v2 = self.eval_static_base_gravity(q6, cfg)
+        if tau_v2 is not None:
+            return tau_v2
+        sd_vec = self.resolve_static_delta(
+            getattr(cfg, "gravity_static_delta", None),
+            str(getattr(cfg, "gravity_static_delta_hash", "") or ""),
+        )
+        pdelta = np.asarray(getattr(cfg, "gravity_payload_delta_inertial", [0.0] * 4), dtype=np.float64).reshape(-1)[:4]
+        if pdelta.size < 4:
+            pdelta = np.pad(pdelta, (0, 4 - pdelta.size), constant_values=0.0)
+        pdelta = np.where(np.isfinite(pdelta), pdelta, 0.0)
+        bias = np.asarray(getattr(cfg, "gravity_ff_bias_nm", [0.0] * 6), dtype=np.float64).reshape(-1)[:6]
+        if bias.size < 6:
+            bias = np.pad(bias, (0, 6 - bias.size), constant_values=0.0)
+        bias = np.where(np.isfinite(bias), bias, 0.0)
+        scale = np.asarray(getattr(cfg, "gravity_ff_scale", [0.0, 1.0, 1.0, 1.0, 1.0, 0.0]), dtype=np.float64).reshape(-1)[:6]
+        if scale.size < 6:
+            scale = np.pad(scale, (0, 6 - scale.size), constant_values=1.0)
+        scale = np.where(np.isfinite(scale), scale, 1.0)
+
+        legacy_active = bool(
+            sd_vec is not None
+            or float(np.max(np.abs(pdelta))) > 1e-6
+            or float(np.max(np.abs(bias[1:5]))) > 1e-6
+            or float(np.max(np.abs(scale[1:5] - 1.0))) > 1e-4
+        )
+        if not legacy_active:
+            return None
+
+        g_raw = self.gravity(q6)
+        if not np.all(np.isfinite(g_raw)):
+            return None
+        tau_static = self.static_delta_tau(q6, sd_vec) if sd_vec is not None else np.zeros(6, dtype=np.float64)
+        if not np.all(np.isfinite(tau_static)):
+            tau_static = np.zeros(6, dtype=np.float64)
+        hard_pdelta_cap = np.asarray(HARD_MAX_PAYLOAD_DELTA_INERTIAL, dtype=np.float64)
+        pdelta = np.clip(pdelta, -hard_pdelta_cap, hard_pdelta_cap)
+        if float(np.max(np.abs(pdelta))) > 1e-6:
+            tau_delta = self.payload_gravity_regressor(q6) @ pdelta
+            tau_delta[0] = 0.0
+        else:
+            tau_delta = np.zeros(6, dtype=np.float64)
+        hard_bias_cap = np.asarray(HARD_MAX_GRAVITY_BIAS_NM, dtype=np.float64)
+        bias = np.clip(bias, -hard_bias_cap, hard_bias_cap)
+        bias[0] = 0.0
+        tau = (g_raw + tau_static) * scale + tau_delta + bias
+        tau[0] = 0.0
+        if not np.all(np.isfinite(tau)):
+            return None
+        return tau
+
     @staticmethod
     def _validate_pi_phys_spd(pi_phys: np.ndarray, min_eig: float = 1e-7) -> bool:
         """Verify 60-dim inertial parameters define strictly positive-definite 4x4 pseudo-inertia matrices."""
@@ -565,7 +625,7 @@ class PinocchioDynamicsModel:
     def mass_matrix_and_coriolis(self, q6: np.ndarray, dq6: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (M[6x6], C_dq[6], g[6]) for OSC (prefers identified Stage-2 inertias & Stage-1 gravity when active)."""
         cfg = self._active_cfg
-        g_cal = self.eval_static_base_gravity(q6, cfg) if cfg is not None else None
+        g_cal = self.eval_calibrated_static_gravity(q6, cfg) if cfg is not None else None
         with self._lock:
             use_id = bool(self._id_arm6_model is not None and cfg is not None and getattr(cfg, "dynamics_identified_enable", False))
             if use_id:
@@ -593,7 +653,7 @@ class PinocchioDynamicsModel:
     def dynamics_for_gmo(self, q6: np.ndarray, dq6: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (M[6x6], C^T dq[6], g[6]) using exact De Luca transpose Coriolis identity."""
         cfg = self._active_cfg
-        g_cal = self.eval_static_base_gravity(q6, cfg) if cfg is not None else None
+        g_cal = self.eval_calibrated_static_gravity(q6, cfg) if cfg is not None else None
         with self._lock:
             use_id = bool(self._id_arm6_model is not None and cfg is not None and getattr(cfg, "dynamics_identified_enable", False))
             if use_id:

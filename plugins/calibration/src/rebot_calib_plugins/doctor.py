@@ -426,3 +426,36 @@ def run_doctor(*, probe_mit: bool = False, bridge: Any = None) -> DoctorReport:
                 except RuntimeError as exc:
                     report.items.append(CheckItem("can_reconnect", "FAIL", str(exc)))
     return report
+
+
+_DOCTOR_TITLES_ZH: dict[str, str] = {
+    "ros_env_isolation": "ROS 环境隔离",
+    "rebot_assets_hub": "模型与资产完整性",
+    "standalone_env_rt": "RT 零 AI 独立环境",
+    "hub_core_packages": "核心依赖包",
+    "group_input_evdev": "全局键盘急停权限",
+    "group_dialout_serial": "串口读写权限",
+    "brltty_serial_conflict": "brltty 串口冲突",
+    "orbbec_gemini305_udev": "Orbbec 深度相机规则",
+    "tactile_sen0705_ports": "SEN0705 双指触觉串口",
+    "yahboom_voice_serial": "语音模块串口",
+    "socketcan_can0": "CAN0 通信链路",
+    "probe_mit_motors": "7 轴电机在线探针",
+    "can_reconnect": "CAN 总线重连",
+}
+
+
+def format_doctor_report_zh(report: DoctorReport) -> list[dict[str, str]]:
+    """Return structured Chinese diagnostic items for Agent & UI report cards."""
+    out: list[dict[str, str]] = []
+    for it in report.items:
+        out.append(
+            {
+                "name": it.name,
+                "title": _DOCTOR_TITLES_ZH.get(it.name, it.name),
+                "status": it.status,
+                "detail": it.detail,
+                "hint": it.hint,
+            }
+        )
+    return out

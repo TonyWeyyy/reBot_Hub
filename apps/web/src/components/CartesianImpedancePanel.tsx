@@ -71,21 +71,7 @@ export const CartesianImpedanceLiveBar: React.FC<CartesianImpedanceLiveBarProps>
   const maxTau = tauArr.length ? Math.max(...tauArr.map((v) => Math.abs(v))) : 0;
 
   return (
-    <div
-      style={{
-        flexShrink: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        flexWrap: "wrap",
-        gap: 8,
-        padding: "5px 12px",
-        background: imp.active ? "rgba(168, 85, 247, 0.10)" : "rgba(245, 158, 11, 0.12)",
-        borderBottom: `1px solid ${imp.active ? "rgba(168, 85, 247, 0.35)" : "rgba(245, 158, 11, 0.40)"}`,
-        fontSize: 12,
-        zIndex: 18,
-      }}
-    >
+    <div className={`rb-live-bar ${imp.active ? "is-violet" : "is-warn"}`}>
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
         <span
           className={`rb-pill ${imp.active ? (isImpedance ? "rb-pill-ok" : "rb-pill-warn") : "rb-pill-warn"}`}
@@ -104,21 +90,12 @@ export const CartesianImpedanceLiveBar: React.FC<CartesianImpedanceLiveBarProps>
             )}
             {tel && (
               <>
-                <span className="rb-pill rb-mono" title="实时操作空间等效平动阻尼 Dp_eff (N·s/m)">
-                  Dp_eff [{tel.d_pos_eff.map((v) => v.toFixed(1)).join(", ")}]
-                </span>
                 <span className="rb-pill rb-mono" title="末端相对于平衡点的位移与姿态偏差">
-                  Δp {tel.pos_err_norm_mm.toFixed(1)}mm · Δθ {tel.rot_err_norm_deg.toFixed(1)}° · Δq{" "}
-                  {(tel.q_err_max_deg ?? 0).toFixed(1)}°
+                  Δp {tel.pos_err_norm_mm.toFixed(1)}mm · Δθ {tel.rot_err_norm_deg.toFixed(1)}°
                 </span>
                 <span className="rb-pill rb-mono" title="虚拟弹簧输出力与力矩">
                   |F| {tel.f_cart_norm_n.toFixed(1)}N · |M| {tel.m_cart_norm_nm.toFixed(2)}Nm
                 </span>
-                {isImpedance && (tel.f_int_norm_n ?? 0) > 0.1 && (
-                  <span className="rb-pill rb-mono" title="防抖回位积分补偿力">
-                    F_int {(tel.f_int_norm_n ?? 0).toFixed(1)}N
-                  </span>
-                )}
                 <span className="rb-pill rb-mono" title="6 关节最大绝对输出力矩">
                   max|τ| {maxTau.toFixed(2)}Nm
                 </span>
@@ -266,36 +243,21 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
   const kdMotor = tel?.kd_motor ?? [];
 
   return (
-    <div
-      className="rb-card"
-      style={{
-        borderColor: imp?.active ? "rgba(168, 85, 247, 0.55)" : "rgba(245, 158, 11, 0.55)",
-      }}
-    >
-      <div className="rb-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong>笛卡尔阻抗 & 阻尼重力补偿</strong>
+    <section className={`rb-ctrl-panel ${imp?.active ? "is-violet" : "is-warn"}`}>
+      <header className="rb-ctrl-head">
+        <div className="rb-ctrl-head-left">
+          <span className="rb-ctrl-title">笛卡尔阻抗 &amp; 阻尼重力补偿</span>
           <span className={`rb-pill ${imp?.active ? (isImpedance ? "rb-pill-ok" : "rb-pill-warn") : ""}`}>
-            {imp?.active ? (isImpedance ? "6-DoF 笛卡尔阻抗 (QQ弹弹)" : "笛卡尔阻尼重力补偿") : "已锁紧保位"}
+            {imp?.active ? (isImpedance ? "6-DoF 阻抗" : "阻尼重力补偿") : "已锁紧保位"}
           </span>
-          {imp?.active && tel && (
-            <>
-              <span className="rb-pill rb-mono">
-                Δp {tel.pos_err_norm_mm.toFixed(1)} mm · Δθ {tel.rot_err_norm_deg.toFixed(1)}°
-              </span>
-              <span className="rb-pill rb-mono">
-                |F| {tel.f_cart_norm_n.toFixed(1)} N · |M| {tel.m_cart_norm_nm.toFixed(2)} Nm
-              </span>
-              {tel.saturated && <span className="rb-pill rb-pill-danger">SAT 力矩饱和</span>}
-            </>
-          )}
           <span className={`rb-pill ${imp?.gravity_stale ? "rb-pill-warn" : ""}`} title="当前重力前馈与动力学辨识状态">
             {gravityLabel}
             {imp?.gravity_stale ? " · 待校准" : ""}
           </span>
+          {imp?.active && tel?.saturated && <span className="rb-pill rb-pill-danger">力矩饱和</span>}
         </div>
 
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <div className="rb-ctrl-head-actions">
           {imp?.active && (
             <>
               <button
@@ -307,7 +269,7 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                 title="将机械臂当前 TCP 位姿设为新的弹簧平衡点，不会产生回弹突变"
               >
                 <Crosshair size={12} />
-                以当前位姿为平衡点
+                重设平衡点
               </button>
               <button
                 type="button"
@@ -315,30 +277,31 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                 onClick={() => void runSafe("退出笛卡尔阻抗", () => client.stopCartesianImpedance())}
               >
                 <Square size={12} />
-                退出并锁紧保位
+                退出并锁紧
               </button>
             </>
           )}
         </div>
-      </div>
+      </header>
 
       {imp?.guard_message && (
         <div
           style={{
-            margin: "8px 12px 0",
-            padding: "8px 10px",
-            borderRadius: 8,
-            background: "rgba(245, 158, 11, 0.12)",
-            border: "1px solid rgba(245, 158, 11, 0.35)",
+            margin: "10px 14px 0",
+            padding: "9px 12px",
+            borderRadius: 9,
+            background: "var(--warn-soft)",
+            border: "1px solid var(--warn-border)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: 8,
+            gap: 10,
             fontSize: 12,
+            color: "var(--text)",
           }}
         >
           <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <ShieldAlert size={14} />
+            <ShieldAlert size={14} style={{ color: "var(--warn)", flexShrink: 0 }} />
             {imp.guard_message}
           </span>
           {!imp.active && (
@@ -350,164 +313,160 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                   client.startCartesianImpedance({ preset: localCfg.preset || "bouncy_qq", move_to_home: true })
                 )
               }
-              title="先平滑回到 HOME 位姿，再以 HOME 为平衡点重新开启阻抗"
             >
               <RefreshCw size={12} />
-              回 HOME 并重新开启
+              回 HOME 并开启
             </button>
           )}
         </div>
       )}
 
       {imp?.active && (
-        <div style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="rb-ctrl-body">
           {imp.gravity_stale && (
-            <div className="rb-muted" style={{ fontSize: 12 }}>
+            <div className="rb-muted" style={{ fontSize: 11.5 }}>
               提示：当前重力补偿标记为待校准，建议先在「标定与调参」完成动力学/重力标定以获得最佳悬停与 Q 弹手感。
             </div>
           )}
 
-          {/* Live Runtime Telemetry (3 blocks) */}
+          {/* Hero KPI Strip */}
           {tel && (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
-                gap: 8,
-                padding: "8px 10px",
-                borderRadius: 8,
-                background: "rgba(15, 23, 42, 0.45)",
-                border: "1px solid rgba(148, 163, 184, 0.22)",
-                fontSize: 11,
-              }}
-            >
-              {/* Block 1: Effective Control Params */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
+            <div className="rb-kpi-strip">
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">位置偏差 |Δp|</span>
+                <span className={`rb-kpi-val rb-mono ${tel.pos_err_norm_mm > 25 ? "is-warn" : ""}`}>
+                  {tel.pos_err_norm_mm.toFixed(1)}
+                  <span className="rb-kpi-unit">mm</span>
+                </span>
+              </div>
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">姿态偏差 |Δθ|</span>
+                <span className="rb-kpi-val rb-mono">
+                  {tel.rot_err_norm_deg.toFixed(1)}
+                  <span className="rb-kpi-unit">°</span>
+                </span>
+              </div>
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">虚拟弹力 |F|</span>
+                <span className="rb-kpi-val rb-mono">
+                  {tel.f_cart_norm_n.toFixed(1)}
+                  <span className="rb-kpi-unit">N</span>
+                </span>
+              </div>
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">虚拟力矩 |M|</span>
+                <span className="rb-kpi-val rb-mono">
+                  {tel.m_cart_norm_nm.toFixed(2)}
+                  <span className="rb-kpi-unit">Nm</span>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Clean Theme-Aware 3-Card Telemetry Bento */}
+          {tel && (
+            <div className="rb-telem-bento">
+              <div className="rb-telem-card">
+                <div className="rb-telem-card-head">
                   <span>生效控制参数</span>
-                  <span className="rb-mono rb-muted">
+                  <span className="rb-telem-card-sub">
                     {presetLabel} · ramp {(tel.ramp_alpha * 100).toFixed(0)}%
                   </span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">Kp_eff (N/m):</span>
-                  <span>[{fmtVec(tel.k_pos_eff ?? cfg.k_pos_xyz, 0)}]</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">Kp_eff (N/m)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.k_pos_eff ?? cfg.k_pos_xyz, 0)}]</span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">Kr_eff (Nm/rad):</span>
-                  <span>[{fmtVec(tel.k_rot_eff ?? cfg.k_rot_rpy, 1)}]</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">Kr_eff (Nm/rad)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.k_rot_eff ?? cfg.k_rot_rpy, 1)}]</span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">Dp_eff (N·s/m):</span>
-                  <span>[{fmtVec(tel.d_pos_eff, 1)}]</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">Dp_eff (N·s/m)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.d_pos_eff, 1)}]</span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">Dr_eff (Nm·s/rad):</span>
-                  <span>[{fmtVec(tel.d_rot_eff, 2)}]</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">Dr_eff (Nm·s/rad)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.d_rot_eff, 2)}]</span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">kd_motor (J1–6):</span>
-                  <span>{kdMotor.length ? kdMotor.map((v) => v.toFixed(2)).join(" / ") : "—"}</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">kd_motor</span>
+                  <span className="rb-telem-v" title="J1–J6 电机残余阻尼">
+                    {kdMotor.length ? kdMotor.map((v) => v.toFixed(2)).join(" ") : "—"}
+                  </span>
                 </div>
               </div>
 
-              {/* Block 2: TCP Pose & Virtual Wrench */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
+              <div className="rb-telem-card">
+                <div className="rb-telem-card-head">
                   <span>末端位姿与虚拟弹力</span>
-                  <span className="rb-mono rb-muted">
-                    |Δp| {tel.pos_err_norm_mm.toFixed(1)}mm · |Δθ| {tel.rot_err_norm_deg.toFixed(1)}°
+                  <span className="rb-telem-card-sub">Δq {(tel.q_err_max_deg ?? 0).toFixed(1)}°</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">平衡点 eq (mm)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.eq_pos_m, 1, 1000)}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">当前 cur (mm)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.cur_pos_m, 1, 1000)}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">位移偏差 Δp (mm)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.pos_err_mm, 1)}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">姿态偏差 Δθ (°)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.rot_err_deg, 1)}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">力 F / 力矩 M</span>
+                  <span className="rb-telem-v">
+                    [{fmtVec(tel.f_cart_n, 1)}]N · [{fmtVec(tel.m_cart_nm, 2)}]
                   </span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">平衡点 eq (mm):</span>
-                  <span>[{fmtVec(tel.eq_pos_m, 1, 1000)}]</span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">当前 cur (mm):</span>
-                  <span>[{fmtVec(tel.cur_pos_m, 1, 1000)}]</span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">Δp (mm) / Δθ (°):</span>
-                  <span>
-                    [{fmtVec(tel.pos_err_mm, 1)}] / [{fmtVec(tel.rot_err_deg, 1)}]
-                  </span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">虚拟力 F (N):</span>
-                  <span>
-                    [{fmtVec(tel.f_cart_n, 1)}] (|{tel.f_cart_norm_n.toFixed(1)}|)
-                  </span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">虚拟力矩 M (Nm):</span>
-                  <span>
-                    [{fmtVec(tel.m_cart_nm, 2)}] (|{tel.m_cart_norm_nm.toFixed(2)}|)
-                  </span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">回位积分 F_int / M_int / Δq:</span>
-                  <span>
-                    {(tel.f_int_norm_n ?? 0).toFixed(1)}N / {(tel.m_int_norm_nm ?? 0).toFixed(2)}Nm /{" "}
-                    {(tel.q_err_max_deg ?? 0).toFixed(1)}°
-                  </span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">平衡点重力微调 (J2–5):</span>
-                  <span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">重力微调 (J2–5)</span>
+                  <span className="rb-telem-v">
                     {gravTrimArr.length >= 5
-                      ? gravTrimArr
-                          .slice(1, 5)
-                          .map((v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}`)
-                          .join(" / ")
+                      ? gravTrimArr.slice(1, 5).map((v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}`).join(" ")
                       : "—"}
                   </span>
                 </div>
               </div>
 
-              {/* Block 3: 6-Joint Torque Load & Speed */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontWeight: 600 }}>
-                  <span>6 关节输出力矩 τ_imp & 速度</span>
-                  <span className="rb-mono rb-muted">
-                    max|dq| {maxDq.toFixed(2)} rad/s ({((maxDq * 180) / Math.PI).toFixed(0)}°/s)
+              <div className="rb-telem-card">
+                <div className="rb-telem-card-head">
+                  <span>6 关节输出力矩 τ_imp</span>
+                  <span className="rb-telem-card-sub">
+                    max|dq| {((maxDq * 180) / Math.PI).toFixed(0)}°/s
                   </span>
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 10px" }}>
+                <div className="rb-torque-grid">
                   {Array.from({ length: 6 }, (_, idx) => {
                     const tauVal = Number(tauImp[idx] ?? 0);
                     const lim = Math.max(0.5, Number(tauLimits[idx] ?? DEFAULT_TAU_SOFT_LIMITS[idx]));
                     const ratio = Math.min(1, Math.abs(tauVal) / lim);
                     const pct = ratio * 100;
-                    const barColor = tel.saturated && ratio >= 0.98
-                      ? "#ef4444"
-                      : pct >= 80
-                      ? "#f59e0b"
-                      : "#a855f7";
+                    const barColor =
+                      tel.saturated && ratio >= 0.98
+                        ? "var(--danger)"
+                        : pct >= 80
+                        ? "var(--warn)"
+                        : "var(--iris)";
                     return (
-                      <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-                        <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                          <span className="rb-muted">J{idx + 1}</span>
-                          <span>
+                      <div key={idx} className="rb-torque-item">
+                        <div className="rb-torque-row rb-mono">
+                          <span className="rb-telem-k">J{idx + 1}</span>
+                          <span style={{ color: "var(--text)" }}>
                             {tauVal >= 0 ? "+" : ""}
-                            {tauVal.toFixed(2)}/{lim.toFixed(0)}Nm
+                            {tauVal.toFixed(2)}
+                            <span style={{ color: "var(--muted)", fontSize: 9.5 }}>/{lim.toFixed(0)}</span>
                           </span>
                         </div>
-                        <div
-                          style={{
-                            height: 4,
-                            borderRadius: 2,
-                            background: "rgba(148, 163, 184, 0.20)",
-                            overflow: "hidden",
-                          }}
-                        >
+                        <div className="rb-torque-track">
                           <div
-                            style={{
-                              width: `${pct.toFixed(1)}%`,
-                              height: "100%",
-                              background: barColor,
-                              transition: "width 80ms linear",
-                            }}
+                            className="rb-torque-fill"
+                            style={{ width: `${pct.toFixed(1)}%`, background: barColor }}
                           />
                         </div>
                       </div>
@@ -518,19 +477,19 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
             </div>
           )}
 
-          {/* Mode switch + Presets */}
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <div style={{ display: "flex", gap: 6 }}>
+          {/* Unified Mode Switch + Presets Bar */}
+          <div className="rb-ctrl-mode-bar">
+            <div className="rb-ctrl-seg" role="group" aria-label="阻抗子模式">
               {(
                 [
-                  { id: "damped_gravity", label: "阻尼重力补偿 (手拖悬停)" },
+                  { id: "damped_gravity", label: "阻尼重力补偿" },
                   { id: "impedance", label: "笛卡尔阻抗 (QQ弹弹)" },
                 ] as Array<{ id: CartesianImpedanceSubmode; label: string }>
               ).map((m) => (
                 <button
                   key={m.id}
                   type="button"
-                  className={`rb-btn ${localCfg.submode === m.id ? "rb-btn-primary" : ""}`}
+                  className={localCfg.submode === m.id ? "active" : ""}
                   onClick={() => {
                     const preset =
                       m.id === "damped_gravity"
@@ -548,15 +507,13 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
               ))}
             </div>
 
-            <span className="rb-muted" style={{ fontSize: 12 }}>
-              预设:
-            </span>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <div className="rb-ctrl-preset-group">
+              <span className="rb-ctrl-preset-label">手感预设</span>
               {presets.map((p) => (
                 <button
                   key={p.id}
                   type="button"
-                  className={`rb-btn ${localCfg.preset === p.id ? "rb-btn-primary" : ""}`}
+                  className={`rb-preset-pill ${localCfg.preset === p.id ? "active" : ""}`}
                   title={p.description}
                   onClick={() =>
                     void runSafe(`应用预设 ${p.label}`, () =>
@@ -572,8 +529,8 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
 
           {isImpedance ? (
             <>
-              <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap", fontSize: 12 }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", color: "var(--text-2)" }}>
                   <input
                     type="checkbox"
                     checked={coupledAxes}
@@ -582,7 +539,7 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                   <span>XYZ / RPY 同步联动</span>
                 </label>
 
-                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", color: "var(--text-2)" }}>
                   <input
                     type="checkbox"
                     checked={localCfg.use_damping_ratio}
@@ -592,17 +549,17 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                       void client.updateCartesianImpedance({ use_damping_ratio: e.target.checked }).catch(() => undefined);
                     }}
                   />
-                  <span>自动操作惯量阻尼比 ζ（开启后按刚度与有效惯量实时计算阻尼）</span>
+                  <span>自动操作惯量阻尼比 ζ（按刚度与惯量实时计算阻尼）</span>
                 </label>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
+              <div className="rb-slider-card-grid">
                 {coupledAxes ? (
                   <>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between" }}>
-                        <span>平动刚度 Kp (X/Y/Z)</span>
-                        <span className="rb-mono">{localCfg.k_pos_xyz[0].toFixed(0)} N/m</span>
+                    <label className="rb-slider-tile">
+                      <div className="rb-slider-tile-head">
+                        <span>平动刚度 Kp (XYZ)</span>
+                        <span className="rb-slider-tile-val rb-mono">{localCfg.k_pos_xyz[0].toFixed(0)} N/m</span>
                       </div>
                       <input
                         type="range"
@@ -619,10 +576,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                       />
                     </label>
 
-                    <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between" }}>
-                        <span>旋转刚度 Kr (Rx/Ry/Rz)</span>
-                        <span className="rb-mono">{localCfg.k_rot_rpy[0].toFixed(1)} Nm/rad</span>
+                    <label className="rb-slider-tile">
+                      <div className="rb-slider-tile-head">
+                        <span>旋转刚度 Kr (RPY)</span>
+                        <span className="rb-slider-tile-val rb-mono">{localCfg.k_rot_rpy[0].toFixed(1)} Nm/rad</span>
                       </div>
                       <input
                         type="range"
@@ -642,10 +599,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                 ) : (
                   <>
                     {(["X", "Y", "Z"] as const).map((axis, idx) => (
-                      <label key={axis} style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <label key={axis} className="rb-slider-tile">
+                        <div className="rb-slider-tile-head">
                           <span>Kp {axis}</span>
-                          <span className="rb-mono">{localCfg.k_pos_xyz[idx].toFixed(0)} N/m</span>
+                          <span className="rb-slider-tile-val rb-mono">{localCfg.k_pos_xyz[idx].toFixed(0)} N/m</span>
                         </div>
                         <input
                           type="range"
@@ -663,10 +620,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                       </label>
                     ))}
                     {(["Rx", "Ry", "Rz"] as const).map((axis, idx) => (
-                      <label key={axis} style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <label key={axis} className="rb-slider-tile">
+                        <div className="rb-slider-tile-head">
                           <span>Kr {axis}</span>
-                          <span className="rb-mono">{localCfg.k_rot_rpy[idx].toFixed(1)} Nm/rad</span>
+                          <span className="rb-slider-tile-val rb-mono">{localCfg.k_rot_rpy[idx].toFixed(1)} Nm/rad</span>
                         </div>
                         <input
                           type="range"
@@ -687,10 +644,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                 )}
 
                 {localCfg.use_damping_ratio ? (
-                  <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between" }}>
-                      <span>阻尼比 ζ（0.15–0.35 更 Q 弹，≥0.75 稳态）</span>
-                      <span className="rb-mono">{localCfg.damping_ratio.toFixed(2)}</span>
+                  <label className="rb-slider-tile">
+                    <div className="rb-slider-tile-head">
+                      <span>阻尼比 ζ (Q弹↔稳态)</span>
+                      <span className="rb-slider-tile-val rb-mono">{localCfg.damping_ratio.toFixed(2)}</span>
                     </div>
                     <input
                       type="range"
@@ -707,10 +664,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                   </label>
                 ) : (
                   <>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between" }}>
+                    <label className="rb-slider-tile">
+                      <div className="rb-slider-tile-head">
                         <span>平动阻尼 Dp</span>
-                        <span className="rb-mono">{localCfg.d_pos_xyz[0].toFixed(1)} N·s/m</span>
+                        <span className="rb-slider-tile-val rb-mono">{localCfg.d_pos_xyz[0].toFixed(1)} N·s/m</span>
                       </div>
                       <input
                         type="range"
@@ -726,10 +683,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                         }}
                       />
                     </label>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between" }}>
+                    <label className="rb-slider-tile">
+                      <div className="rb-slider-tile-head">
                         <span>旋转阻尼 Dr</span>
-                        <span className="rb-mono">{localCfg.d_rot_rpy[0].toFixed(2)} Nm·s/rad</span>
+                        <span className="rb-slider-tile-val rb-mono">{localCfg.d_rot_rpy[0].toFixed(2)} Nm·s/rad</span>
                       </div>
                       <input
                         type="range"
@@ -748,10 +705,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                   </>
                 )}
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
                     <span>零空间姿态刚度 K_null</span>
-                    <span className="rb-mono">{localCfg.null_kp.toFixed(1)}</span>
+                    <span className="rb-slider-tile-val rb-mono">{localCfg.null_kp.toFixed(1)}</span>
                   </div>
                   <input
                     type="range"
@@ -767,10 +724,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                   />
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
                     <span>电机残余阻尼倍率</span>
-                    <span className="rb-mono">{localCfg.joint_kd_scale.toFixed(2)}x</span>
+                    <span className="rb-slider-tile-val rb-mono">{localCfg.joint_kd_scale.toFixed(2)}x</span>
                   </div>
                   <input
                     type="range"
@@ -786,10 +743,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                   />
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
-                    <span>回位精准度（防抖积分+弱模态）</span>
-                    <span className="rb-mono">{returnAssistPct}%</span>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
+                    <span>回位精准度</span>
+                    <span className="rb-slider-tile-val rb-mono">{returnAssistPct}%</span>
                   </div>
                   <input
                     type="range"
@@ -805,11 +762,11 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                   />
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
                     <span>库仑摩擦助力</span>
-                    <span className="rb-mono">
-                      {coulombCalibrated ? `${fricPct}% (已辨识)` : `${fricPct}% (保守底值)`}
+                    <span className="rb-slider-tile-val rb-mono">
+                      {coulombCalibrated ? `${fricPct}%` : `${fricPct}% 底值`}
                     </span>
                   </div>
                   <input
@@ -826,19 +783,19 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                     }}
                   />
                   {!coulombCalibrated && (
-                    <span className="rb-muted" style={{ fontSize: 11 }}>
-                      当前使用 B601-RS 保守静摩擦底值，运行「重力/摩擦辨识」后可自动切换为实测参数
+                    <span className="rb-muted" style={{ fontSize: 10.5 }}>
+                      当前使用保守底值，运行重力/摩擦辨识后切换为实测参数
                     </span>
                   )}
                 </label>
               </div>
             </>
           ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <div className="rb-slider-card-grid">
+              <label className="rb-slider-tile">
+                <div className="rb-slider-tile-head">
                   <span>笛卡尔平动阻尼 Dp</span>
-                  <span className="rb-mono">{localCfg.d_pos_xyz[0].toFixed(1)} N·s/m</span>
+                  <span className="rb-slider-tile-val rb-mono">{localCfg.d_pos_xyz[0].toFixed(1)} N·s/m</span>
                 </div>
                 <input
                   type="range"
@@ -855,10 +812,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                 />
               </label>
 
-              <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <label className="rb-slider-tile">
+                <div className="rb-slider-tile-head">
                   <span>笛卡尔旋转阻尼 Dr</span>
-                  <span className="rb-mono">{localCfg.d_rot_rpy[0].toFixed(2)} Nm·s/rad</span>
+                  <span className="rb-slider-tile-val rb-mono">{localCfg.d_rot_rpy[0].toFixed(2)} Nm·s/rad</span>
                 </div>
                 <input
                   type="range"
@@ -875,10 +832,10 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                 />
               </label>
 
-              <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <label className="rb-slider-tile">
+                <div className="rb-slider-tile-head">
                   <span>电机残余阻尼倍率</span>
-                  <span className="rb-mono">{localCfg.joint_kd_scale.toFixed(2)}x</span>
+                  <span className="rb-slider-tile-val rb-mono">{localCfg.joint_kd_scale.toFixed(2)}x</span>
                 </div>
                 <input
                   type="range"
@@ -894,10 +851,12 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                 />
               </label>
 
-              <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <label className="rb-slider-tile">
+                <div className="rb-slider-tile-head">
                   <span>库仑摩擦助力</span>
-                  <span className="rb-mono">{coulombCalibrated ? `${fricPct}%` : "未辨识 (0 Nm)"}</span>
+                  <span className="rb-slider-tile-val rb-mono">
+                    {coulombCalibrated ? `${fricPct}%` : "未辨识"}
+                  </span>
                 </div>
                 <input
                   type="range"
@@ -912,16 +871,11 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
                     sendUpdateThrottled({ fric_assist_scale: v });
                   }}
                 />
-                {!coulombCalibrated && (
-                  <span className="rb-muted" style={{ fontSize: 11 }}>
-                    未辨识摩擦参数（当前 0 Nm），可在「标定与调参」运行重力/摩擦辨识后启用
-                  </span>
-                )}
               </label>
             </div>
           )}
         </div>
       )}
-    </div>
+    </section>
   );
 };

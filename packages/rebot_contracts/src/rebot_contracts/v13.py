@@ -46,11 +46,90 @@ def safe_contact(frame, tier):
             and frame.total_force_adc < hold and min(frame.left_force_adc, frame.right_force_adc) >= level["touch"])
 
 
+def asymmetric_centering_cap(tier: str) -> float:
+    level = LEVELS[tier]
+    target, peak, _ = level["effective"]
+    return max(float(level["touch"]) * 2.0, min(0.85 * float(target), 0.90 * float(peak)))
+
+
+def centering_force_cap(target: float, peak_cap: float, touch_adc: float = 80.0) -> float:
+    return max(float(touch_adc) * 2.0, min(0.85 * float(target), 0.90 * float(peak_cap)))
+
+
+def single_finger_or_pair_ready(
+    frame,
+    tier: str,
+    *,
+    target_override: float | None = None,
+    peak_override: float | None = None,
+    touch_adc: float = 80.0,
+) -> tuple[bool, str, bool]:
+    """Check whether V13.1 contact reached hold target (dual-finger preferred, eccentric fallback safe).
+
+    Returns ``(reached, reason, eccentric_warning)``. Always enforces ``ready(frame)``,
+    ``peak < peak_cap``, and ``total < hold_cap``.
+    """
+    if not ready(frame):
+        return (False, "", False)
+    level = LEVELS[tier]
+    def_target, def_peak, hold = level["effective"]
+    eff_target = min(float(target_override), float(def_target)) if target_override is not None else float(def_target)
+    eff_peak = min(float(peak_override), float(def_peak)) if peak_override is not None else float(def_peak)
+    eff_hold = min(float(hold), 12800.0)
+    if frame.peak_cell_adc >= eff_peak or frame.total_force_adc >= eff_hold:
+        return (False, "pressure_limit", False)
+    f_l = float(frame.left_force_adc)
+    f_r = float(frame.right_force_adc)
+    f_min = min(f_l, f_r)
+    f_max = max(f_l, f_r)
+    total = float(frame.total_force_adc)
+    peak = float(frame.peak_cell_adc)
+    t_thr = float(touch_adc)
+    if f_min >= t_thr:
+        if total >= 0.85 * eff_target:
+            return (True, "target_force", False)
+        if peak >= 0.80 * eff_peak and total >= max(2.0 * t_thr, 0.22 * eff_target):
+            return (True, "peak_limited", False)
+        return (False, "", False)
+    if f_max >= t_thr:
+        if total >= 0.90 * eff_target:
+            return (True, "eccentric_target_force", True)
+        if peak >= 0.80 * eff_peak and total >= max(1.5 * t_thr, 0.22 * eff_target):
+            return (True, "eccentric_peak_limited", True)
+    return (False, "", False)
+
+
+def target_reached(frame, tier: str) -> tuple[bool, str]:
+    if not safe_contact(frame, tier):
+        return (False, "")
+    level = LEVELS[tier]
+    target, peak, _ = level["effective"]
+    if frame.total_force_adc >= 0.85 * target:
+        return (True, "target_force")
+    if frame.peak_cell_adc >= 0.80 * peak and frame.total_force_adc >= max(
+        2.5 * float(level["touch"]), 0.25 * float(target)
+    ):
+        return (True, "peak_limited")
+    return (False, "")
+
+
 class SlipMonitor:
     """Compare 2-D pressure centres to the initial stable load, once per pair."""
     def __init__(self):
         self.reference = None
         self.count = 0
+
+    def reset(self) -> None:
+        self.reference = None
+        self.count = 0
+
+    def lock_reference(self, frame) -> None:
+        if frame is not None and frame.sensor_ok and float(frame.total_force_adc) >= 40.0:
+            self.reference = frame
+            self.count = 0
+        else:
+            self.reference = None
+            self.count = 0
 
     def update(self, f):
         if not f.sensor_ok or f.total_force_adc < 150:
@@ -58,12 +137,26 @@ class SlipMonitor:
             self.reference = None
             self.count = 0
             return lost
-        if self.reference is None or f.total_force_adc > 1.10*self.reference.total_force_adc:
+        engaged_second = (
+            self.reference is not None
+            and (
+                (self.reference.left_force_adc <= 0 and f.left_force_adc > 0)
+                or (self.reference.right_force_adc <= 0 and f.right_force_adc > 0)
+            )
+        )
+        if self.reference is None or engaged_second or f.total_force_adc > 1.10*self.reference.total_force_adc:
             self.reference = f
             self.count = 0
             return False
         ref = self.reference
-        shifted = any(abs(a[1]-b[1]) >= .38 or abs(a[0]-b[0]) >= .45
-                      for a,b in ((f.cop_left_rc, ref.cop_left_rc), (f.cop_right_rc, ref.cop_right_rc)))
+        if f.left_force_adc == 0 and f.right_force_adc == 0:
+            pairs = ((f.cop_left_rc, ref.cop_left_rc), (f.cop_right_rc, ref.cop_right_rc))
+        else:
+            pairs = []
+            if f.left_force_adc > 0 and ref.left_force_adc > 0:
+                pairs.append((f.cop_left_rc, ref.cop_left_rc))
+            if f.right_force_adc > 0 and ref.right_force_adc > 0:
+                pairs.append((f.cop_right_rc, ref.cop_right_rc))
+        shifted = any(abs(a[1]-b[1]) >= .38 or abs(a[0]-b[0]) >= .45 for a, b in pairs)
         self.count = self.count+1 if shifted or f.total_force_adc <= .8*ref.total_force_adc else 0
         return self.count >= 2

@@ -30,6 +30,9 @@ def test_gemini305_dynamic_depth_scale_and_range_mask() -> None:
 def test_sensor_daemon_multicam_and_tactile_shm_roundtrip() -> None:
     hub = get_hub_root()
     prof = load_profile(hub / "configs" / "profiles" / "b601_rs_gemini305_soft_tactile.yaml")
+    from rebot_contracts.grippers import sync_gripper
+    prof.assembly.end_effector = "tactile_gripper_v13"
+    sync_gripper(prof)
     # Downscale resolution in test for speed while preserving multi-cam topology
     for c in prof.cameras:
         c.width, c.height = 160, 120
@@ -75,6 +78,18 @@ def test_sensor_daemon_multicam_and_tactile_shm_roundtrip() -> None:
             assert tf is not None
             assert tf.total_force_adc > 200.0
             assert tf.peak_cell_adc > 40.0
+            from rebot_contracts.grippers import sync_gripper
+            for jaw in ("rigid_gripper_official", "soft_gripper_tpu", "tactile_gripper_v13"):
+                prof.assembly.end_effector=jaw
+                capability=sync_gripper(prof)
+                daemon.reconfigure_tactile()
+                if not capability.tactile:
+                    assert daemon.tactile_driver is daemon._tactile_thread is None
+                    assert tr.read().sensor_ok is False and tr.read().total_force_adc == 0
+                    assert not daemon._verified_pair
+                else:
+                    time.sleep(.12)
+                    assert daemon._tactile_thread.is_alive() and tr.read().sensor_ok
     finally:
         daemon.stop()
 

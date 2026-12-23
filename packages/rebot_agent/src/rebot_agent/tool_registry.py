@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
@@ -16,6 +17,7 @@ from rebot_contracts import (
     TaskNodeSpec,
     UICardSchema,
     get_assets_root,
+    get_hub_root,
     read_log_tail,
 )
 from rebot_core import PluginExecutionContext
@@ -93,11 +95,18 @@ def check_graph_right_wall_block(orchestrator: Any, graph: HybridTaskGraphSpec) 
         return False, ""
     from rebot_contracts.workspace import MotionSafetyScope, graph_scope
 
-    if graph_scope(n.plugin for n in graph.nodes) == MotionSafetyScope.NORMAL:
+    check_graph = graph
+    if hasattr(orchestrator, "engine") and hasattr(orchestrator.engine, "expand_graph"):
+        try:
+            check_graph, _ = orchestrator.engine.expand_graph(graph)
+        except Exception as exc:
+            return True, f"技能积木展开失败：{exc}"
+
+    if graph_scope(n.plugin for n in check_graph.nodes) == MotionSafetyScope.NORMAL:
         return False, ""
-    if graph.nodes and all(
+    if check_graph.nodes and all(
         n.plugin == "calibration.dynamic_sdp_sysid" and n.params.get("phase", "preflight") == "preflight"
-        for n in graph.nodes
+        for n in check_graph.nodes
     ):
         return False, ""
     sf = orchestrator.bridge.get_safety_status()
@@ -124,6 +133,8 @@ class EmbodiedToolSpec:
     risk_tier: str  # "L0_READ_ONLY" | "L2_REAL_MOTION" | "L3_CONTACT_OR_CALIB"
     parameters: dict[str, Any]
     handler: Callable[[dict[str, Any], ExecutionMode], ToolExecutionResult]
+    category: str = "robot"
+    allowed_modes: frozenset[str] = field(default_factory=lambda: frozenset({"operate"}))
 
 
 class EmbodiedToolRegistry:
@@ -159,7 +170,38 @@ class EmbodiedToolRegistry:
                 },
             }
             for sp in self._specs.values()
+            if "operate" in sp.allowed_modes
         ]
+
+    def get_tools_schema_for_mode(
+        self,
+        mode: str,
+        *,
+        allow_web: bool = False,
+        allow_local_code: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return strictly scoped OpenAI-compatible tools for the requested assistant mode."""
+        out: list[dict[str, Any]] = []
+        for sp in self._specs.values():
+            if mode not in sp.allowed_modes:
+                continue
+            if mode in ("help", "diagnose", "research") and sp.risk_tier != "L0_READ_ONLY":
+                continue
+            if sp.category == "web_research" and not allow_web:
+                continue
+            if sp.name in ("search_hub_knowledge", "read_project_file") and not allow_local_code:
+                continue
+            out.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": sp.name,
+                        "description": f"[{sp.risk_tier}] {sp.description}",
+                        "parameters": sp.parameters,
+                    },
+                }
+            )
+        return out
 
     def execute(
         self,
@@ -423,7 +465,10 @@ class EmbodiedToolRegistry:
     def _inspect_skills_and_plugins(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
         query = str(args.get("query") or "").strip().lower()
         skills_out = []
+        from rebot_contracts.grippers import skill_available
         for s in self.orchestrator.skill_loader.list_skills():
+            if not skill_available(self.orchestrator.profile,s.name):
+                continue
             hay = f"{s.name} {s.title} {s.category} {s.description} {' '.join(s.triggers)}".lower()
             if query and query not in hay:
                 continue
@@ -609,6 +654,7 @@ class EmbodiedToolRegistry:
                     "gripper_mark_closed",
                     "gripper_mark_open",
                     "gripper_save_range",
+                    "gripper_confirm_current",
                     "gripper_test_close",
                     "gripper_test_open",
                 ],
@@ -1019,6 +1065,11 @@ class EmbodiedToolRegistry:
         belief = getattr(self.orchestrator, "belief", None)
         reh = getattr(belief, "twin_rehearsal", None) if belief is not None else None
         extra_fields: list[dict[str, str]] = []
+        if sess.get("right_wall_verified") is False:
+            rw_reason = str(sess.get("right_wall_reason") or "请到电机与总线核对现场验收")
+            extra_fields.append({"name": "右侧边界门禁", "value": f"待验收：{rw_reason}"})
+            if "open_wall_acceptance" not in actions:
+                actions = ["open_wall_acceptance", *actions]
         if isinstance(reh, dict) and reh.get("rehearsal_id"):
             sc = reh.get("safety_check") or {}
             sc_txt = (
@@ -1482,7 +1533,8 @@ class EmbodiedToolRegistry:
         skill_name = str(args.get("skill_name") or "").strip()
         if not skill_name:
             return ToolExecutionResult(ok=False, data={"error": "skill_name is required"}, summary="缺少 skill_name")
-        skills = {s.name: s for s in orch.skill_loader.list_skills()}
+        from rebot_contracts.grippers import skill_available
+        skills = {s.name: s for s in orch.skill_loader.list_skills() if skill_available(orch.profile,s.name)}
         sk = skills.get(skill_name)
         if sk is None or not sk.has_workflow:
             return ToolExecutionResult(
@@ -1910,7 +1962,17 @@ class EmbodiedToolRegistry:
             ),
         )
 
+    def _hub_info(self, args, mode):
+        from .knowledge import GUIDES,guide,topic
+        query = str(args.get("query",""))
+        result = {"hardware":self.orchestrator.assistant.hardware(),
+                  "guide":topic(query) if query else [guide(r)["title"] for r in GUIDES]}
+        return ToolExecutionResult(ok=True, data=result, summary="已核对当前装配和功能目录")
+
     def _register_all(self) -> None:
+        self._register(EmbodiedToolSpec("inspect_hub","查询 Hub 功能和硬件",
+            "查询界面入口、操作方法、夹爪能力、已应用装配和 CAD 附件","L0_READ_ONLY",
+            {"type":"object","properties":{"query":{"type":"string"}}},self._hub_info))
         self._register(
             EmbodiedToolSpec(
                 name="inspect_robot_state",
@@ -2325,4 +2387,998 @@ class EmbodiedToolRegistry:
                 },
                 handler=self._propose_teach_path_replay,
             )
+        )
+        # ── 8 New Assistant Tool Groups (strictly read-only outside develop/operate) ──
+        _readonly_modes = frozenset({"help", "diagnose", "research", "operate"})
+        _diag_read_modes = frozenset({"help", "diagnose", "research"})
+        # Allow existing read-only robot inspection tools in diagnose/help modes too.
+        for existing_ro in (
+            "inspect_robot_state",
+            "inspect_calibration_and_dynamics",
+            "inspect_recent_logs",
+            "inspect_skills_and_plugins",
+        ):
+            if existing_ro in self._specs:
+                old = self._specs[existing_ro]
+                if old.risk_tier == "L0_READ_ONLY":
+                    self._specs[existing_ro] = EmbodiedToolSpec(
+                        name=old.name,
+                        label=old.label,
+                        description=old.description,
+                        risk_tier=old.risk_tier,
+                        parameters=old.parameters,
+                        handler=old.handler,
+                        category="diagnostics",
+                        allowed_modes=_readonly_modes,
+                    )
+        # Group 1: Hub feature catalog
+        self._register(
+            EmbodiedToolSpec(
+                name="query_hub_features",
+                label="查询 Hub 功能目录",
+                description="检索 ReBot Hub 界面功能、入口、操作步骤、参数单位、硬件要求、限制及关联源码文件。",
+                risk_tier="L0_READ_ONLY",
+                category="features",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "功能关键词或问题"},
+                        "panel": {"type": "string", "description": "可选页面 ID（urdf/calib/monitor/twin/skills/graph/motors/mlrl/mcap）"},
+                    },
+                    "required": ["query"],
+                },
+                handler=self._query_hub_features,
+            )
+        )
+        # Group 2: Project knowledge & safe file reader
+        self._register(
+            EmbodiedToolSpec(
+                name="search_hub_knowledge",
+                label="检索项目文档与源码",
+                description="在本地 SQLite FTS5 知识库中检索文档、前后端源码、API 路由、配置、技能及测试。",
+                risk_tier="L0_READ_ONLY",
+                category="knowledge",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "关键词、函数名、类名或路由名"},
+                        "path_prefix": {"type": "string", "description": "可选路径前缀，如 apps/web/src、packages/、docs/"},
+                        "limit": {"type": "integer", "description": "返回片段数（1~10，默认 5）"},
+                    },
+                    "required": ["query"],
+                },
+                handler=self._search_hub_knowledge,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="read_project_file",
+                label="只读查看项目源码文件",
+                description="安全只读读取仓库内指定文本文件的片段（最多 120 行），核实实际实现与文档是否一致。",
+                risk_tier="L0_READ_ONLY",
+                category="knowledge",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "相对仓库根目录的路径，如 packages/rebot_contracts/src/rebot_contracts/grippers.py"},
+                        "start_line": {"type": "integer", "description": "起始行号（1-based，默认 1）"},
+                        "line_count": {"type": "integer", "description": "读取行数（默认 80，最大 120）"},
+                    },
+                    "required": ["path"],
+                },
+                handler=self._read_project_file,
+            )
+        )
+        # Group 3: Hardware workbench inspection
+        self._register(
+            EmbodiedToolSpec(
+                name="inspect_hardware_workbench",
+                label="检查当前硬件装配与兼容能力",
+                description="读取当前已生效的夹爪、相机、支架、触觉能力、自定义 CAD 附件、标定新鲜度，以及可选 24 组合与档案摘要。",
+                risk_tier="L0_READ_ONLY",
+                category="hardware",
+                allowed_modes=_readonly_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "include_combinations": {"type": "boolean", "description": "是否返回 24 组合统计摘要"},
+                        "include_profiles": {"type": "boolean", "description": "是否列出可用硬件档案"},
+                    },
+                },
+                handler=self._inspect_hardware_workbench,
+            )
+        )
+        # Group 4: Runtime anomaly diagnostics
+        self._register(
+            EmbodiedToolSpec(
+                name="diagnose_runtime_anomalies",
+                label="关联诊断运行异常",
+                description="关联汇总当前安全锁存、装配哈希、过期标定项与近期 ERROR 日志，辅助定位重力补偿、传感器或通信故障。",
+                risk_tier="L0_READ_ONLY",
+                category="diagnostics",
+                allowed_modes=frozenset({"help", "diagnose", "research"}),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "focus": {"type": "string", "description": "可选诊断主题，如 gravity / tactile / can / camera"},
+                    },
+                },
+                handler=self._diagnose_runtime_anomalies,
+            )
+        )
+        # Group 5: UI navigation
+        self._register(
+            EmbodiedToolSpec(
+                name="navigate_hub_panel",
+                label="定位 Hub 功能页面",
+                description="生成可点击的界面跳转目标（只读 UI 导航，绝不触发任何机械臂运动）。",
+                risk_tier="L0_READ_ONLY",
+                category="navigation",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "panel": {"type": "string", "enum": ["monitor", "twin", "skills", "graph", "urdf", "motors", "calib", "mlrl", "mcap"]},
+                        "topic": {"type": "string", "description": "可选功能标识"},
+                        "title": {"type": "string", "description": "按钮显示标题"},
+                    },
+                    "required": ["panel"],
+                },
+                handler=self._navigate_hub_panel,
+            )
+        )
+        # Group 6: Authorized web research (only exposed when allow_web=True)
+        self._register(
+            EmbodiedToolSpec(
+                name="search_public_web",
+                label="搜索公开技术资料",
+                description="仅在本次任务已授权联网时可用：检索公开技术资料、arXiv 论文与 GitHub 开源项目。",
+                risk_tier="L0_READ_ONLY",
+                category="web_research",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "检索关键词"},
+                        "sources": {"type": "array", "items": {"type": "string"}, "description": "可选指定源：arxiv / github / web"},
+                    },
+                    "required": ["query"],
+                },
+                handler=self._search_public_web,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="fetch_public_doc",
+                label="读取公开 HTTPS 文档",
+                description="仅在本次任务已授权联网时可用：安全读取指定公开 HTTPS 页面摘要。",
+                risk_tier="L0_READ_ONLY",
+                category="web_research",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "公开 HTTPS URL"},
+                    },
+                    "required": ["url"],
+                },
+                handler=self._fetch_public_doc,
+            )
+        )
+        # Group 7: Isolated development workspace (start only in develop mode)
+        self._register(
+            EmbodiedToolSpec(
+                name="inspect_dev_jobs",
+                label="查询隔离开发任务列表",
+                description="只读查询持久化隔离开发任务的状态、检查结果和代码变更摘要。",
+                risk_tier="L0_READ_ONLY",
+                category="dev_workspace",
+                allowed_modes=frozenset({"help", "diagnose", "research", "develop"}),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string", "description": "可选指定任务 ID"},
+                    },
+                },
+                handler=self._inspect_dev_jobs,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="start_isolated_dev_job",
+                label="创建隔离开发任务",
+                description="在 Bubblewrap 隔离快照中启动开发任务（仅限 develop 模式，禁止直接改写宿主仓库）。",
+                risk_tier="L0_READ_ONLY",
+                category="dev_workspace",
+                allowed_modes=frozenset({"develop"}),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "goal": {"type": "string", "description": "开发目标说明"},
+                    },
+                    "required": ["goal"],
+                },
+                handler=self._start_isolated_dev_job,
+            )
+        )
+        # Group 8: Read-only code review
+        self._register(
+            EmbodiedToolSpec(
+                name="inspect_dev_job_review",
+                label="审查隔离开发差异报告",
+                description="只读获取指定隔离开发任务的 diff 摘要、风险文件、依赖变化和测试结果（不会执行合入）。",
+                risk_tier="L0_READ_ONLY",
+                category="code_review",
+                allowed_modes=frozenset({"help", "diagnose", "research", "develop"}),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string", "description": "隔离开发任务 ID"},
+                    },
+                    "required": ["job_id"],
+                },
+                handler=self._inspect_dev_job_review,
+            )
+        )
+        # Group 9: Overhauled Skill Wizards & Dual-Layer Building-Block Composition
+        self._register(
+            EmbodiedToolSpec(
+                name="open_sorting_console",
+                label="打开多物分类收纳控制台",
+                description="独立的桌面多物体分类收纳（SortingCard）控制台，与单物视觉抓取完全分离。支持视觉容器/拖动示教区、自然语言规则、计划预览和批量执行。",
+                risk_tier="L2_REAL_MOTION",
+                category="robot",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "nl_rules": {"type": "string", "description": "可选自然语言分拣规则，如'红方块放左边，玻璃杯放右侧托盘'"},
+                        "rule_mode": {"type": "string", "enum": ["auto_smart", "by_category", "by_color", "by_fragility", "custom"]},
+                    },
+                },
+                handler=self._open_sorting_console,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="open_force_skill_wizard",
+                label="打开力控柔顺技能向导",
+                description="为防碰撞巡检(patrol)、恒力擦拭(wipe)、接触柔顺轻放(place)、人机柔顺递物(handover)生成交互式 ForceControlCard，支持拖动示教点位与实时 GMO 外力矩监控。",
+                risk_tier="L3_CONTACT_OR_CALIB",
+                category="robot",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "skill_type": {"type": "string", "enum": ["patrol", "wipe", "place", "handover"]},
+                        "collision_torque_nm": {"type": "number"},
+                        "normal_force_n": {"type": "number"},
+                        "cycles": {"type": "integer"},
+                    },
+                    "required": ["skill_type"],
+                },
+                handler=self._open_force_skill_wizard,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="open_ready_observe_wizard",
+                label="打开一键观测准备位向导",
+                description="与视觉抓取共享持久化默认观测位姿(observation_pose_rad)，支持手动自由拖动设定与一键回位识别。",
+                risk_tier="L2_REAL_MOTION",
+                category="robot",
+                parameters={"type": "object", "properties": {}},
+                handler=self._open_ready_observe_wizard,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="open_panoramic_scan_wizard",
+                label="打开全景桌面扫描与3D避障建模向导",
+                description="管理独立的 2–5 个示教观测视角并生成 PanoramicScanCard，融合去重后发布至 L0 CBF-QP 与 3D 数字孪生。",
+                risk_tier="L1_SIM_OR_FILTER",
+                category="robot",
+                parameters={"type": "object", "properties": {}},
+                handler=self._open_panoramic_scan_wizard,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="open_eskf_tracking_console",
+                label="打开动态目标 6D ESKF 追踪控制台",
+                description="控制只读后台 6D ESKF 追踪会话（启动/停止/状态），输出 2D RGB 与 3D 孪生速度矢量和预测提前量，绝不动臂。",
+                risk_tier="L0_READ_ONLY",
+                category="robot",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["status", "start", "stop"]},
+                        "target_label": {"type": "string", "description": "可选过滤目标关键词，留空追踪全部物体"},
+                        "alpha": {"type": "number"},
+                        "beta": {"type": "number"},
+                        "lead_s": {"type": "number"},
+                    },
+                },
+                handler=self._open_eskf_tracking_console,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="open_doctor_autotune_wizard",
+                label="打开体检与 MIT kp/kd 自动调参向导",
+                description="运行只读中文体检清单并展示 MuJoCo 四阶段 MIT kp/kd 仿真调参前后 6 轴对比表（绝不擅自改写实机增益，需人工确认应用）。",
+                risk_tier="L3_CONTACT_OR_CALIB",
+                category="robot",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "style": {"type": "string", "description": "如 precision_grasp / gentle_compliant / fast_responsive"},
+                        "step_deg": {"type": "number"},
+                    },
+                },
+                handler=self._open_doctor_autotune_wizard,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="compose_skill_graph",
+                label="组合双层技能积木任务图",
+                description="将多个技能作为 kind='skill' 宏观积木顺序拼装为混合任务图，自动展开预检安全边界并返回审批卡片与任务图编辑器入口。",
+                risk_tier="L2_REAL_MOTION",
+                category="robot",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "blocks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "skill_name": {"type": "string"},
+                                    "label": {"type": "string"},
+                                    "params": {"type": "object"},
+                                },
+                                "required": ["skill_name"],
+                            },
+                        },
+                        "graph_title": {"type": "string"},
+                        "execution_mode": {"type": "string"},
+                    },
+                    "required": ["blocks"],
+                },
+                handler=self._compose_skill_graph,
+            )
+        )
+
+    # ── Handlers for 8 New Agent Tool Groups ────────────────────────────────
+
+    def _query_hub_features(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from .knowledge import GUIDES, guide
+        q = str(args.get("query") or "").strip().lower()
+        panel = str(args.get("panel") or "").strip().lower()
+        scored = []
+        for row in GUIDES:
+            g = guide(row)
+            if panel and g["panel"] != panel:
+                continue
+            hay = (row[2] + " " + g["title"] + " " + g["content"] + " " + g["source"]).lower()
+            score = sum(2 for tok in q.split() if tok and tok in hay)
+            if q and q in hay:
+                score += 4
+            if score > 0 or (panel and not q):
+                scored.append((score, g))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        items = [g for _, g in scored[:5]]
+        return ToolExecutionResult(
+            ok=True,
+            data={"features": items, "total_guides": len(GUIDES)},
+            summary=f"命中 {len(items)} 项 Hub 功能说明",
+        )
+
+    def _search_hub_knowledge(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        q = str(args.get("query") or "").strip()
+        prefix = str(args.get("path_prefix") or "").strip()
+        limit = max(1, min(10, int(args.get("limit") or 5)))
+        if not q:
+            return ToolExecutionResult(ok=False, data={"error": "query 不能为空"}, summary="缺少检索关键词")
+        hits = self.orchestrator.assistant.knowledge.search(q, limit=limit, path_prefix=prefix)
+        return ToolExecutionResult(
+            ok=True,
+            data={"hits": hits, "count": len(hits)},
+            summary=f"本地知识库命中 {len(hits)} 个片段",
+        )
+
+    def _read_project_file(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        rel = str(args.get("path") or "").strip().lstrip("./")
+        start_line = max(1, int(args.get("start_line") or 1))
+        line_count = max(1, min(120, int(args.get("line_count") or 80)))
+        allowed_roots = ("apps", "packages", "plugins", "skills", "tests", "scripts", "docs", "configs", "README.md")
+        blocked_tokens = (".env", "secret", "key", "token", "credential", ".pem", ".id_rsa")
+        p = Path(rel)
+        root = get_hub_root().resolve()
+        if (
+            not rel
+            or p.is_absolute()
+            or ".." in p.parts
+            or p.parts[0] not in allowed_roots
+            or any(seg.startswith(".") or seg in ("node_modules", "__pycache__", "dist", "build") for seg in p.parts)
+            or any(tok in rel.lower() for tok in blocked_tokens)
+        ):
+            return ToolExecutionResult(
+                ok=False,
+                data={"error": f"路径不允许只读访问：{rel}", "hint": "仅支持仓库内非敏感文本文件（可先用 search_hub_knowledge 查路径）。"},
+                summary="拒绝访问受限路径",
+            )
+        target = (root / p)
+        if target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(root):
+            return ToolExecutionResult(
+                ok=False,
+                data={"error": f"文件不存在：{rel}", "hint": "先调用 search_hub_knowledge 获取准确文件路径。"},
+                summary="文件不存在",
+            )
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        chunk = lines[start_line - 1 : start_line - 1 + line_count]
+        numbered = "\n".join(f"{start_line + i}: {ln}" for i, ln in enumerate(chunk))
+        return ToolExecutionResult(
+            ok=True,
+            data={"source": rel, "start_line": start_line, "total_lines": len(lines), "content": numbered[:5500]},
+            summary=f"已读取 {rel}:{start_line}-{start_line + len(chunk) - 1}",
+        )
+
+    def _inspect_hardware_workbench(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from rebot_contracts.grippers import GRIPPERS, gripper_capabilities
+        from rebot_urdf_studio import wrist
+
+        orch = self.orchestrator
+        prof = orch.profile
+        robot = prof.primary_robot()
+        caps = gripper_capabilities(prof)
+        data: dict[str, Any] = {
+            "profile_id": prof.profile_id,
+            "assembly_hash": robot.assets.compiled_hash,
+            "gripper_capabilities": caps,
+            "wrist": wrist.summary(prof.assembly),
+            "camera_model": prof.assembly.camera_model,
+            "wrist_mount": prof.assembly.wrist_mount,
+            "payload_mass_kg": robot.mit_v15.gravity_payload_mass_kg,
+            "payload_com_link6_m": list(robot.mit_v15.gravity_payload_com_link6_m),
+            "custom_attachments": [
+                {k: v for k, v in a.items() if k != "mesh_path"}
+                for a in prof.assembly.custom_attachments
+            ],
+            "calibration_status": robot.calibration_status.model_dump(mode="json"),
+        }
+        if args.get("include_combinations"):
+            pair_count = sum(len(spec.drivers) for spec in wrist.MOUNTS.values()) + 1
+            data["combinations_summary"] = {
+                "total": len(GRIPPERS) * pair_count,
+                "grippers": [g.name for g in GRIPPERS.values()],
+                "mounts": {k: {"name": m.name, "drivers": list(m.drivers)} for k, m in wrist.MOUNTS.items()},
+                "supports_no_camera": True,
+            }
+        if args.get("include_profiles"):
+            pdir = get_hub_root() / "configs" / "profiles"
+            user_dir = get_assets_root() / "hardware_profiles"
+            profs = []
+            for path in list(sorted(pdir.glob("*.yaml"))) + (list(sorted(user_dir.glob("user_*.yaml"))) if user_dir.is_dir() else []):
+                profs.append({"profile_id": path.stem, "kind": "user" if path.parent == user_dir else ("workstation" if path.stem == "b601_rs_workstation" else "preset")})
+            data["profiles"] = profs
+        return ToolExecutionResult(
+            ok=True,
+            data=data,
+            summary=f"当前装配：{caps['name']} · 模型 {robot.assets.compiled_hash or '未生成'}",
+        )
+
+    def _diagnose_runtime_anomalies(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from rebot_contracts.grippers import gripper_capabilities
+        orch = self.orchestrator
+        robot = orch.profile.primary_robot()
+        sf = orch.bridge.get_safety_status()
+        cal = robot.calibration_status.model_dump(mode="json")
+        caps = gripper_capabilities(orch.profile)
+        stale = [k.removesuffix("_stale") for k, v in cal.items() if k.endswith("_stale") and v and not (k == "tactile_stale" and not caps["tactile"])]
+        logs = read_log_tail(level="ERROR", limit=8)
+        anomalies = []
+        if sf.estop_latched:
+            anomalies.append("急停已锁存（estop_latched=True）")
+        if sf.m6_fault_latched:
+            anomalies.append("M6 过流故障已锁存")
+        if not caps["tactile"] and "tactile" in stale:
+            anomalies.append("无触觉夹爪下仍存在旧触觉标定标志")
+        if stale:
+            anomalies.append("待重新核验标定项：" + ", ".join(stale))
+        if logs:
+            anomalies.append(f"近期存在 {len(logs)} 条 ERROR 日志")
+        return ToolExecutionResult(
+            ok=True,
+            data={
+                "focus": str(args.get("focus") or "general"),
+                "assembly_hash": robot.assets.compiled_hash,
+                "gripper": caps["name"],
+                "tactile_supported": caps["tactile"],
+                "backend": orch.bridge.backend_name,
+                "motors_enabled": bool(sf.motors_enabled),
+                "stale_calibrations": stale,
+                "anomalies": anomalies,
+                "payload_mass_kg": robot.mit_v15.gravity_payload_mass_kg,
+                "payload_com_m": list(robot.mit_v15.gravity_payload_com_link6_m),
+                "gravity_ff_enable": bool(robot.mit_v15.gravity_ff_enable),
+                "recent_errors": logs,
+            },
+            summary=f"发现 {len(anomalies)} 项需关注状态 / {len(logs)} 条错误日志",
+        )
+
+    def _navigate_hub_panel(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        panel = str(args.get("panel") or "").strip()
+        topic = str(args.get("topic") or "").strip()
+        title = str(args.get("title") or panel).strip()
+        return ToolExecutionResult(
+            ok=True,
+            data={"open_panel": panel, "topic": topic or panel, "title": title},
+            summary=f"已定位页面：{title}",
+        )
+
+    def _search_public_web(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from . import research
+        q = str(args.get("query") or "").strip()
+        sources = args.get("sources") if isinstance(args.get("sources"), list) else None
+        if not q:
+            return ToolExecutionResult(ok=False, data={"error": "query 不能为空"}, summary="缺少检索关键词")
+        refs = research.search(q, sources=sources)
+        return ToolExecutionResult(
+            ok=True,
+            data={"results": refs, "count": len(refs)},
+            summary=f"外部技术检索返回 {len(refs)} 条来源",
+        )
+
+    def _fetch_public_doc(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from . import research
+        url = str(args.get("url") or "").strip()
+        raw = research.fetch_public(url)
+        text = research._strip_html(raw, limit=2500)
+        return ToolExecutionResult(
+            ok=True,
+            data={"source": url, "content": text},
+            summary=f"已读取公开文档 {url}",
+        )
+
+    def _inspect_dev_jobs(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        jobs_mgr = self.orchestrator.assistant.jobs
+        job_id = str(args.get("job_id") or "").strip()
+        if job_id:
+            if job_id not in jobs_mgr.jobs:
+                return ToolExecutionResult(ok=False, data={"error": "任务不存在"}, summary="任务不存在")
+            return ToolExecutionResult(ok=True, data=jobs_mgr.status(job_id), summary=f"任务 {job_id} 状态已获取")
+        items = jobs_mgr.list_jobs()[:10]
+        return ToolExecutionResult(ok=True, data={"jobs": items, "count": len(items)}, summary=f"共 {len(items)} 条隔离开发任务")
+
+    def _start_isolated_dev_job(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        goal = str(args.get("goal") or "").strip()
+        if not goal:
+            return ToolExecutionResult(ok=False, data={"error": "goal 不能为空"}, summary="缺少开发目标")
+        key = self.orchestrator.assistant.jobs.start(goal)
+        return ToolExecutionResult(ok=True, data={"job_id": key, "state": "running"}, summary=f"已启动隔离开发任务 {key}")
+
+    def _inspect_dev_job_review(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        job_id = str(args.get("job_id") or "").strip()
+        jobs_mgr = self.orchestrator.assistant.jobs
+        if not job_id or job_id not in jobs_mgr.jobs:
+            return ToolExecutionResult(ok=False, data={"error": "开发任务不存在"}, summary="开发任务不存在")
+        st = jobs_mgr.status(job_id)
+        return ToolExecutionResult(
+            ok=True,
+            data={
+                "id": st["id"],
+                "state": st["state"],
+                "risk": st.get("risk", []),
+                "dependencies": st.get("dependencies", []),
+                "checks": st.get("checks", []),
+                "diff_preview": str(st.get("diff") or "")[:4000],
+            },
+            summary=f"审查报告 {job_id} · 状态 {st['state']}",
+        )
+
+    # ── Handlers for Overhauled Skills & Building-Block Composition ─────────
+
+    def _open_sorting_console(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        sc = orch._ops.get("sorting_config_store")
+        skills_ops = orch._ops.get("skills_ops")
+        nl_rules = str(args.get("nl_rules") or "").strip()
+        rule_mode = str(args.get("rule_mode") or "").strip()
+        parsed_rules: list[dict[str, Any]] = []
+        if sc is not None:
+            if rule_mode in ("auto_smart", "by_category", "by_color", "by_fragility", "custom"):
+                sc.update_settings({"rule_mode": rule_mode})
+            if nl_rules and hasattr(sc, "parse_nl_rules"):
+                parsed_rules = sc.parse_nl_rules(nl_rules)
+                if parsed_rules:
+                    sc.set_rules(parsed_rules, rule_mode="custom")
+            cfg = sc.snapshot()
+        else:
+            cfg = {"rule_mode": rule_mode or "auto_smart", "zones": [], "rules": []}
+
+        wf = orch.skill_loader.load_workflow("tabletop_bin_sorting")
+        graph = wf.model_copy(deep=True, update={"graph_id": f"sorting_{uuid.uuid4().hex[:6]}", "execution_mode": mode})
+        wall_blocked, wall_reason = check_graph_right_wall_block(orch, graph)
+        if wall_blocked:
+            graph.execution_mode = ExecutionMode.REAL_DRY_RUN
+        orch._register_pending_graph(graph)
+
+        objs = orch.belief.detected_objects or []
+        zones = cfg.get("zones") or []
+        rules = cfg.get("rules") or []
+        fields: list[dict[str, Any]] = [
+            {"name": "graph_id", "value": graph.graph_id},
+            {"name": "规则模式", "value": str(cfg.get("rule_mode", "auto_smart"))},
+            {"name": "已配置分区", "value": f"{len(zones)} 个"},
+            {"name": "当前规则数", "value": f"{len(rules)} 条"},
+            {"name": "当前识别物体", "value": f"{len(objs)} 个"},
+        ]
+        if wall_blocked:
+            fields.append({"name": "右侧边界门禁", "value": f"待验收（{wall_reason}）· 仅可 Dry-Run"})
+        actions = [
+            "sorting_plan",
+            "sorting_execute",
+            "sorting_enter_drag_zone",
+            "sorting_record_zone",
+            "edit_in_graph",
+            "cancel",
+        ]
+        if skills_ops is not None and hasattr(skills_ops, "get_sorting_session_state"):
+            sess_data = skills_ops.get_sorting_session_state()
+        else:
+            sess_data = {"config": cfg, "status": "idle"}
+
+        rule_hint = f"\n已解析并写入 **{len(parsed_rules)}** 条自然语言分拣规则。" if parsed_rules else ""
+        reply = (
+            "### 桌面多物分类收纳控制台（独立项目）\n"
+            f"- 当前规则模式：`{cfg.get('rule_mode', 'auto_smart')}` · 分区 **{len(zones)}** 个 · 规则 **{len(rules)}** 条 · 识别物体 **{len(objs)}** 个{rule_hint}\n"
+            "1. 可直接使用视觉容器，或点 **「拖动示教分区」** 新增自定义投放区；\n"
+            "2. 点 **「生成分拣计划」** 预览队列、目标区和自适应力度（易碎物自动启用柔顺轻放）；\n"
+            "3. 核对无误后点 **「执行批量分拣」**，系统逐件重扫并避开障碍物。"
+        )
+        card = UICardSchema(
+            card_id=f"sorting_{uuid.uuid4().hex[:6]}",
+            card_type="SortingCard",
+            title="桌面多物分类收纳（分拣入盘）",
+            summary="独立多物体分拣台：支持视觉容器/示教区、自然语言规则、逐轮重扫、重试跳过与汇总报表。",
+            risk_tier=RiskTier.L2_REAL_MOTION,
+            fields=fields,
+            actions=actions,
+        )
+        return ToolExecutionResult(
+            ok=True,
+            data={"open_panel": "monitor", "sorting_session": sess_data, "deterministic_reply": reply},
+            summary="已打开独立多物分类收纳控制台",
+            card=card,
+            proposed_graph=graph,
+        )
+
+    def _open_force_skill_wizard(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        stype = str(args.get("skill_type") or "patrol").strip().lower()
+        mapping = {
+            "patrol": ("collision_safe_inspection_sweep", "patrol_waypoint", "防碰撞柔顺巡检（GMO 碰撞回弹）"),
+            "wipe": ("compliant_wipe_surface", "wipe_center", "GMO-OSC 桌面恒力擦拭"),
+            "place": ("compliant_precision_place", "place_spot", "GMO-OSC 接触柔顺轻放（防磕碰）"),
+            "handover": ("safe_handover_to_human", "handover_pose", "人机柔顺递物（碰撞保护递送）"),
+        }
+        if stype not in mapping:
+            stype = "patrol"
+        sk_name, teach_target, title = mapping[stype]
+        wf = orch.skill_loader.load_workflow(sk_name)
+        graph = wf.model_copy(deep=True, update={"graph_id": f"force_{stype}_{uuid.uuid4().hex[:6]}", "execution_mode": mode})
+        for n in graph.nodes:
+            if n.plugin == "force.collision_reflex_move" and args.get("collision_torque_nm") is not None:
+                n.params["collision_torque_nm"] = float(args["collision_torque_nm"])
+            if n.plugin == "force.constant_force_wipe":
+                if args.get("normal_force_n") is not None:
+                    n.params["normal_force_n"] = float(args["normal_force_n"])
+                if args.get("cycles") is not None:
+                    n.params["cycles"] = int(args["cycles"])
+
+        wall_blocked, wall_reason = check_graph_right_wall_block(orch, graph)
+        if wall_blocked:
+            graph.execution_mode = ExecutionMode.REAL_DRY_RUN
+        orch._register_pending_graph(graph)
+
+        ws = orch._ops.get("skill_config_store")
+        ws_snap = ws.snapshot() if ws is not None else {}
+        from .skill_playbooks import SKILL_PLAYBOOKS, format_playbook_markdown
+
+        reply = format_playbook_markdown(sk_name, SKILL_PLAYBOOKS[sk_name])
+        fields: list[dict[str, Any]] = [
+            {"name": "graph_id", "value": graph.graph_id},
+            {"name": "skill_type", "value": stype},
+            {"name": "skill", "value": sk_name},
+            {"name": "mode", "value": graph.execution_mode.value},
+            {"name": "teach_target", "value": teach_target},
+        ]
+        if wall_blocked:
+            fields.append({"name": "右侧边界门禁", "value": f"待验收（{wall_reason}）· 仅可 Dry-Run"})
+            actions = [
+                f"ws_teach_enter_drag:{teach_target}",
+                f"ws_teach_record:{teach_target}",
+                "ws_teach_cancel",
+                "approve_run_sim",
+                "edit_in_graph",
+                "cancel",
+            ]
+        else:
+            actions = [
+                f"ws_teach_enter_drag:{teach_target}",
+                f"ws_teach_record:{teach_target}",
+                "ws_teach_cancel",
+                "approve_run_sim",
+                "approve_run",
+                "edit_in_graph",
+                "cancel",
+            ]
+        if stype == "handover":
+            actions.insert(0, "handover_confirm_release")
+        card = UICardSchema(
+            card_id=f"force_{stype}_{uuid.uuid4().hex[:6]}",
+            card_type="ForceControlCard",
+            title=title,
+            summary="支持手动拖动示教关键点位、实时 GMO ||τ_ext|| 监控与 3D 真实 IK 影子预演。",
+            risk_tier=RiskTier.L2_REAL_MOTION if stype in ("patrol", "handover") else RiskTier.L3_CONTACT_OR_CALIB,
+            fields=fields,
+            actions=actions,
+        )
+        return ToolExecutionResult(
+            ok=True,
+            data={"open_panel": "twin", "skill_type": stype, "workspace_config": ws_snap, "deterministic_reply": reply},
+            summary=f"已打开 {title} 向导卡片",
+            card=card,
+            proposed_graph=graph,
+        )
+
+    def _open_ready_observe_wizard(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        vg_ops = orch._ops.get("vision_grasp_ops")
+        vg_sess = vg_ops.get_vision_grasp_session() if (vg_ops is not None and hasattr(vg_ops, "get_vision_grasp_session")) else {}
+        has_pose = bool((vg_sess.get("config") or {}).get("observation_pose_rad"))
+        wf = orch.skill_loader.load_workflow("ready_observe_pose")
+        graph = wf.model_copy(deep=True, update={"graph_id": f"observe_{uuid.uuid4().hex[:6]}", "execution_mode": mode})
+        wall_blocked, wall_reason = check_graph_right_wall_block(orch, graph)
+        if wall_blocked:
+            graph.execution_mode = ExecutionMode.REAL_DRY_RUN
+        orch._register_pending_graph(graph)
+
+        fields = [
+            {"name": "graph_id", "value": graph.graph_id},
+            {"name": "共享默认观测位姿", "value": "已记录" if has_pose else "尚未设置（请先拖动记录）"},
+            {"name": "mode", "value": graph.execution_mode.value},
+        ]
+        if wall_blocked:
+            fields.append({"name": "右侧边界门禁", "value": f"待验收（{wall_reason}）"})
+        actions = [
+            "grasp_pose_enter_drag",
+            "grasp_pose_record_detect",
+            "grasp_pose_cancel_drag",
+            "grasp_move_observe_only",
+            "approve_run_sim" if wall_blocked else "approve_run",
+            "edit_in_graph",
+            "cancel",
+        ]
+        from .skill_playbooks import SKILL_PLAYBOOKS, format_playbook_markdown
+
+        reply = format_playbook_markdown("ready_observe_pose", SKILL_PLAYBOOKS["ready_observe_pose"])
+        card = UICardSchema(
+            card_id=f"obs_pose_{uuid.uuid4().hex[:6]}",
+            card_type="ApprovalCard",
+            title="一键观测准备位（与视觉抓取共享）",
+            summary="手动拖动设定俯视拍照位姿后持久化保存，下次一键张爪抬臂并刷新 3D 检测。",
+            risk_tier=RiskTier.L2_REAL_MOTION,
+            fields=fields,
+            actions=actions,
+        )
+        return ToolExecutionResult(
+            ok=True,
+            data={"open_panel": "monitor", "has_observation_pose": has_pose, "deterministic_reply": reply},
+            summary="已打开一键观测准备位向导",
+            card=card,
+            proposed_graph=graph,
+        )
+
+    def _open_panoramic_scan_wizard(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        ws = orch._ops.get("skill_config_store")
+        vps = ws.list_panoramic_viewpoints() if ws is not None else []
+        wf = orch.skill_loader.load_workflow("scene_scan_and_obstacle_map")
+        graph = wf.model_copy(deep=True, update={"graph_id": f"pano_{uuid.uuid4().hex[:6]}", "execution_mode": mode})
+        wall_blocked, wall_reason = check_graph_right_wall_block(orch, graph)
+        if wall_blocked:
+            graph.execution_mode = ExecutionMode.REAL_DRY_RUN
+        orch._register_pending_graph(graph)
+        from .skill_playbooks import SKILL_PLAYBOOKS, format_playbook_markdown
+
+        reply = format_playbook_markdown("scene_scan_and_obstacle_map", SKILL_PLAYBOOKS["scene_scan_and_obstacle_map"])
+        fields: list[dict[str, Any]] = [
+            {"name": "graph_id", "value": graph.graph_id},
+            {"name": "已保存观测视角", "value": f"{len(vps)} 个"},
+            {"name": "mode", "value": graph.execution_mode.value},
+        ]
+        if wall_blocked:
+            fields.append({"name": "右侧边界门禁", "value": f"待验收（{wall_reason}）"})
+        card = UICardSchema(
+            card_id=f"pano_{uuid.uuid4().hex[:6]}",
+            card_type="PanoramicScanCard",
+            title="全景桌面扫描与 3D 避障建模",
+            summary="独立 2–5 视角扫查并在 base_link 下做 3D 去重融合，发布至 L0 CBF-QP 与 3D 数字孪生。",
+            risk_tier=RiskTier.L1_SIM_OR_FILTER,
+            fields=fields,
+            actions=[
+                "ws_teach_enter_drag:panoramic_viewpoint",
+                "ws_teach_record:panoramic_viewpoint",
+                "ws_teach_cancel",
+                "pano_reset_presets",
+                "approve_run_sim",
+                "approve_run",
+                "edit_in_graph",
+                "cancel",
+            ],
+        )
+        return ToolExecutionResult(
+            ok=True,
+            data={"open_panel": "twin", "viewpoints": vps, "deterministic_reply": reply},
+            summary="已打开全景桌面扫描与 3D 避障建模向导",
+            card=card,
+            proposed_graph=graph,
+        )
+
+    def _open_eskf_tracking_console(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        sess = orch._ops.get("eskf_session")
+        action = str(args.get("action") or "status").strip().lower()
+        cfg_patch: dict[str, Any] = {}
+        for k in ("target_label", "alpha", "beta", "lead_s"):
+            if args.get(k) is not None:
+                cfg_patch[k] = args[k]
+        if sess is not None:
+            if action == "start":
+                st = sess.start(cfg_patch or None)
+            elif action == "stop":
+                st = sess.stop()
+            else:
+                if cfg_patch:
+                    sess.configure(cfg_patch)
+                st = sess.status_dict()
+        else:
+            st = {"running": False, "tracks": [], "hz": 6.0, "config": cfg_patch}
+        from .skill_playbooks import SKILL_PLAYBOOKS, format_playbook_markdown
+
+        reply = format_playbook_markdown("track_moving_target_6d", SKILL_PLAYBOOKS["track_moving_target_6d"])
+        tracks = st.get("tracks") or []
+        card = UICardSchema(
+            card_id=f"eskf_{uuid.uuid4().hex[:6]}",
+            card_type="EskfTrackCard",
+            title="动态目标 6D 位姿追踪（ESKF · 只读）",
+            summary="后台连续滤波追踪（3D 最近邻稳定 ID），在 2D RGB 与 3D 孪生叠加显示速度箭头与预测点。",
+            risk_tier=RiskTier.L0_READONLY,
+            fields=[
+                {"name": "运行状态", "value": "追踪中" if st.get("running") else "待命"},
+                {"name": "当前追踪目标数", "value": f"{len(tracks)} 个"},
+                {"name": "频率", "value": f"{st.get('hz', 6.0)} Hz"},
+            ],
+            actions=["eskf_start", "eskf_stop", "cancel"],
+        )
+        return ToolExecutionResult(
+            ok=True,
+            data={"open_panel": "monitor", "eskf_tracking": st, "deterministic_reply": reply},
+            summary="已打开 6D ESKF 追踪控制台",
+            card=card,
+        )
+
+    def _open_doctor_autotune_wizard(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        orch = self.orchestrator
+        skills_ops = orch._ops.get("skills_ops")
+        pctx = PluginExecutionContext(bridge=orch.bridge, belief=orch.belief, profile=orch.profile, vram=orch.vram, execution_mode=mode)
+        doc_res = orch.registry.execute_plugin("calibration.doctor", pctx, {"probe_mit": False})
+        doc_data = dict(doc_res.data or {})
+        at_state = skills_ops.get_mit_autotune_state() if (skills_ops is not None and hasattr(skills_ops, "get_mit_autotune_state")) else {}
+        if not at_state.get("doctor"):
+            at_state = {**at_state, "doctor": doc_data}
+
+        from .skill_playbooks import SKILL_PLAYBOOKS, format_playbook_markdown
+
+        reply = format_playbook_markdown("calibrate_and_autotune", SKILL_PLAYBOOKS["calibrate_and_autotune"])
+        if doc_data.get("summary_zh"):
+            reply += f"\n\n**实时体检摘要**：{doc_data['summary_zh']}"
+        card = UICardSchema(
+            card_id=f"autotune_{uuid.uuid4().hex[:6]}",
+            card_type="AutotuneReportCard",
+            title="体检与 MIT kp/kd 自动调参（仿真安全隔离）",
+            summary="先查看中文体检清单并跑 MuJoCo 闭环仿真调参；仅在你显式点击「确认应用」后才写入参数。",
+            risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+            fields=[
+                {"name": "体检结果", "value": "通过" if doc_res.ok else "存在告警"},
+                {"name": "风格", "value": str(args.get("style") or "precision_grasp")},
+                {"name": "调参状态", "value": "已应用" if at_state.get("applied") else ("待确认" if at_state.get("last_report") else "未运行")},
+            ],
+            actions=["mit_autotune_run_sim", "mit_autotune_apply", "mit_autotune_rollback", "cancel"],
+        )
+        return ToolExecutionResult(
+            ok=True,
+            data={"open_panel": "calib", "doctor": doc_data, "mit_autotune": at_state, "deterministic_reply": reply},
+            summary=f"已打开体检与 MIT 调参向导（体检={'通过' if doc_res.ok else '有异常'}）",
+            card=card,
+        )
+
+    def _compose_skill_graph(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from rebot_contracts.grippers import skill_available
+
+        orch = self.orchestrator
+        raw_blocks = list(args.get("blocks") or [])
+        if not raw_blocks:
+            return ToolExecutionResult(ok=False, data={"error": "blocks 不能为空"}, summary="缺少技能积木列表")
+        nodes: list[TaskNodeSpec] = []
+        valid_skills = {s.name: s for s in orch.skill_loader.list_skills()}
+        for idx, b in enumerate(raw_blocks):
+            sk_name = str(b.get("skill_name") or "").strip()
+            if sk_name not in valid_skills:
+                return ToolExecutionResult(ok=False, data={"error": f"未知技能积木: {sk_name}"}, summary=f"未知技能 {sk_name}")
+            if not skill_available(orch.profile, sk_name):
+                return ToolExecutionResult(ok=False, data={"error": f"当前硬件不支持技能积木: {sk_name}"}, summary=f"硬件不支持 {sk_name}")
+            nid = f"blk_{idx + 1}_{sk_name[:18]}"
+            nodes.append(
+                TaskNodeSpec(
+                    id=nid,
+                    kind="skill",
+                    skill_name=sk_name,
+                    label=str(b.get("label") or valid_skills[sk_name].title),
+                    plugin=sk_name,
+                    params=dict(b.get("params") or {}),
+                    position={"x": 40 + idx * 250, "y": 110},
+                )
+            )
+        for i in range(len(nodes) - 1):
+            nodes[i].next = nodes[i + 1].id
+
+        raw_mode = str(args.get("execution_mode") or "").strip()
+        eff_mode = ExecutionMode(raw_mode) if raw_mode in ExecutionMode._value2member_map_ else mode
+        graph = HybridTaskGraphSpec(
+            graph_id=f"composed_{uuid.uuid4().hex[:6]}",
+            robot_id=orch.profile.primary_robot().robot_id,
+            execution_mode=eff_mode,
+            global_safety={"cbf_enabled": True, "tactile_guard": True},
+            nodes=nodes,
+        )
+        validation = orch.engine.validate_graph(graph) if hasattr(orch.engine, "validate_graph") else {"ok": True, "errors": [], "warnings": []}
+        wall_blocked, wall_reason = check_graph_right_wall_block(orch, graph)
+        if wall_blocked:
+            graph.execution_mode = ExecutionMode.REAL_DRY_RUN
+        orch._register_pending_graph(graph)
+
+        chain_text = " → ".join(f"**{n.label}**" for n in nodes)
+        title = str(args.get("graph_title") or "组合技能积木任务图")
+        reply = (
+            f"已为你拼装双层技能积木任务图：**{title}**\n"
+            f"- 流程：{chain_text}\n"
+            f"- 展开后共 **{validation.get('expanded_node_count', len(nodes))}** 个底层节点 · 安全域 `{validation.get('safety_scope', '-')}` · 风险等级 `{validation.get('risk_tier', '-')}`\n"
+            + (f"- ⚠️ {wall_reason}，已锁定为 Dry-Run 预演。\n" if wall_blocked else "")
+            + "可点击 **「在任务图编辑」** 查看/展开每个积木或拖拽调整连线，确认后批准执行。"
+        )
+        card = UICardSchema(
+            card_id=f"compose_{graph.graph_id}",
+            card_type="ApprovalCard",
+            title=f"积木组合就绪: {title}",
+            summary=f"{len(nodes)} 个技能积木（展开 {validation.get('expanded_node_count', len(nodes))} 节点 · 模式={graph.execution_mode.value}）",
+            risk_tier=RiskTier(validation["risk_tier"]) if validation.get("risk_tier") in RiskTier._value2member_map_ else RiskTier.L2_REAL_MOTION,
+            fields=[
+                {"name": "graph_id", "value": graph.graph_id},
+                {"name": "积木数", "value": len(nodes)},
+                {"name": "展开节点数", "value": validation.get("expanded_node_count", len(nodes))},
+                {"name": "mode", "value": graph.execution_mode.value},
+            ],
+            actions=(["approve_run_sim", "edit_in_graph", "cancel"] if wall_blocked else ["approve_run", "approve_run_sim", "edit_in_graph", "cancel"]),
+        )
+        return ToolExecutionResult(
+            ok=bool(validation.get("ok", True)),
+            data={"open_panel": "graph", "validation": validation, "deterministic_reply": reply},
+            summary=f"已组合 {len(nodes)} 个技能积木任务图",
+            card=card,
+            proposed_graph=graph,
         )

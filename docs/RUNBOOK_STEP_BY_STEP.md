@@ -327,6 +327,10 @@
   - **V14 手掌视觉追踪独立 Worker 与原生 Orbbec 60 FPS**：新增 `palm_worker.py`（SHM 直连 100 Hz 伺服）与 `native_orbbec_camera.py`（Gemini 2 Binned Sparse Default 60 FPS 与模式恢复）。
   - **交互式拖动示教与路径回放**：新增 `teach_path_store.py`、`teach_keyboard.py`、`teach_controller.py`、Skills `kinesthetic_drag_teach` / `teach_path_replay`、4 个 Agent 工具及技能库内嵌示教控制台，详见 [TEACH_PATHS.md](TEACH_PATHS.md)。
 - [ ] **Phase 5 实机监督验收（实物称重、右墙实测验收、重力路径分步验收、V14 60 FPS 实测、拖动示教真机核验）** — 待现场执行
+- [x] **Phase 6（硬件装配工作台全面升级与智能 Agent 重构）** — 离线开发、文档与沙箱验收已完成（2026-12-21），详见 [AGENT_GUIDE.md](AGENT_GUIDE.md) 与 [HARDWARE_ASSEMBLY.md](HARDWARE_ASSEMBLY.md)：
+  - **硬件兼容统一与 CAD 增强**：`grippers.py` 单一真源（硬/软爪去触觉并统一禁用全部 3 个触觉技能 `auto_tactile_zero_calib`、`fragile_gentle_pick_place`、`pick_and_place_tactile`），24 组合库多维筛选与实时草稿差异条，个人档案管理与 `HubActionDialog` 中文差异弹窗；自定义 CAD 四步向导（5 姿态 × 3 开度凸包碰撞检测、3D 冲突标红高亮、中文命名与内容哈希）。
+  - **ReBot Agent 混合双轨 ReAct 与 8 组工具**：正式注册 8 组新工具（按模式严格隔离只读白名单），升级 SQLite FTS5 知识库与分层记忆，补齐多引擎免密钥联网研究（arXiv / GitHub / DuckDuckGo + TUN Fake-IP 兼容 SSRF 防护），取消未经授权的自动云端降级。
+  - **隔离开发助手（DevJobs）**：SQLite 持久化（重启可恢复审查）、按改动文件基准 SHA-256 冲突检测、24 步多工具 Bubblewrap 沙箱循环及代码差异着色审查界面。
 
 ## 重力标定路径现场验收
 

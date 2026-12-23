@@ -9,6 +9,7 @@ interface DigitalTwinControlPanelProps {
   snapshot: HubStateSnapshot | null;
   runSafe: (label: string, fn: () => Promise<unknown>) => Promise<unknown>;
   onSwitchPalmReal: () => Promise<void>;
+  onOpenPalmWindow?: () => void;
   onSaveVirtualObservePose?: (qRad: number[]) => void;
   onTwinState?: (state: DigitalTwinTeleopV15Status) => void;
 }
@@ -31,6 +32,7 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
   snapshot,
   runSafe,
   onSwitchPalmReal,
+  onOpenPalmWindow,
   allowRealMotion = false,
   onSaveVirtualObservePose,
   onTwinState,
@@ -131,40 +133,19 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
         <div className="rb-card" style={{ borderColor: "rgba(16, 185, 129, 0.4)" }}>
           <div className="rb-card-head">
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <strong>手掌视觉实时跟随 (palm_follow_v14)</strong>
+              <strong>手掌视觉追踪 (v14)</strong>
               <span className={`rb-pill ${palm.virtual_preview ? "rb-pill-warn" : "rb-pill-ok"}`}>
-                {palm.virtual_preview ? "3D 孪生预演（不驱真机）" : `${palm.mode_tag.toUpperCase()} 视觉伺服`}
+                {palm.virtual_preview ? "3D 预演" : `${palm.mode_tag.toUpperCase()} 伺服`}
               </span>
-              <span className="rb-pill">FSM: {palm.fsm_mode}</span>
-              {palm.dedicated_window && (
-                <span className="rb-pill rb-pill-ok rb-mono">
-                  独立 60fps 专用窗口{palm.camera_resolution ? ` · ${palm.camera_resolution}` : ""}
-                </span>
-              )}
-              {!palm.following && (
-                <span className="rb-pill rb-pill-warn">已就位 HOME 待命 · 按 Space 启动追踪</span>
-              )}
-              <span className="rb-pill rb-mono">
-                {palm.visible ? `可见 · 深度 ${palm.target_depth_m.toFixed(2)}m · 误差 ${(palm.error_norm_m * 100).toFixed(1)}cm` : "等待手掌入镜"}
+              <span className="rb-pill rb-mono">{palm.following ? "追踪中" : "待命"} · {palm.fsm_mode}</span>
+              <span className="rb-muted rb-mono" style={{ fontSize: 11 }}>
+                独立窗口已开启 · {palm.vision_fps ?? 0} FPS
               </span>
             </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className={`rb-btn ${!palm.following ? "rb-btn-primary" : ""}`}
-                onClick={() => void runSafe(palm.following ? "暂停跟随" : "开始 / 恢复追踪", () => client.togglePalmFollowV14(!palm.following))}
-                title="启动、暂停或恢复机械臂手掌追踪（快捷键: Space / G）"
-              >
-                {palm.following ? "暂停追踪 (Space / G)" : "开始追踪 (Space / G)"}
-              </button>
-              {palm.virtual_preview && snapshot?.backend === "real" && (
-                <button
-                  type="button"
-                  className="rb-btn rb-btn-primary"
-                  onClick={() => void onSwitchPalmReal()}
-                >
-                  <Play size={12} />
-                  切至真机跟随
+            <div style={{ display: "flex", gap: 6 }}>
+              {onOpenPalmWindow && (
+                <button type="button" className="rb-btn rb-btn-primary" onClick={onOpenPalmWindow}>
+                  展开手掌追踪窗口
                 </button>
               )}
               <button
@@ -173,38 +154,9 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
                 onClick={() => void runSafe("停止手掌追踪", () => client.stopPalmFollowV14())}
               >
                 <Square size={12} />
-                停止手掌追踪
+                停止
               </button>
             </div>
-          </div>
-          <div style={{ padding: "8px 12px", fontSize: 12, display: "flex", gap: 14, flexWrap: "wrap" }} className="rb-mono rb-muted">
-            {(["low", "medium", "high", "full"] as const).map((level,i) => (
-              <button key={level} type="button" aria-pressed={palm.speed_level === level}
-                className={palm.speed_level === level ? "rb-btn rb-btn-primary" : "rb-btn"}
-                onClick={() => void runSafe("切换追踪速度", () => client.setPalmSpeed(level))}>
-                {["低速","中速","高速","全速"][i]}
-              </button>
-            ))}
-            <span>上限 {palm.speed_cap_rad_s ?? "—"} rad/s</span>
-            <span>{palm.palm_fast ? "高速采集" : "采集"} · 彩色 {palm.color_fps ?? "—"} / 深度 {palm.depth_fps ?? "—"} FPS</span>
-            {palm.palm_fast && <span className={palm.capture_60s_passed === false ? "rb-text-danger" : ""}>
-              {palm.capture_60s_passed == null ? "正在统计 60 秒有效帧率" :
-                `近 60 秒 · 彩色 ${palm.color_60s_fps} / 深度 ${palm.depth_60s_fps} FPS · ${palm.capture_60s_passed ? "达标" : "未达 55 FPS"}`}
-            </span>}
-            {palm.dedicated_window ? (
-              <span>
-                识别 {palm.vision_fps ?? "—"} FPS · 延迟 {palm.obs_age_ms_avg ?? "—"} ms
-              </span>
-            ) : (
-              <span>识别 {palm.vision_fps ?? "—"} / 预览发送 {palm.preview_fps ?? "—"} FPS</span>
-            )}
-            <span>伺服 {palm.servo_hz ?? "—"} Hz · 推理 {palm.det_avg_ms ?? "—"} ms</span>
-            {palm.camera_fallback && <span className="rb-text-danger">高速模式降级 · {palm.camera_fallback}</span>}
-            <span>相机: {palm.cam_id} ({palm.detector_backend})</span>
-            <span>夹爪: {palm.gripper_deg.toFixed(1)}° {palm.pinch_frozen ? "[移动冻结]" : "[捏合随动]"}</span>
-            <span>最大关节速: {palm.joint_speed_max.toFixed(2)} rad/s</span>
-            <span>帧/伺服拍: {palm.frames_processed} / {palm.servo_ticks}</span>
-            {palm.last_error && <span className="rb-text-danger">错误: {palm.last_error}</span>}
           </div>
         </div>
       )}

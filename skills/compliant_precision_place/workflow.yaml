@@ -18,19 +18,15 @@ nodes:
     kind: "action"
     plugin: "force.compliant_place"
     params:
-      place_pos_m: [0.26, 0.0, 0.04]
+      use_current_xy: true
+      target_z_m: 0.04
       stiffness_z: 80.0
       contact_torque_nm: 2.2
       down_force_n: 1.4
-    next: "open_jaw"
-  - id: "open_jaw"
-    kind: "action"
-    plugin: "teleop.gripper_set"
-    params:
-      action: "open"
     next: "retreat_ready"
   - id: "retreat_ready"
     kind: "action"
     plugin: "teleop.move_ready"
     params:
+      use_vision_obs_pose: true
       max_speed_rad_s: 0.35

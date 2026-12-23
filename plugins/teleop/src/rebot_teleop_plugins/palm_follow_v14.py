@@ -218,6 +218,8 @@ class PinchGripperMapper:
         self.deadband_deg = 2.0
         self._oe = OneEuroFilter(min_cutoff=3.0, beta=0.02, d_cutoff=1.5)
         self._last_deg: float | None = None
+        self._last_ts: float | None = None
+        self.max_rate_deg_s = 360.0
         self.frozen_by_motion = False
 
         grasp_yaml = Path(
@@ -243,6 +245,7 @@ class PinchGripperMapper:
 
     def seed(self, current_deg: float) -> None:
         self._last_deg = float(current_deg)
+        self._last_ts = None
         self._oe.reset()
 
     def update(
@@ -269,6 +272,12 @@ class PinchGripperMapper:
             ratio = float(np.clip((float(pinch_px) - self.closed_px) / span_px, 0.0, 1.0))
         raw_deg = self.closed_deg + ratio * (self.open_deg - self.closed_deg)
         filt_deg = float(self._oe(raw_deg, timestamp_s))
+        if self._last_deg is not None:
+            dt = 0.016 if self._last_ts is None else max(0.005, min(0.10, float(timestamp_s) - self._last_ts))
+            max_step = self.max_rate_deg_s * dt
+            if abs(filt_deg - self._last_deg) > max_step:
+                filt_deg = self._last_deg + math.copysign(max_step, filt_deg - self._last_deg)
+        self._last_ts = float(timestamp_s)
         if self._last_deg is not None and abs(filt_deg - self._last_deg) < self.deadband_deg:
             return None
         self._last_deg = filt_deg
@@ -661,6 +670,7 @@ class PalmFollowV14Service:
         self._worker_last_hb_seq: int = 0
         self._worker_stdin_lock = threading.Lock()
         self._worker_cmd_override: list[str] | None = None
+        self._preview_shm: Any = None
 
     @property
     def dedicated_window_active(self) -> bool:
@@ -734,8 +744,6 @@ class PalmFollowV14Service:
             return None
         if os.environ.get("REBOT_PALM_DEDICATED_WORKER", "1") == "0":
             return None
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            return None
         if not (
             hasattr(self.bridge, "release_camera_exclusive")
             and hasattr(self.bridge, "restore_camera_exclusive")
@@ -745,6 +753,31 @@ class PalmFollowV14Service:
         if cam_cfg is None or cam_cfg.driver not in ("orbbec_gemini2", "orbbec_gemini305"):
             return None
         return cam_cfg
+
+    def _close_preview_shm(self) -> None:
+        with self._lock:
+            shm = self._preview_shm
+            self._preview_shm = None
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+            try:
+                shm.unlink()
+            except Exception:
+                pass
+
+    def read_dedicated_preview_jpeg(self, last_seq: int = 0) -> tuple[int, bytes] | None:
+        """Read latest annotated JPEG frame from the dedicated palm worker's SHM preview channel."""
+        with self._lock:
+            shm = self._preview_shm
+        if shm is None:
+            return None
+        try:
+            return shm.read_jpeg(last_seq=last_seq)
+        except Exception:
+            return None
 
     def _send_worker_cmd(self, payload: dict[str, Any]) -> bool:
         with self._lock:
@@ -833,10 +866,24 @@ class PalmFollowV14Service:
         env = os.environ.copy()
         robot = self.profile.primary_robot()
         profile_path = getattr(self.bridge, "profile_path", None)
+        shm_prefix = str(getattr(self.bridge, "shm_prefix", "rebot_shm"))
+        self._close_preview_shm()
+        preview_shm_name = ""
+        try:
+            from rebot_contracts import ShmJpegPreviewChannel
+
+            p_shm = ShmJpegPreviewChannel(name=f"{shm_prefix}_palm_preview", create=True)
+            with self._lock:
+                self._preview_shm = p_shm
+            preview_shm_name = p_shm.name
+        except Exception:
+            preview_shm_name = ""
         startup = {
             "profile_path": str(profile_path) if profile_path else "",
             "robot_id": self.bridge.robot_id,
-            "shm_prefix": getattr(self.bridge, "shm_prefix", "rebot_shm"),
+            "shm_prefix": shm_prefix,
+            "preview_shm_name": preview_shm_name,
+            "open_cv_window": False,
             "backend_name": getattr(self.bridge, "backend_name", "real"),
             "cam_cfg": {
                 "cam_id": use_cfg.cam_id,
@@ -1091,6 +1138,7 @@ class PalmFollowV14Service:
                         pass
                 if is_current:
                     self._clear_palm_overlay()
+                    self._close_preview_shm()
                     try:
                         proc.wait(timeout=1.5)
                     except Exception:
@@ -1190,10 +1238,10 @@ class PalmFollowV14Service:
         follow_hint = (
             "已开启跟随。"
             if start_following
-            else "机械臂已就位 HOME 并进入待命态，请在独立视觉窗口或 Hub 中按空格键 (Space) 开始追踪（再按 Space 暂停，Q/Esc 退出并悬停）。"
+            else "机械臂已就位 HOME 并进入待命态，请在 ReBot Hub 独立手掌追踪窗口中按空格键 (Space) 开始追踪（再按 Space 暂停，Esc/关闭窗口安全退出并归还相机）。"
         )
         summary = (
-            f"已启动 palm_follow_v14 独立 60fps 专用视觉窗口（{res_str}，曝光={exp_str}，"
+            f"已在 ReBot Hub 内打开 palm_follow_v14 独立 60fps 手掌追踪窗口（{res_str}，曝光={exp_str}，"
             f"期望距离={distance_m:.2f}m，夹爪捏合={'ON' if enable_gripper else 'OFF'}）。{follow_hint}"
         )
         log_hub_event(
@@ -1427,6 +1475,29 @@ class PalmFollowV14Service:
         if is_dedicated:
             self._send_worker_cmd({"cmd": "set_speed", "level": level})
 
+    def set_enable_gripper(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._enable_gripper = bool(enabled)
+            is_dedicated = self._active and self._dedicated_window
+        if is_dedicated:
+            self._send_worker_cmd({"cmd": "set_enable_gripper", "enable_gripper": bool(enabled)})
+        return {"ok": True, "enable_gripper": bool(enabled), "state": self.status_dict()}
+
+    def set_distance_m(self, distance_m: float) -> dict[str, Any]:
+        clamped = float(np.clip(float(distance_m), 0.15, 0.58))
+        with self._lock:
+            self._distance_m = clamped
+            is_dedicated = self._active and self._dedicated_window
+            pipe = self._pipeline
+        if pipe is not None:
+            try:
+                pipe.cfg = replace(pipe.cfg, pbvs=replace(pipe.cfg.pbvs, distance=clamped))
+            except Exception:
+                pass
+        if is_dedicated:
+            self._send_worker_cmd({"cmd": "set_distance_m", "distance_m": clamped})
+        return {"ok": True, "distance_m": clamped, "state": self.status_dict()}
+
     def set_following(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
             prev = self._following
@@ -1534,6 +1605,7 @@ class PalmFollowV14Service:
             except Exception:
                 pass
         self._clear_palm_overlay()
+        self._close_preview_shm()
         if was_active:
             log_hub_event(
                 "palm_v14",
@@ -1628,6 +1700,7 @@ class PalmFollowV14Service:
             with self._vis_lock:
                 self._vis_overlay = None
         self._clear_palm_overlay()
+        self._close_preview_shm()
         if was_active:
             log_hub_event(
                 "palm_v14",
@@ -2182,6 +2255,7 @@ class PalmFollowV14Service:
                 "visible": self._visible,
                 "frozen": self._frozen,
                 "cam_id": self._cam_id,
+                "enable_gripper": self._enable_gripper,
                 "detector_backend": self._detector_backend,
                 "distance_m": self._distance_m,
                 "target_depth_m": round(self._target_depth_m, 4),

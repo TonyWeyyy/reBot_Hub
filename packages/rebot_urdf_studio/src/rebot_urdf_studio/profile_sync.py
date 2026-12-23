@@ -33,6 +33,8 @@ def build_and_sync_profile(
     save_snapshot: bool = True,
 ) -> BuildResult:
     """Assemble URDF + MJCF for a HardwareProfile, verify parity, and update stale calibration flags."""
+    from rebot_contracts.grippers import sync_gripper
+    jaw = sync_gripper(profile)
     asm = profile.assembly
     if asm.end_effector == "tactile_gripper_v13":
         # Migrate only the old fixed placeholder when installing the moving fingers.
@@ -123,6 +125,8 @@ def build_and_sync_profile(
         else:
             affected.update({"tactile", "gripper"})
 
+    if not jaw.tactile:
+        affected.discard("tactile")
     robot.assets.urdf = str(assembled.urdf_path)
     robot.assets.mjcf = str(mjcf_path)
     robot.assets.compiled_hash = assembled.assembly_hash

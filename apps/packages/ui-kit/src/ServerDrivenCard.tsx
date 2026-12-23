@@ -44,6 +44,13 @@ export interface CardLiveTelemetry {
   visionGraspSession?: VisionGraspSessionState;
   detectedObjects?: DetectedObject[];
   tactileOnline?: boolean;
+  skillWorkspace?: Record<string, unknown>;
+  sortingSession?: Record<string, unknown>;
+  eskfTracking?: Record<string, unknown>;
+  mitAutotune?: Record<string, unknown>;
+  tauExtNormNm?: number;
+  rightWallVerified?: boolean;
+  rightWallReason?: string;
 }
 
 export interface CardInlineStatus {
@@ -123,6 +130,7 @@ const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" |
   gripper_mark_closed: { label: "记录闭合位", kind: "ghost" },
   gripper_mark_open: { label: "记录张开位", kind: "ghost" },
   gripper_save_range: { label: "保存夹爪开合", kind: "primary" },
+  gripper_confirm_current: { label: "沿用当前行程并确认", kind: "ghost" },
   gripper_test_close: { label: "测试闭合", kind: "ghost" },
   gripper_test_open: { label: "测试张开", kind: "ghost" },
   handeye_start_auto: { label: "一键自动多视角标定", kind: "primary" },
@@ -164,6 +172,19 @@ const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" |
   teach_replay_pause: { label: "暂停 / 继续 (Space)", kind: "ghost" },
   teach_replay_stop: { label: "中止回放 (Esc)", kind: "danger" },
   safe_home_now: { label: "L0 安全归零 HOME", kind: "ghost" },
+  handover_confirm_release: { label: "已接住 · 松爪", kind: "primary" },
+  ws_teach_cancel: { label: "取消拖动并锁紧", kind: "danger" },
+  pano_reset_presets: { label: "恢复左/中/右预设", kind: "ghost" },
+  mit_autotune_run_sim: { label: "运行体检与仿真调参", kind: "primary" },
+  mit_autotune_apply: { label: "确认应用至配置/实机", kind: "primary" },
+  mit_autotune_rollback: { label: "一键回滚旧增益", kind: "ghost" },
+  sorting_plan: { label: "生成分拣计划", kind: "primary" },
+  sorting_execute: { label: "执行批量分拣", kind: "primary" },
+  sorting_cancel: { label: "中止分拣", kind: "danger" },
+  sorting_enter_drag_zone: { label: "拖动示教分区", kind: "ghost" },
+  sorting_record_zone: { label: "锁定并保存分区", kind: "primary" },
+  eskf_start: { label: "启动 6D 追踪", kind: "primary" },
+  eskf_stop: { label: "停止追踪", kind: "danger" },
   retry: { label: "重试失败节点", kind: "primary" },
   replan: { label: "重新规划", kind: "ghost" },
   cancel: { label: "取消", kind: "danger" },
@@ -407,7 +428,16 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
         <span className={RISK_STYLE[card.risk_tier] || "rb-pill"}>{card.risk_tier.replace(/_/g, " ")}</span>
       </div>
 
-      {card.summary && <p className="rb-sdui-summary">{card.summary}</p>}
+      {card.summary && (
+        <p className="rb-sdui-summary">
+          {isVisualGraspWizard && vgHasObsPose && vgSavedObsDeg.length === 6
+            ? card.summary.replace(
+                /已记忆默认观测位姿\s*\[[^\]]+\]/,
+                `已记忆默认观测位姿 [${vgSavedObsDeg.map((v) => Number(v).toFixed(1) + "°").join(", ")}]`
+              )
+            : card.summary}
+        </p>
+      )}
 
       {stepList.length > 0 && (
         <div className="rb-step-chain">
@@ -790,6 +820,30 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
 
       {isVisualGraspWizard && (
         <div className="rb-vg-panel">
+          {liveTelemetry?.isRealBackend &&
+            (vgLive?.right_wall_verified === false || liveTelemetry?.rightWallVerified === false) && (
+              <div
+                className="rb-vg-dryrun-banner"
+                style={{
+                  borderColor: "rgba(220, 38, 38, 0.35)",
+                  background: "rgba(220, 38, 38, 0.08)",
+                  color: "var(--danger, #b91c1c)",
+                }}
+              >
+                <span>
+                  <ShieldAlert size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  <b>右侧 340 mm 安全边界待验收</b>：
+                  {vgLive?.right_wall_reason || liveTelemetry?.rightWallReason || "验收记录与当前装配签名不符，请到电机与总线核对现场验收"}
+                </span>
+                <button
+                  type="button"
+                  className="rb-mini-btn rb-btn-primary"
+                  onClick={() => onAction("open_wall_acceptance", card)}
+                >
+                  前往右侧边界现场验收
+                </button>
+              </div>
+            )}
           {liveTelemetry?.isRealBackend && liveTelemetry?.executionMode === "REAL_DRY_RUN" && (
             <div className="rb-vg-dryrun-banner">
               <span>
@@ -1627,11 +1681,221 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
         </div>
       )}
 
+      {card.card_type === "ForceControlCard" && (() => {
+        const wsLive = (liveTelemetry?.skillWorkspace ?? {}) as { config?: Record<string, unknown>; teach_state?: { active?: boolean; target?: string; last_message?: string }; handover_waiting?: boolean };
+        const wsCfg = wsLive.config ?? {};
+        const tauNorm = Number(liveTelemetry?.tauExtNormNm ?? 0);
+        const pct = Math.min(100, Math.round((tauNorm / 6.0) * 100));
+        const stype = String(card.fields.find((f) => f.name === "skill_type")?.value || "patrol");
+        const wps = Array.isArray(wsCfg.patrol_waypoints) ? (wsCfg.patrol_waypoints as Array<{ wp_id?: string; name?: string; pos_m?: number[] }>) : [];
+        return (
+          <div className="rb-sdui-wizard-box">
+            <div className="rb-gmo-meter">
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
+                <span>实时 GMO 外力矩 ||τ_ext||</span>
+                <strong className="rb-mono">{tauNorm.toFixed(2)} Nm</strong>
+              </div>
+              <div className="rb-gmo-bar">
+                <div className="rb-gmo-fill" style={{ width: `${pct}%`, background: tauNorm >= 2.6 ? "#dc2626" : tauNorm >= 1.5 ? "#d97706" : "#0d7a6b" }} />
+              </div>
+            </div>
+            {wsLive.teach_state?.active && (
+              <div className="rb-sdui-inline-status is-info">
+                <span>{wsLive.teach_state.last_message || "自由拖动示教中：摆好位置后点击「锁定并记录」"}</span>
+              </div>
+            )}
+            {wsLive.handover_waiting && (
+              <div className="rb-sdui-inline-status is-warn">
+                <span>正在 WAIT_HUMAN_PULL 柔顺保持：轻拉物体或点击「已接住 · 松爪」（超时绝不松爪）</span>
+              </div>
+            )}
+            {stype === "patrol" && wps.length > 0 && (
+              <div className="rb-muted rb-mono" style={{ fontSize: 11 }}>
+                已保存巡检视点：{wps.map((w) => w.name || w.wp_id).join(" → ")}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {card.card_type === "AutotuneReportCard" && (() => {
+        const at = (liveTelemetry?.mitAutotune ?? {}) as {
+          doctor?: { ok?: boolean; summary_zh?: string; items_zh?: Array<{ name: string; status: string; detail: string }> };
+          last_report?: {
+            style?: string;
+            backend?: string;
+            comparison_rows?: Array<{
+              joint: string;
+              kp_before: number;
+              kp_after: number;
+              kd_near_before: number;
+              kd_near_after: number;
+              kd_far_before: number;
+              kd_far_after: number;
+              overshoot_pct: number;
+              zeta: number;
+              steady_err_deg: number;
+              r2: number;
+            }>;
+            summary_metrics?: { max_overshoot_pct: number; min_zeta: number; max_steady_err_deg: number; mean_r2: number };
+          };
+          applied?: boolean;
+        };
+        const items = at.doctor?.items_zh ?? [];
+        const rows = at.last_report?.comparison_rows ?? [];
+        return (
+          <div className="rb-sdui-wizard-box">
+            {at.doctor?.summary_zh && <div style={{ fontSize: 12 }}>{at.doctor.summary_zh}</div>}
+            {items.length > 0 && (
+              <div style={{ display: "grid", gap: 4 }}>
+                {items.slice(0, 8).map((it, idx) => (
+                  <div key={`${it.name}_${idx}`} style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
+                    <span>{it.status === "ok" ? "✅" : it.status === "warn" ? "⚠️" : "❌"} {it.name}</span>
+                    <span className="rb-muted">{it.detail}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {rows.length > 0 && (
+              <div style={{ overflowX: "auto" }}>
+                <table className="rb-autotune-table rb-mono">
+                  <thead>
+                    <tr>
+                      <th>轴</th>
+                      <th>kp 前→后</th>
+                      <th>kd 近→远</th>
+                      <th>超调%</th>
+                      <th>ζ</th>
+                      <th>稳态°</th>
+                      <th>R²</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((r) => (
+                      <tr key={r.joint}>
+                        <td>{r.joint}</td>
+                        <td>{r.kp_before}→{r.kp_after}</td>
+                        <td>{r.kd_near_after}/{r.kd_far_after}</td>
+                        <td>{r.overshoot_pct}</td>
+                        <td>{r.zeta}</td>
+                        <td>{r.steady_err_deg}</td>
+                        <td>{r.r2}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {at.last_report?.summary_metrics && (
+                  <div className="rb-muted" style={{ fontSize: 11, marginTop: 4 }}>
+                    状态：{at.applied ? "已确认应用" : "仿真结果待确认（未改写实机）"} · 最大超调 {at.last_report.summary_metrics.max_overshoot_pct}% · 最小 ζ={at.last_report.summary_metrics.min_zeta} · 平均 R²={at.last_report.summary_metrics.mean_r2}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {card.card_type === "PanoramicScanCard" && (() => {
+        const wsLive = (liveTelemetry?.skillWorkspace ?? {}) as { config?: { panoramic_viewpoints?: Array<{ vp_id: string; name: string; q_rad?: number[]; enabled?: boolean }> }; teach_state?: { active?: boolean; last_message?: string } };
+        const vps = wsLive.config?.panoramic_viewpoints ?? [];
+        return (
+          <div className="rb-sdui-wizard-box">
+            <div style={{ fontSize: 12, fontWeight: 600 }}>独立全景观测视角（{vps.length} 个）</div>
+            {vps.length === 0 ? (
+              <div className="rb-muted" style={{ fontSize: 11.5 }}>暂无视角，可点击「恢复左/中/右预设」或拖动新增。</div>
+            ) : (
+              <div style={{ display: "grid", gap: 4 }}>
+                {vps.map((vp) => (
+                  <div key={vp.vp_id} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                    <span>{vp.enabled !== false ? "●" : "○"} {vp.name}</span>
+                    <span className="rb-muted">
+                      [{(vp.q_rad ?? []).slice(0, 3).map((v) => `${(v * 57.3).toFixed(0)}°`).join(", ")}]
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {wsLive.teach_state?.active && (
+              <div className="rb-sdui-inline-status is-info">
+                <span>{wsLive.teach_state.last_message}</span>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {card.card_type === "SortingCard" && (() => {
+        const ss = (liveTelemetry?.sortingSession ?? {}) as {
+          status?: string;
+          config?: { rule_mode?: string; zones?: Array<{ zone_id: string; label: string; source?: string; pos_m?: number[] }>; rules?: Array<Record<string, unknown>> };
+          plan?: { items?: Array<{ label?: string; zone_label?: string; force_tier?: string; compliant_fragile?: boolean }> };
+          last_result?: { succeeded?: number; skipped?: number; failed?: number };
+        };
+        const zones = ss.config?.zones ?? [];
+        const planItems = ss.plan?.items ?? [];
+        return (
+          <div className="rb-sdui-wizard-box">
+            <div className="rb-sorting-zones">
+              <div style={{ fontSize: 11.5, fontWeight: 600 }}>目标分区（{zones.length} 个 · 模式：{ss.config?.rule_mode || "auto_smart"}）</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                {zones.length > 0 ? zones.map((z) => (
+                  <span key={z.zone_id} className="rb-pill rb-mono" style={{ fontSize: 10.5 }}>
+                    {z.source === "taught" ? "📍" : "👁"} {z.label}
+                  </span>
+                )) : <span className="rb-muted" style={{ fontSize: 11 }}>未配置自定义分区，将自动使用视觉容器或默认区</span>}
+              </div>
+            </div>
+            {planItems.length > 0 && (
+              <div style={{ display: "grid", gap: 3, marginTop: 4 }}>
+                <div style={{ fontSize: 11.5, fontWeight: 600 }}>分拣队列（{planItems.length} 项）</div>
+                {planItems.slice(0, 8).map((it, idx) => (
+                  <div key={`${it.label}_${idx}`} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                    <span>{idx + 1}. {it.label} → {it.zone_label || "-"}</span>
+                    <span className="rb-muted">{it.force_tier || "L4"}{it.compliant_fragile ? " · 柔顺轻放" : ""}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {card.card_type === "EskfTrackCard" && (() => {
+        const es = (liveTelemetry?.eskfTracking ?? {}) as {
+          running?: boolean;
+          hz?: number;
+          tracks?: Array<{ track_id: number; label: string; speed_m_s?: number; position_base_m?: number[]; predicted_pos_m?: number[] }>;
+        };
+        const tracks = es.tracks ?? [];
+        return (
+          <div className="rb-sdui-wizard-box">
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
+              <span>状态：{es.running ? "🟢 实时追踪中" : "⚪ 已停止"}</span>
+              <span className="rb-mono rb-muted">{es.hz ?? 6} Hz · {tracks.length} 目标</span>
+            </div>
+            {tracks.length > 0 && (
+              <div style={{ display: "grid", gap: 3 }}>
+                {tracks.slice(0, 6).map((t) => (
+                  <div key={t.track_id} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                    <span>#{t.track_id} {t.label}</span>
+                    <span className="rb-muted">v={((t.speed_m_s ?? 0) * 100).toFixed(1)} cm/s</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {visibleActions.length > 0 && (
         <div className="rb-sdui-actions">
           {visibleActions.map((act) => {
             let baseMeta = ACTION_LABELS[act] || { label: act, kind: "ghost" as const };
-            if (act.startsWith("handeye_confirm_cam:")) {
+            if (act.startsWith("ws_teach_enter_drag:")) {
+              baseMeta = { label: "拖动示教点位", kind: "ghost" };
+            } else if (act.startsWith("ws_teach_record:")) {
+              baseMeta = { label: "锁定并记录点位", kind: "primary" };
+            } else if (act.startsWith("handeye_confirm_cam:")) {
               const cid = act.slice("handeye_confirm_cam:".length);
               baseMeta = { label: `确认相机: ${cid}`, kind: cid === "wrist_rgbd" ? "primary" : "ghost" };
             } else if (act === "handeye_confirm_mode:eye_in_hand") {

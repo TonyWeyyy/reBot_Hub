@@ -22,7 +22,7 @@ from rebot_voice import (
 
 
 def _profile_path() -> Path:
-    return get_hub_root() / "configs" / "profiles" / "b601_rs_gemini305_soft_tactile.yaml"
+    return get_hub_root() / "configs" / "profiles" / "b601_rs_workstation.yaml"
 
 
 def test_voice_safety_keyword_and_serial_frame_sub50ms() -> None:

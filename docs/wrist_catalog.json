@@ -3,14 +3,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "gemini2_v1_mount",
     "camera": "orbbec_gemini2",
-    "hash": "5dea5d9bc88b",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_5dea5d9bc88b",
+    "hash": "f80f37ce1eaf",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_f80f37ce1eaf",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 6.398048288523934e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.0066778468598159e-05,
+      "max_gravity_err_nm": 1.0068444691313516e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -18,7 +18,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 5.615223950261594e-07
+      "max_inertia_err_kg_m2": 5.617427412119014e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 V1 · 15°",
@@ -129,14 +129,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "gemini2_v1_mount",
     "camera": "realsense_d435i",
-    "hash": "57d5e8b9b461",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_57d5e8b9b461",
+    "hash": "876c18bde8a8",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_876c18bde8a8",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.170196964176321e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.020373909810246e-05,
+      "max_gravity_err_nm": 1.0205405320817817e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -144,7 +144,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 5.826995018720638e-07
+      "max_inertia_err_kg_m2": 5.829198488349618e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 V1 · 15°",
@@ -255,14 +255,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "d435i_mount",
     "camera": "orbbec_gemini2",
-    "hash": "99f054e2711b",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_99f054e2711b",
+    "hash": "53828609a9a7",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_53828609a9a7",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 6.348607812113814e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.109103846985704e-05,
+      "max_gravity_err_nm": 1.1092704689019683e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -270,7 +270,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.619823978981643e-07
+      "max_inertia_err_kg_m2": 6.622027441949285e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 新款 · 30°",
@@ -381,14 +381,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "d435i_mount",
     "camera": "realsense_d435i",
-    "hash": "f5c2ba745601",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_f5c2ba745601",
+    "hash": "7b5467a8568e",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_7b5467a8568e",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.76031824774796e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.0965940148821574e-05,
+      "max_gravity_err_nm": 1.0967606371536931e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -396,7 +396,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.450641958366532e-07
+      "max_inertia_err_kg_m2": 6.452845419113729e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 新款 · 30°",
@@ -507,14 +507,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "d405_mount_30deg",
     "camera": "realsense_d405",
-    "hash": "9440c648d826",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_9440c648d826",
+    "hash": "974fd76312ae",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_974fd76312ae",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.624893745311791e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.1565518704514943e-05,
+      "max_gravity_err_nm": 1.15671849272303e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -522,7 +522,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.857612022681536e-07
+      "max_inertia_err_kg_m2": 6.859815486759402e-07
     },
     "wrist": {
       "mount": "D405 / Gemini 305 新款 · 30°",
@@ -633,14 +633,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "d405_mount_30deg",
     "camera": "orbbec_gemini305",
-    "hash": "8b32695d4275",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_8b32695d4275",
+    "hash": "918749007d6c",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_918749007d6c",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.624893745311791e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.1591672897992567e-05,
+      "max_gravity_err_nm": 1.1593339124260638e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -648,7 +648,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.893842299238173e-07
+      "max_inertia_err_kg_m2": 6.896045763316039e-07
     },
     "wrist": {
       "mount": "D405 / Gemini 305 新款 · 30°",
@@ -759,14 +759,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "gemini305_case_v3",
     "camera": "orbbec_gemini305",
-    "hash": "da069f24f1b1",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_da069f24f1b1",
+    "hash": "31c27a859602",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_31c27a859602",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 4.247427547951608e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 8.661811472521208e-06,
+      "max_gravity_err_nm": 8.663477697012922e-06,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -774,7 +774,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 4.726739904381723e-07
+      "max_inertia_err_kg_m2": 4.6694356905445204e-07
     },
     "wrist": {
       "mount": "Gemini 305 相机壳 3.0 · 0°",
@@ -885,14 +885,14 @@
     "end_effector": "rigid_gripper_official",
     "mount": "none",
     "camera": null,
-    "hash": "8179fefd5036",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_8179fefd5036",
+    "hash": "df9c1e03e4f4",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_df9c1e03e4f4",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 4.247427547951608e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 9.315387936581487e-06,
+      "max_gravity_err_nm": 9.317054161073202e-06,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -900,7 +900,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 5.035756525106905e-07
+      "max_inertia_err_kg_m2": 5.037959986964324e-07
     },
     "wrist": null,
     "gaps_mm": []
@@ -909,14 +909,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "gemini2_v1_mount",
     "camera": "orbbec_gemini2",
-    "hash": "57632c1dff8d",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_57632c1dff8d",
+    "hash": "11c1b1772bfd",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_11c1b1772bfd",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 6.398048288523934e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.0017044033361344e-05,
+      "max_gravity_err_nm": 1.0018710259629415e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -924,7 +924,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 5.54310192302232e-07
+      "max_inertia_err_kg_m2": 5.545305387100186e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 V1 · 15°",
@@ -1035,14 +1035,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "gemini2_v1_mount",
     "camera": "realsense_d435i",
-    "hash": "219f8fdae3a0",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_219f8fdae3a0",
+    "hash": "4e38dedfd1f5",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_4e38dedfd1f5",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.170196964176321e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.0154004659312932e-05,
+      "max_gravity_err_nm": 1.0155670878475576e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -1050,7 +1050,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 5.754872992591586e-07
+      "max_inertia_err_kg_m2": 5.757076454449006e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 V1 · 15°",
@@ -1161,14 +1161,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "d435i_mount",
     "camera": "orbbec_gemini2",
-    "hash": "1992e741c7dd",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_1992e741c7dd",
+    "hash": "6cbaeffdd103",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_6cbaeffdd103",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 6.348607812113814e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.1041304031067511e-05,
+      "max_gravity_err_nm": 1.1042970253782869e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -1176,7 +1176,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.547701953962815e-07
+      "max_inertia_err_kg_m2": 6.549905415820234e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 新款 · 30°",
@@ -1287,14 +1287,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "d435i_mount",
     "camera": "realsense_d435i",
-    "hash": "e64f9c0b868f",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_e64f9c0b868f",
+    "hash": "b3e5ab8bfeda",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_b3e5ab8bfeda",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.76031824774796e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.0916205713584759e-05,
+      "max_gravity_err_nm": 1.0917871936300116e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -1302,7 +1302,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.378519926686366e-07
+      "max_inertia_err_kg_m2": 6.380723392984677e-07
     },
     "wrist": {
       "mount": "D435 / Gemini 2 新款 · 30°",
@@ -1413,14 +1413,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "d405_mount_30deg",
     "camera": "realsense_d405",
-    "hash": "23af50b0a7bc",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_23af50b0a7bc",
+    "hash": "0d9a7146fa24",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_0d9a7146fa24",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.624893745311791e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.1515784265725415e-05,
+      "max_gravity_err_nm": 1.1517450488440772e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -1428,7 +1428,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.785489994332039e-07
+      "max_inertia_err_kg_m2": 6.787693459520128e-07
     },
     "wrist": {
       "mount": "D405 / Gemini 305 新款 · 30°",
@@ -1539,14 +1539,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "d405_mount_30deg",
     "camera": "orbbec_gemini305",
-    "hash": "0657c315187b",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_0657c315187b",
+    "hash": "1966367bdc29",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_1966367bdc29",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 5.624893745311791e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 1.1541938466308466e-05,
+      "max_gravity_err_nm": 1.154360468547111e-05,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -1554,7 +1554,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 6.821720271998899e-07
+      "max_inertia_err_kg_m2": 6.823923734966542e-07
     },
     "wrist": {
       "mount": "D405 / Gemini 305 新款 · 30°",
@@ -1665,14 +1665,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "gemini305_case_v3",
     "camera": "orbbec_gemini305",
-    "hash": "fd806f4f4d7b",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_fd806f4f4d7b",
+    "hash": "a64f266356fc",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_a64f266356fc",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 4.247427547951608e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 8.612077037284394e-06,
+      "max_gravity_err_nm": 8.613743261776108e-06,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -1680,7 +1680,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 4.7550780678338317e-07
+      "max_inertia_err_kg_m2": 4.697773853985787e-07
     },
     "wrist": {
       "mount": "Gemini 305 相机壳 3.0 · 0°",
@@ -1791,14 +1791,14 @@
     "end_effector": "soft_gripper_tpu",
     "mount": "none",
     "camera": null,
-    "hash": "a9fccf5df174",
-    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_a9fccf5df174",
+    "hash": "d57cbece1d47",
+    "directory": "/home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_d57cbece1d47",
     "parity": {
       "passed": true,
       "samples_tested": 32,
       "max_fk_pos_err_m": 4.247427547951608e-07,
       "max_fk_rot_err_rad": 2.116594422408106e-06,
-      "max_gravity_err_nm": 9.265653499568316e-06,
+      "max_gravity_err_nm": 9.26731972406003e-06,
       "limit_mismatches": [],
       "thresholds": {
         "inertia_tol_kg_m2": 0.0001,
@@ -1806,7 +1806,7 @@
         "rot_tol_rad": 0.001,
         "grav_tol_nm": 0.01
       },
-      "max_inertia_err_kg_m2": 4.963634496757408e-07
+      "max_inertia_err_kg_m2": 4.965837960835273e-07
     },
     "wrist": null,
     "gaps_mm": []

@@ -69,7 +69,7 @@ def test_phase4_world_watcher_urdf_hotswap_and_guided_calibrations(tmp_path: Pat
             json={
                 "end_effector": "rigid_gripper_official",
                 "wrist_mount": "gemini2_v1_mount",
-                "tactile_pads": "sen0705_tactile_pads",
+                "tactile_pads": "none",
             },
         ).json()
         assert asm_res["ok"] is True
@@ -81,9 +81,12 @@ def test_phase4_world_watcher_urdf_hotswap_and_guided_calibrations(tmp_path: Pat
 
         # 3. 3-in-1 Guided Hardware Calibration clears stale flags cleanly
         # 3a. Tactile zeroing
+        assert client.post("/api/calib/tactile").status_code == 409
+        assert not ctx.bridge.read_tactile().sensor_ok
+        assert client.post("/api/urdf/assemble", json={"end_effector": "tactile_gripper_v13"}).status_code == 200
         tac_res = client.post("/api/calib/tactile").json()
         assert tac_res["ok"] is True
-        assert tac_res["calibration_status"]["tactile_stale"] is False
+        assert tac_res["calibration_status"]["tactile_stale"] is True  # Mock tare cannot validate real V13 hardware
         assert Path(tac_res["snapshot_path"]).is_file()
 
         # 3b. Gravity & friction SysID
@@ -105,7 +108,7 @@ def test_phase4_world_watcher_urdf_hotswap_and_guided_calibrations(tmp_path: Pat
 
         # Final freshness check
         c_status = client.get("/api/calib/status").json()
-        assert c_status["calibration_status"]["tactile_stale"] is False
+        assert c_status["calibration_status"]["tactile_stale"] is True  # Mock tare cannot validate real V13 hardware
         assert c_status["calibration_status"]["gravity_stale"] is False
         assert c_status["calibration_status"]["handeye_stale"] is False
     finally:

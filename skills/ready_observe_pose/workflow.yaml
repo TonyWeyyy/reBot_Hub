@@ -5,6 +5,7 @@ execution_mode: "REAL_DRY_RUN"
 global_safety:
   cbf_enabled: false
   tactile_guard: false
+  max_speed_rad_s: 0.40
 nodes:
   - id: "open_jaw"
     kind: "action"
@@ -16,7 +17,9 @@ nodes:
     kind: "action"
     plugin: "teleop.move_ready"
     params:
+      use_vision_obs_pose: true
       max_speed_rad_s: 0.40
+      settle_s: 0.3
     next: "refresh_scene"
   - id: "refresh_scene"
     kind: "action"

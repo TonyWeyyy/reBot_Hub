@@ -399,7 +399,13 @@ def test_real_sensor_gateway_refuses_synthetic_handeye_and_offline_tactile() -> 
         # Also force bridge tactile read to return offline so /api/calib/tactile sees sensor_ok=False
         ctx.bridge.read_tactile = lambda: tf  # type: ignore[method-assign]
         r_tac = client.post("/api/calib/tactile")
-        assert r_tac.status_code == 400
+        assert r_tac.status_code == 409
+        assert "不支持" in r_tac.json()["detail"]
+        # Re-run the offline check for a jaw that actually has pads.
+        from rebot_contracts.grippers import sync_gripper
+        ctx.profile.assembly.end_effector = "tactile_gripper_v13"
+        sync_gripper(ctx.profile)
+        assert client.post("/api/calib/tactile").status_code == 400
 
         r_clr = client.post("/api/agent/clear")
         assert r_clr.status_code == 200 and r_clr.json()["ok"] is True
@@ -488,7 +494,8 @@ def test_chat_autonomous_calibration_skills_and_execution() -> None:
             json={"message": "执行触觉归零标定", "execution_mode": "SIM_RUN"},
         )
         assert r_tac.status_code == 200
-        assert r_tac.json()["matched_skill"] == "auto_tactile_zero_calib"
+        assert r_tac.json()["reflex_action"] == "unsupported_hardware"
+        assert r_tac.json()["proposed_graph"] is None
     finally:
         ctx.stop()
 

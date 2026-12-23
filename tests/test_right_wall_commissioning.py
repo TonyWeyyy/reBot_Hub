@@ -73,6 +73,9 @@ def test_right_wall_real_graph_rejected_before_approval_or_replay(station):
 def test_local_measurements_persist_and_do_not_verify_gravity(station):
     ctx, rt, client, record = station
     robot = ctx.profile.primary_robot()
+    # This workstation may already carry a verified gravity calibration.
+    robot.calibration_status.gravity_stale = True
+    robot.calibration_status.gravity_verified_digest = ""
     path = RightWall.acceptance_path(robot)
     assert rt.right_wall.asset_pair_ok and not path.exists()
     assert client.post(URL, headers={"origin":"https://outside.example"}, json=record).status_code == 403
@@ -158,16 +161,33 @@ def test_dynamic_measured_entry_keeps_full_state(station, monkeypatch):
     bridge = SimpleNamespace(backend_name="real", read_joint_state=lambda:JointState(
         q_act_rad=q, motors_enabled=True, gripper_deg=165.),
         get_safety_status=lambda:SafetyStatus(motors_enabled=True),
+        get_calibration_runtime=rt.get_calibration_runtime,
         stream_joint_trajectory=Mock(return_value={"ok":False,"error":"test_stop"}))
     plugin = SimpleNamespace(profile=ctx.profile, execution_mode=ExecutionMode.REAL_AUTO, bridge=bridge,
                              cancel_event=None, log_fn=Mock())
-    generate = Mock(return_value=dict(train={"q":np.array([q])}, val={"q":np.array([q])},
-                                      preflight_report={"ok":True}))
+    generate = Mock(side_effect=lambda *a, **kw: dict(
+        train={"q":np.array([q])}, val={"q":np.array([q])},
+        preflight_report=dict(ok=True, train_duration_s=1., val_duration_s=1., max_vel_rad_s=.5,
+                              max_acc_rad_s2=1.75, min_margin_rad=.1, self_collision_violations=0)))
     monkeypatch.setattr(module,"generate_fourier_excitation_trajectories", generate)
-    res = module._run_dynamic_sdp_sysid_plugin(plugin, {"phase":"half_speed_test"})
+    monkeypatch.setattr(module, "excitation_quality", lambda *a: dict(sufficient=True, issues=[]))
+    run = module._run_dynamic_sdp_sysid_plugin
+    assert run(plugin, {"phase":"half_speed_test"}).error == "preflight_required"
+    assert run(plugin, {"phase":"preflight"}).ok
+    assert [call.kwargs["max_vel"] for call in generate.call_args_list] == [1., .5]
+    assert run(plugin, {"phase":"full_collect_and_id"}).error == "half_speed_required"
+    bridge.stream_joint_trajectory.assert_not_called()
+    res = run(plugin, {"phase":"half_speed_test"})
+    assert run(plugin, {"phase":"full_collect_and_id"}).error == "half_speed_required"
+    assert run(plugin, {"phase":"half_speed_test", "n_train_segments":3}).error == "preflight_required"
     assert not res.ok and res.error == "test_stop"
     assert generate.call_args.kwargs["wall_margin_m"] == record["margin_m"]
     assert bridge.stream_joint_trajectory.call_args.kwargs["gripper_deg"] == 165.
+    rt.set_mit_gains([50., 51., 52., 25., 20., 15.], [5., 5., 5., 1., .8, .5], [6., 6., 6., 1., .8, .5])
+    assert run(plugin, {"phase":"half_speed_test"}).error == "preflight_required"
+    bridge.get_calibration_runtime = lambda: {"ok": True}
+    with pytest.raises(RuntimeError, match="控制版本"):
+        run(plugin, {"phase":"half_speed_test"})
 
 
 def test_passive_start_check_separates_boundary_from_self_collision(station, monkeypatch):
@@ -903,3 +923,140 @@ def test_calibration_runtime_snapshot_captures_live_targets(station):
     assert snapshot["ok"] and snapshot["kp"][:3] == [50., 51., 52.]
     assert snapshot["kd_far"][:3] == [6., 6., 6.]
     assert snapshot["gravity"]["gravity_ff_scale"] == rt.robot_cfg.mit_v15.gravity_ff_scale
+
+
+def test_latched_wall_and_secondary_can_jump_recovery(station):
+    from rebot_rt_daemon.backends.base import BackendFeedback
+
+    ctx, rt, client, record = station
+    rt.commission_right_wall(record)
+    q = np.asarray(rt.robot_cfg.home_joints_rad, float)
+    fb = BackendFeedback(q, np.zeros(6), np.zeros(6), np.full(7, 25.), gripper_deg=180.)
+    rt.backend.enabled = True
+    rt.backend.read_feedback.return_value = fb
+    rt._begin_scope(MotionSafetyScope.CALIBRATION)
+    rt._wall_fault_details = {"predicted_clearance_m": .031}
+    rt.trigger_estop("right_wall:attach_wrist_camera")
+    fb.can_ok = False
+    fb.extra.update(jump_ids=[4], raw_positions_rad=[0.] * 7)
+    rt._control_step(.005)
+    status = rt.get_safety_status()
+    assert status.estop_source == "right_wall:attach_wrist_camera"
+    assert status.right_guard_details["predicted_clearance_m"] == .031
+    assert status.feedback_jump_ids == [4] and "CAN 反馈跳变" in status.secondary_faults
+    assert not status.reset_ready and not status.feedback_trusted and not status.m6_fault_latched
+    send = rt.backend.send_mit.call_args
+    np.testing.assert_allclose(send.args[0], q)
+    assert not send.args[1].any() and not send.args[2].any()
+    assert send.kwargs["gripper_mit"][2] == 0.
+    # Even replacing the feedback with seven fresh replies cannot clear a jump.
+    fb.can_ok = True
+    fb.extra.clear()
+    now = time.monotonic()
+    pose = np.r_[q, np.pi]
+    rt._reset_feedback_window.extend([(now - .25, pose), (now, pose)])
+    with pytest.raises(RuntimeError, match="现场核实"):
+        rt.clear_estop()
+    assert not rt.get_safety_status().reset_checks["跳变后独立位置复核"]
+    # Both RPC branches (rejected request and returned latch) report the same diagnosis.
+    for action in (Mock(side_effect=RuntimeError("Cannot safe-home while E-Stop is latched")),
+                   Mock(return_value=rt.get_safety_status())):
+        ctx.bridge.safe_home = action
+        response = client.post("/api/robot/safe_home")
+        assert response.status_code == 409
+        msg = response.json()["detail"]
+        assert "31.0 mm" in msg and "CAN 反馈跳变" in msg and "手动复位" in msg
+    rt.backend.disable.assert_not_called()
+
+
+def test_home_rechecks_stop_distance_from_incident_pose(station):
+    import gzip
+    from rebot_rt_daemon.backends.base import BackendFeedback
+
+    _, rt, _, record = station
+    rt.commission_right_wall(record | dict(margin_m=.040, latency_s=.050, min_decel_rad_s2=2.8))
+    with gzip.open(get_hub_root() / "tests/fixtures/stage2_feedback_20261221.json.gz") as stream:
+        q = np.array(json.load(stream)["samples"][0]["actual"])
+    rt.backend.enabled = True
+    rt.backend.read_feedback.return_value = BackendFeedback(q, np.zeros(6), np.zeros(6), np.full(7, 25.))
+    assert not rt._home_leg_ok(q, np.zeros(6), .4)
+    st = rt.request_safe_home(disable_on_done=False)
+    assert st.home_status == "running" and not rt._home_disable_on_done
+    for a, b, duration in rt._home_segments:
+        speed = 1.5 * np.max(np.abs(a - b)) / duration
+        assert speed <= .10 + 1e-9 and rt._home_leg_ok(a, b, speed)
+
+
+def test_save_gripper_range_atomic_on_real_enabled_and_confirm_current_preserves_wall(station, monkeypatch):
+    ctx, rt, client, record = station
+    monkeypatch.setattr(ctx, "persist_profile", lambda: True)
+    robot = ctx.profile.primary_robot()
+    orig_closed = float(robot.end_effector.closed_deg)
+    orig_open = float(robot.end_effector.open_deg)
+    orig_sig = rt.right_wall.signature
+
+    # Commission initial right wall while disabled
+    assert client.post(URL, json=record).status_code == 200
+    assert ctx.bridge.get_safety_status().right_wall_verified is True
+
+    # 1. Motors enabled: changing gripper range must return 409 and NOT mutate profile or signature
+    rt.backend.enabled = True
+    robot.calibration_status.gripper_stale = True
+    r_reject = client.post("/api/calib/gripper/save", json={"closed_deg": 0.18, "open_deg": 287.5})
+    assert r_reject.status_code == 409, r_reject.text
+    assert "失能" in r_reject.json()["detail"]
+    assert float(robot.end_effector.closed_deg) == pytest.approx(orig_closed)
+    assert float(robot.end_effector.open_deg) == pytest.approx(orig_open)
+    assert rt.right_wall.signature == orig_sig
+    assert ctx.bridge.get_safety_status().right_wall_verified is True
+    assert ctx._get_cached_right_wall(robot).accepted is True
+
+    # 2. Motors enabled + confirm_current=True: clears gripper_stale while preserving signature & right_wall_verified
+    r_confirm = client.post("/api/calib/gripper/save", json={"confirm_current": True})
+    assert r_confirm.status_code == 200, r_confirm.text
+    body_c = r_confirm.json()
+    assert body_c["ok"] is True and body_c["changed"] is False
+    assert body_c["right_wall_verified"] is True
+    assert robot.calibration_status.gripper_stale is False
+    assert rt.right_wall.signature == orig_sig
+    assert ctx.bridge.get_safety_status().right_wall_verified is True
+
+    # 3. Motors disabled + genuinely new range: rebuilds RightWall cleanly so re-commissioning works immediately
+    rt.backend.enabled = False
+    r_new = client.post("/api/calib/gripper/save", json={"closed_deg": 1.0, "open_deg": 280.0})
+    assert r_new.status_code == 200, r_new.text
+    body_n = r_new.json()
+    assert body_n["ok"] is True and body_n["changed"] is True
+    assert body_n["right_wall_verified"] is False
+    assert rt.right_wall.asset_pair_ok is True
+    assert rt.right_wall.accepted is False
+    assert rt.right_wall.signature != orig_sig
+    assert ctx._get_cached_right_wall(robot).signature == rt.right_wall.signature
+
+    # Submitting acceptance for the new signature succeeds immediately without restarting RT
+    r_reaccept = client.post(URL, json=record | {"signature": rt.right_wall.signature})
+    assert r_reaccept.status_code == 200, r_reaccept.text
+    assert ctx.bridge.get_safety_status().right_wall_verified is True
+
+
+def test_visual_grasp_preflight_blocks_unverified_right_wall_cleanly(station):
+    ctx, rt, _, _ = station
+    sess = ctx.get_vision_grasp_session()
+    assert sess["right_wall_verified"] is False
+    assert sess["right_wall_reason"]
+
+    card = ctx.agent.tool_registry._build_visual_grasp_card(sess)
+    assert "open_wall_acceptance" in card.actions
+    assert any(f["name"] == "右侧边界门禁" for f in card.fields)
+
+    res_obs = ctx.vision_grasp_move_observe_and_detect(execution_mode=ExecutionMode.REAL_AUTO)
+    assert res_obs["ok"] is False
+    assert res_obs["error"] == "right_wall_unverified"
+    assert "右侧 340 mm" in res_obs["summary"]
+    assert "夹爪控制失败" not in res_obs["summary"]
+
+    res_exec = ctx.vision_grasp_execute({"target": "cup"}, execution_mode=ExecutionMode.REAL_AUTO)
+    assert res_exec["ok"] is False
+    assert res_exec["error"] == "right_wall_unverified"
+    assert "右侧 340 mm" in res_exec["summary"]
+    assert "夹爪控制失败" not in res_exec["summary"]

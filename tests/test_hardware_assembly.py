@@ -31,6 +31,20 @@ def hardware(tmp_path, monkeypatch):
     return file
 
 
+def test_wrist_previews_distinguish_grippers():
+    previews = get_hub_root() / "apps/web/public/wrist"
+    grippers = list_components("end_effector")
+    for mount, spec in wrist.MOUNTS.items():
+        for driver in spec.drivers:
+            images = set()
+            for gripper in grippers:
+                prefix = "" if gripper.component_id == "tactile_gripper_v13" else gripper.component_id + "-"
+                image = (previews / f"{prefix}{mount}-{driver}.png").read_bytes()
+                assert image.startswith(b"\x89PNG\r\n\x1a\n")
+                images.add(image)
+            assert len(images) == len(grippers), (mount, driver)
+
+
 def test_all_21_combinations_and_jaw_kinematics(hardware):
     hashes = set()
     for gripper in list_components("end_effector"):
@@ -41,10 +55,16 @@ def test_all_21_combinations_and_jaw_kinematics(hardware):
             p.assembly.camera_model = driver
             p.assembly.wrist_xyz_m = p.assembly.wrist_rpy_rad = p.assembly.wrist_mass_kg = None
             p.assembly.custom_attachments = []
+            # Legacy input must be normalized even when copied from a tactile workstation.
             p.assembly.tactile_pads = "sen0705_tactile_pads"
             result = build_and_sync_profile(p)
             assert result.parity.passed
             hashes.add(result.assembled.assembly_hash)
+            if gripper.component_id != "tactile_gripper_v13":
+                assert p.assembly.tactile_pads == "none" and not p.primary_robot().end_effector.tactile_sensor
+                assert "tactile" not in result.recommended_calibrations
+                assert "attach_sen0705" not in result.assembled.urdf_path.read_text()
+                assert "attach_sen0705" not in result.mjcf_path.read_text()
             assert p.cameras[0].driver == driver
             model = mujoco.MjModel.from_xml_path(str(result.mjcf_path))
             from rebot_contracts.workspace import RightWall

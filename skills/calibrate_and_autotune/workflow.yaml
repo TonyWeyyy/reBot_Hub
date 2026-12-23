@@ -19,3 +19,4 @@ nodes:
       style: "precision_grasp"
       step_deg: 2.5
       backend: "mujoco"
+      apply_immediately: false

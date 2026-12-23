@@ -26,6 +26,7 @@ export interface TwinLayerVisibility {
   grasps: boolean;
   path: boolean;
   obstacles: boolean;
+  tracks: boolean;
   labels: boolean;
 }
 
@@ -54,8 +55,10 @@ interface DigitalTwinViewportProps {
     twinOwner?: boolean;
     notifyTwinForceRelease?: (err?: unknown) => void;
     twinOperator?: (action: "preview"|"release", payload?: {ik_target_xyz?:number[]; pivot_rpy_deg?:[number,number,number]}) => Promise<unknown>;
+    sendTwinTeleopCommand?: (payload: {ik_target_xyz?: [number, number, number]; pivot_rpy_deg?: [number, number, number]}) => Promise<unknown>;
     subscribeTwinPose: (onFrame: (frame: TwinPoseFrame) => void, targetHz?: number) => () => void;
   } | null;
+  onTwinModeChange?: (mode: "IK_3D" | "TCP_PIVOT" | "JOINT") => void;
   pointCloudClient?: {
     getTwinPointCloud: (maxPoints?: number) => Promise<TwinPointCloudResponse>;
   } | null;
@@ -84,7 +87,7 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return bytes;
 }
 
-function disposeObjectSubtree(obj: THREE.Object3D, skipSharedStl = true): void {
+export function disposeObjectSubtree(obj: THREE.Object3D, skipSharedStl = true): void {
   obj.traverse((child) => {
     const mesh = child as THREE.Mesh | THREE.Line | THREE.Points;
     const geom = mesh.geometry as (THREE.BufferGeometry & { userData?: Record<string, unknown> }) | undefined;
@@ -129,7 +132,7 @@ interface ArmRigHandle {
   applyJoints: (q: number[], gripperDeg?: number) => void;
 }
 
-function buildUrdfCadRig(
+export function buildUrdfCadRig(
   manifest: UrdfMeshManifest,
   apiBaseUrl: string,
   options: { isGhost?: boolean; ghostHex?: number; onProgress?: (succeeded: number, settled: number, total: number) => void }
@@ -647,6 +650,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
   onRehearsalProgressChange,
   onSelectTargetObject,
   onSelectGraspCandidate,
+  onTwinModeChange,
   displayHz = 60,
   height = 540,
   themePreset = "crystal",
@@ -659,7 +663,15 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
   const [useCadStl, setUseCadStl] = useState(true);
   const [cadManifest, setCadManifest] = useState<UrdfMeshManifest | null>(null);
   const [cadProgress, setCadProgress] = useState<{ loaded: number; total: number }>({ loaded: 0, total: 0 });
-  const [camViewMode, setCamViewMode] = useState<CamViewMode>("pip");
+  const [camViewMode, setCamViewMode] = useState<CamViewMode>("hidden");
+  const prevVgActiveRef = useRef(false);
+  useEffect(() => {
+    const vgActive = Boolean(visionGraspSession?.active);
+    if (vgActive && !prevVgActiveRef.current) {
+      setCamViewMode("pip");
+    }
+    prevVgActiveRef.current = vgActive;
+  }, [visionGraspSession?.active]);
   const [layers, setLayers] = useState<TwinLayerVisibility>({
     opticalAxis: false,
     opticalFrame: false,
@@ -668,6 +680,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
     grasps: true,
     path: true,
     obstacles: true,
+    tracks: true,
     labels: true,
   });
   const [pcCount, setPcCount] = useState<number>(0);
@@ -986,7 +999,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
     const handle = new THREE.Object3D();
     scene.add(handle);
     const gizmo = new TransformControls(camera, renderer.domElement);
-    gizmo.setSize(.75);
+    gizmo.setSize(0.95);
     gizmo.setSpace("local");
     scene.add(gizmo.getHelper());
     const baseRot = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0), -Math.PI/2);
@@ -1005,17 +1018,21 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
     const _escHtml = (s: string) =>
       s.replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c] || c));
     const editHandle = () => {
-      if (!livePoseClient?.twinOwner || !gizmo.object) return;
+      if (!gizmo.object) return;
+      const isReal = stateRef.current.snapshot?.backend === "real";
       const p = handle.position;
       _scratchInvAnchor.copy(anchorRot).invert().multiply(handle.quaternion);
       _scratchEuler.setFromQuaternion(_scratchInvAnchor, "ZYX");
       const rpy: [number,number,number] = [_scratchEuler.x*180/Math.PI,_scratchEuler.y*180/Math.PI,_scratchEuler.z*180/Math.PI];
-      const edit = gizmo.mode === "rotate" ? {pivot_rpy_deg:rpy} : {ik_target_xyz:[p.x,-p.z,p.y]};
-      void livePoseClient.twinOperator?.("preview", edit).catch((err) => {
-        if (stateRef.current.twinTeleop?.armed || livePoseClient.twinOwner) {
-          livePoseClient.notifyTwinForceRelease?.(err);
-        }
-      });
+      const edit = gizmo.mode === "rotate" ? {pivot_rpy_deg:rpy} : {ik_target_xyz:[p.x,-p.z,p.y] as [number,number,number]};
+      if (isReal) {
+        if (!livePoseClient?.twinOwner) return;
+        void livePoseClient.twinOperator?.("preview", edit).catch(() => {
+          // Ignore transient 3D gizmo boundary/IK preview rejections without killing the live session.
+        });
+      } else {
+        void livePoseClient?.sendTwinTeleopCommand?.(edit).catch(() => undefined);
+      }
     };
     gizmo.addEventListener("dragging-changed", ev => { controls.enabled = !ev.value; });
     gizmo.addEventListener("objectChange", () => {
@@ -1497,8 +1514,10 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       const point = rotate ? ttProp?.pivot_anchor_xyz : ttProp?.ik_target_xyz;
       const opSynced = fastTt?.operator_synced ?? ttProp?.operator_synced;
       const opLive = fastTt?.operator_live ?? ttProp?.operator_live;
-      if (ttActive && point && (rotate || ttMode==="IK_3D") && livePoseClient?.twinOwner &&
-          opSynced && (!ttProp?.armed || opLive)) {
+      const isRealBackend = snap?.backend === "real";
+      const canDragReal = Boolean(livePoseClient?.twinOwner && opSynced && (!ttProp?.armed || opLive));
+      const canDragSim = !isRealBackend && Boolean(livePoseClient?.sendTwinTeleopCommand);
+      if (ttActive && point && (rotate || ttMode === "IK_3D") && (isRealBackend ? canDragReal : canDragSim)) {
         if (!gizmo.dragging) {
           handle.position.copy(robotToThree(point));
           anchorRot.copy(baseRot);
@@ -1737,6 +1756,28 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
             }
           }
 
+          if (curLayers.tracks) {
+            const tracks = snap?.eskf_tracking?.tracks ?? snap?.tracks_6d ?? [];
+            for (const tr of tracks) {
+              const p = tr.position_m ?? tr.position_base_m ?? [0, 0, 0];
+              const v = tr.linear_vel_m_s ?? tr.velocity_base_m_s ?? [0, 0, 0];
+              const pred = tr.predicted_pos_m ?? [p[0] + v[0] * 0.25, p[1] + v[1] * 0.25, p[2] + v[2] * 0.25];
+              const origin = new THREE.Vector3(p[0], p[1], p[2]);
+              const dir = new THREE.Vector3(v[0], v[1], v[2]);
+              const speed = dir.length();
+              if (speed > 0.005) {
+                const arrow = new THREE.ArrowHelper(dir.clone().normalize(), origin, Math.min(0.28, Math.max(0.05, speed * 0.45)), 0x06b6d4, 0.025, 0.015);
+                worldGroup.add(arrow);
+              }
+              const leadSphere = new THREE.Mesh(
+                new THREE.SphereGeometry(0.014, 12, 12),
+                new THREE.MeshBasicMaterial({ color: 0x06b6d4, transparent: true, opacity: 0.55 })
+              );
+              leadSphere.position.set(pred[0], pred[1], pred[2]);
+              worldGroup.add(leadSphere);
+            }
+          }
+
           if (curLayers.grasps && cands.length > 0) {
             for (const cand of cands.slice(0, 12)) {
               const isSel = cand.grasp_id === selGid || (!selGid && cand === cands[0]);
@@ -1916,6 +1957,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
     },
     { key: "path", label: "轨迹" },
     { key: "obstacles", label: "障碍物" },
+    { key: "tracks", label: "6D 追踪" },
     { key: "labels", label: "标签" },
   ];
   if (useCadStl && cadManifest?.wrist_com_m) {
@@ -1956,37 +1998,35 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
           )}
         </div>
         <div style={{ pointerEvents: "auto", display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-          {showCam && (
-            <div className="rb-seg" role="group" aria-label="腕部相机视图">
-              <button
-                type="button"
-                className={camViewMode === "pip" ? "active" : ""}
-                onClick={() => setCamViewMode("pip")}
-                title="悬浮画中画查看实时视觉"
-              >
-                <PictureInPicture2 size={11} />
-                浮窗
-              </button>
-              <button
-                type="button"
-                className={camViewMode === "split" ? "active" : ""}
-                onClick={() => setCamViewMode("split")}
-                title="将实时视觉画面并排放大展示"
-              >
-                <Columns2 size={11} />
-                并排相机
-              </button>
-              <button
-                type="button"
-                className={camViewMode === "hidden" ? "active" : ""}
-                onClick={() => setCamViewMode("hidden")}
-                title="隐藏相机预览"
-              >
-                <EyeOff size={11} />
-                隐藏
-              </button>
-            </div>
-          )}
+          <div className="rb-seg" role="group" aria-label="腕部相机视图">
+            <button
+              type="button"
+              className={camViewMode === "hidden" ? "active" : ""}
+              onClick={() => setCamViewMode("hidden")}
+              title="隐藏相机预览"
+            >
+              <EyeOff size={11} />
+              隐藏
+            </button>
+            <button
+              type="button"
+              className={camViewMode === "pip" ? "active" : ""}
+              onClick={() => setCamViewMode("pip")}
+              title="悬浮画中画查看实时视觉"
+            >
+              <PictureInPicture2 size={11} />
+              浮窗
+            </button>
+            <button
+              type="button"
+              className={camViewMode === "split" ? "active" : ""}
+              onClick={() => setCamViewMode("split")}
+              title="将实时视觉画面并排放大展示"
+            >
+              <Columns2 size={11} />
+              并排
+            </button>
+          </div>
           {cadManifest?.ok && (
             <button
               type="button"
@@ -2005,6 +2045,36 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
         <div className="rb-twin-canvas-pane">
           <div ref={containerRef} style={{ width: "100%", height: effectiveHeight }} />
           <div ref={labelsContainerRef} className="rb-twin-labels-layer" />
+
+          {twinTeleop?.active && (
+            <div className="rb-twin-hud-bar">
+              <div className="rb-twin-hud-pills" role="group" aria-label="3D 孪生操控模式">
+                {(
+                  [
+                    { id: "IK_3D", label: "✥ 拖动位置 (XYZ)" },
+                    { id: "TCP_PIVOT", label: "↻ 定点旋转 (RPY)" },
+                    { id: "JOINT", label: "⊞ 关节微调" },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={twinTeleop.mode === m.id ? "active" : ""}
+                    onClick={() => onTwinModeChange?.(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              <div className="rb-twin-hud-tip">
+                {twinTeleop.mode === "IK_3D"
+                  ? "直接拖动末端红/绿/蓝坐标轴移动蓝色虚拟臂 · 右键旋转视角 · 滚轮缩放"
+                  : twinTeleop.mode === "TCP_PIVOT"
+                  ? "拖动彩色圆环绕末端定点旋转蓝色虚拟臂姿态"
+                  : "使用右侧 6 轴滑块精确调整各关节角度"}
+              </div>
+            </div>
+          )}
 
           <div className="rb-twin-layers" aria-label="3D 图层控制">
             {layerChips.map((chip) => {

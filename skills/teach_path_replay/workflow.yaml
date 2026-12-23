@@ -13,4 +13,3 @@ nodes:
     params:
       path_name: ""
       speed_scale: 1.0
-    next: ""

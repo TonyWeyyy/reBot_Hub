@@ -112,7 +112,7 @@ def test_gateway_runtime_writes_structured_logs_and_exposes_log_api(tmp_path: Pa
         force_new_session=True,
     )
     tag = uuid.uuid4().hex[:8]
-    prof_path = get_hub_root() / "configs" / "profiles" / "b601_rs_gemini305_soft_tactile.yaml"
+    prof_path = get_hub_root() / "configs" / "profiles" / "b601_rs_workstation.yaml"
     monkeypatch.setattr("rebot_core.vision_grasp_config.default_vision_grasp_config_path", lambda: tmp_path / "vision.json")
     gw_ctx = ReBotGatewayContext(
         prof_path,

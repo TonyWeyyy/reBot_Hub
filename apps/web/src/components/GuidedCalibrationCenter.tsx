@@ -36,7 +36,7 @@ interface GuidedCalibrationCenterProps {
   onConfirm?: (options: ConfirmDialogOptions) => Promise<boolean>;
   onHandEyeSessionUpdate?: (next: HandEyeSessionState) => void;
   dynStep?: 0 | 1 | 2;
-  onDynStepChange?: (step: 0 | 1 | 2) => void;
+  dynRunning?: boolean;
 }
 
 const DEFAULT_CAMERA_OPTIONS: Record<HandEyeMode, Array<{ cam_id: string; label: string }>> = {
@@ -83,8 +83,8 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
   onRunAutoGraph,
   onConfirm,
   onHandEyeSessionUpdate,
-  dynStep: dynStepProp,
-  onDynStepChange,
+  dynStep = 0,
+  dynRunning = false,
 }) => {
   const wallPending = backend === "real" && !wallReady;
   const wallBlocked = wallPending && executionMode !== "REAL_DRY_RUN";
@@ -133,9 +133,10 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
       if (active) setGravityPlanStatus(s);
     }).catch(() => { if (active) setGravityPlanStatus(undefined); });
     refresh();
+    if (dynRunning) return () => { active = false; };
     const timer = window.setInterval(refresh, 10000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [client, backend, refreshKey]);
+  }, [client, backend, refreshKey, dynRunning]);
   useEffect(() => {
     const activeReport = gravityPlanStatus?.active_reports?.[String(gravityCount)];
     if (activeReport) {
@@ -160,18 +161,68 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
     }
   }, [stage1Preset, gravityCount, gravityPlanStatus]);
   const [dynMsg, setDynMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [dynStepLocal, setDynStepLocal] = useState<0 | 1 | 2>(0);
-  const dynStep = dynStepProp ?? dynStepLocal;
-  const setDynStep = (next: 0 | 1 | 2 | ((prev: 0 | 1 | 2) => 0 | 1 | 2)) => {
-    const resolved = typeof next === "function" ? next(dynStep) : next;
-    setDynStepLocal(resolved);
-    onDynStepChange?.(resolved);
-  };
-  const [dynStatus, setDynStatus] = useState<GravityCompTestStatus | null>(null);
+  const [dynStatus, setDynStatus] = useState<(GravityCompTestStatus & {
+    stage1_ready?: boolean;
+    right_wall_accepted?: boolean;
+    right_wall_reason?: string;
+    motors_enabled?: boolean;
+    preflight_valid?: boolean;
+    half_speed_passed?: boolean;
+    invalidation_reason?: string;
+    recommended_step?: 0 | 1 | 2 | 3 | 4;
+    candidate?: {
+      ready: boolean;
+      reason?: string;
+      already_applied?: boolean;
+      timestamp_utc?: string;
+      compiled_hash?: string;
+      two_stage?: boolean;
+      gravity_lock_mode?: string;
+      val_rmse_nm?: number | null;
+      val_r2?: number | null;
+      cond_norm?: number | null;
+      rank?: number | null;
+      n_params?: number | null;
+      spd_n_spd?: number | null;
+      spd_n_poses?: number | null;
+      all_spd?: boolean;
+      fc_nm?: number[];
+      fv_nms_rad?: number[];
+      coulomb_v0_rad_s?: number;
+      yaml_path?: string;
+      dynamic_npz_path?: string;
+    } | null;
+  }) | null>(null);
+  useEffect(() => {
+    let active = true;
+    const pull = () => {
+      void client.getDynamicsStatus().then((st) => {
+        if (active) setDynStatus(st);
+      }).catch(() => {});
+    };
+    if (dynRunning) {
+      return () => { active = false; };
+    }
+    pull();
+    const t = window.setInterval(pull, 4000);
+    return () => { active = false; window.clearInterval(t); };
+  }, [client, refreshKey, dynStep, dynRunning, executionMode, estopLatched, m6Latched]);
   const [fricScalePct, setFricScalePct] = useState<number>(0);
   const [npzImportPath, setNpzImportPath] = useState<string>("");
   const [npzMsg, setNpzMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [handeyeMsg, setHandeyeMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [gripperStatus, setGripperStatus] = useState<{
+    current_gripper_deg: number;
+    closed_deg: number;
+    open_deg: number;
+    draft_closed_deg: number | null;
+    draft_open_deg: number | null;
+    total_force_adc: number;
+  } | null>(null);
+  const [gripClosedInput, setGripClosedInput] = useState<string>("0.2");
+  const [gripOpenInput, setGripOpenInput] = useState<string>("287.6");
+  const [gripSliderDeg, setGripSliderDeg] = useState<number | null>(null);
+  const [gripMsg, setGripMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [handeyeMode, setHandeyeMode] = useState<HandEyeMode>("eye_in_hand");
   const [handeyeCamId, setHandeyeCamId] = useState<string>("wrist_rgbd");
   const [cameraOptions, setCameraOptions] =
@@ -209,7 +260,15 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
         setCameraOptions(res.camera_options);
       }
       try {
-        const gstat = await client.getGravityCompTestStatus();
+        const gcal = await client.getGripperCalibStatus();
+        setGripperStatus(gcal);
+        setGripClosedInput(String(gcal.draft_closed_deg ?? gcal.closed_deg));
+        setGripOpenInput(String(gcal.draft_open_deg ?? gcal.open_deg));
+      } catch {
+        /* gripper status optional during warmup */
+      }
+      try {
+        const gstat = await client.getDynamicsStatus();
         setDynStatus(gstat);
         setFricScalePct(Math.round(((gstat.free_teach_fric_assist_scale ?? 0) as number) * 100));
       } catch {
@@ -334,8 +393,11 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                   打开手眼实时画面
                 </button>
               )}
-              <span className={`rb-pill rb-mono ${freshness.tactile_stale ? "rb-pill-warn" : "rb-pill-ok"}`}>
+              {levels && <span className={`rb-pill rb-mono ${freshness.tactile_stale ? "rb-pill-warn" : "rb-pill-ok"}`}>
                 触觉 {freshness.tactile_stale ? "待标" : "OK"}
+              </span>}
+              <span className={`rb-pill rb-mono ${freshness.gripper_stale ? "rb-pill-warn" : "rb-pill-ok"}`}>
+                夹爪 {freshness.gripper_stale ? "待标" : "OK"}
               </span>
               <span className={`rb-pill rb-mono ${freshness.gravity_stale ? "rb-pill-warn" : "rb-pill-ok"}`}>
                 重力 {freshness.gravity_stale ? "待标" : "OK"}
@@ -371,7 +433,288 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
         </div>
 
       <div className="rb-mlrl-grid-2" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))" }}>
-        {/* 1. Tactile Zero Calibration */}
+        {/* 0. Gripper Open/Close Range Calibration (J7) */}
+        <div className="rb-sparkline-box" style={{ flex: "1 1 auto", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span style={{ fontWeight: 600, fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Sliders size={13} className="rb-text-accent" />
+              夹爪开合行程标定 (J7)
+            </span>
+            <span className={`rb-pill rb-mono ${freshness?.gripper_stale ? "rb-pill-warn" : "rb-pill-ok"}`}>
+              {freshness?.gripper_stale ? "待确认" : "已生效"}
+            </span>
+          </div>
+          <div className="rb-mono rb-muted" style={{ fontSize: 11.5 }}>
+            实时 J7: <b style={{ color: "var(--text)" }}>{(gripperStatus?.current_gripper_deg ?? 0).toFixed(1)}°</b> · 触觉:{" "}
+            {(gripperStatus?.total_force_adc ?? 0).toFixed(1)} ADC · 已存: [{gripperStatus?.closed_deg ?? 0.2}° ~ {gripperStatus?.open_deg ?? 287.6}°]
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <input
+              type="range"
+              min={0}
+              max={320}
+              step={1}
+              value={gripSliderDeg ?? Math.round(gripperStatus?.current_gripper_deg ?? 0)}
+              onChange={(e) => setGripSliderDeg(Number(e.target.value))}
+              onPointerUp={async () => {
+                if (gripSliderDeg === null) return;
+                const tgt = gripSliderDeg;
+                setGripSliderDeg(null);
+                setBusy("grip");
+                setGripMsg(null);
+                try {
+                  const res = await client.jogGripperCalib({ target_deg: tgt });
+                  setGripperStatus(res);
+                  setGripMsg({
+                    ok: true,
+                    text: res.contact_stopped && res.note
+                      ? res.note
+                      : `已定位至 ${tgt.toFixed(1)}°（实测 ${res.current_gripper_deg.toFixed(1)}°）`,
+                  });
+                } catch (err) {
+                  setGripMsg({ ok: false, text: formatApiErr(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+            />
+            <div className="rb-row" style={{ gap: 4, flexWrap: "wrap" }}>
+              {[-10, -2, 2, 10].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  className="rb-mini-btn rb-mono"
+                  disabled={Boolean(busy)}
+                  onClick={async () => {
+                    setBusy("grip");
+                    setGripMsg(null);
+                    try {
+                      const res = await client.jogGripperCalib({ delta_deg: d });
+                      setGripperStatus(res);
+                      if (res.note) {
+                        setGripMsg({ ok: true, text: res.note });
+                      }
+                    } catch (err) {
+                      setGripMsg({ ok: false, text: formatApiErr(err) });
+                    } finally {
+                      setBusy("");
+                    }
+                  }}
+                >
+                  {d > 0 ? `+${d}°` : `${d}°`}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="rb-mini-btn"
+                disabled={Boolean(busy)}
+                onClick={async () => {
+                  setBusy("grip");
+                  setGripMsg(null);
+                  try {
+                    const res = await client.markGripperLimit("closed");
+                    setGripperStatus((prev) => ({
+                      current_gripper_deg: res.current_gripper_deg,
+                      closed_deg: res.closed_deg,
+                      open_deg: res.open_deg,
+                      draft_closed_deg: res.draft_closed_deg,
+                      draft_open_deg: res.draft_open_deg,
+                      total_force_adc: prev?.total_force_adc ?? 0,
+                    }));
+                    setGripClosedInput(String(res.draft_closed_deg ?? res.current_gripper_deg));
+                    setGripMsg({ ok: true, text: `已记录闭合位 ${res.draft_closed_deg ?? res.current_gripper_deg}°` });
+                  } catch (err) {
+                    setGripMsg({ ok: false, text: formatApiErr(err) });
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+              >
+                记录闭合位
+              </button>
+              <button
+                type="button"
+                className="rb-mini-btn"
+                disabled={Boolean(busy)}
+                onClick={async () => {
+                  setBusy("grip");
+                  setGripMsg(null);
+                  try {
+                    const res = await client.markGripperLimit("open");
+                    setGripperStatus((prev) => ({
+                      current_gripper_deg: res.current_gripper_deg,
+                      closed_deg: res.closed_deg,
+                      open_deg: res.open_deg,
+                      draft_closed_deg: res.draft_closed_deg,
+                      draft_open_deg: res.draft_open_deg,
+                      total_force_adc: prev?.total_force_adc ?? 0,
+                    }));
+                    setGripOpenInput(String(res.draft_open_deg ?? res.current_gripper_deg));
+                    setGripMsg({ ok: true, text: `已记录张开位 ${res.draft_open_deg ?? res.current_gripper_deg}°` });
+                  } catch (err) {
+                    setGripMsg({ ok: false, text: formatApiErr(err) });
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+              >
+                记录张开位
+              </button>
+            </div>
+          </div>
+          <div className="rb-row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <label className="rb-mono" style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5 }}>
+              闭合°
+              <input
+                type="number"
+                className="rb-input"
+                style={{ width: 68, padding: "3px 6px" }}
+                step={0.1}
+                min={0}
+                max={320}
+                value={gripClosedInput}
+                onChange={(e) => setGripClosedInput(e.target.value)}
+              />
+            </label>
+            <label className="rb-mono" style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5 }}>
+              张开°
+              <input
+                type="number"
+                className="rb-input"
+                style={{ width: 68, padding: "3px 6px" }}
+                step={0.1}
+                min={0}
+                max={320}
+                value={gripOpenInput}
+                onChange={(e) => setGripOpenInput(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="rb-btn rb-btn-primary"
+              disabled={Boolean(busy)}
+              onClick={async () => {
+                const c = Number(gripClosedInput);
+                const o = Number(gripOpenInput);
+                if (!Number.isFinite(c) || !Number.isFinite(o)) {
+                  setGripMsg({ ok: false, text: "请输入有效的闭合与张开角度数值" });
+                  return;
+                }
+                setBusy("grip");
+                setGripMsg(null);
+                try {
+                  const res = await client.saveGripperRange({ closed_deg: c, open_deg: o });
+                  setGripperStatus((prev) => ({
+                    current_gripper_deg: res.current_gripper_deg ?? prev?.current_gripper_deg ?? 0,
+                    closed_deg: res.closed_deg,
+                    open_deg: res.open_deg,
+                    draft_closed_deg: null,
+                    draft_open_deg: null,
+                    total_force_adc: prev?.total_force_adc ?? 0,
+                  }));
+                  if (res.calibration_status) setFreshness(res.calibration_status);
+                  setGripMsg({
+                    ok: res.right_wall_verified !== false,
+                    text:
+                      res.right_wall_verified === false
+                        ? `已保存 [${res.closed_deg}°, ${res.open_deg}°]，但装配签名已更新，请前往「电机与总线 → 右侧边界现场验收」重新核对`
+                        : `已保存 [${res.closed_deg}°, ${res.open_deg}°] 并清除 gripper_stale`,
+                  });
+                  void load();
+                } catch (err) {
+                  setGripMsg({ ok: false, text: formatApiErr(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+            >
+              <CheckCircle2 size={12} />
+              保存夹爪行程
+            </button>
+            <button
+              type="button"
+              className="rb-mini-btn"
+              disabled={Boolean(busy)}
+              onClick={async () => {
+                setBusy("grip");
+                setGripMsg(null);
+                try {
+                  const res = await client.saveGripperRange({ confirm_current: true });
+                  setGripperStatus((prev) => ({
+                    current_gripper_deg: res.current_gripper_deg ?? prev?.current_gripper_deg ?? 0,
+                    closed_deg: res.closed_deg,
+                    open_deg: res.open_deg,
+                    draft_closed_deg: null,
+                    draft_open_deg: null,
+                    total_force_adc: prev?.total_force_adc ?? 0,
+                  }));
+                  setGripClosedInput(String(res.closed_deg));
+                  setGripOpenInput(String(res.open_deg));
+                  if (res.calibration_status) setFreshness(res.calibration_status);
+                  setGripMsg({
+                    ok: true,
+                    text: `已沿用当前行程 [${res.closed_deg}°, ${res.open_deg}°] 并清除 gripper_stale（未变更装配签名）`,
+                  });
+                  void load();
+                } catch (err) {
+                  setGripMsg({ ok: false, text: formatApiErr(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+            >
+              沿用当前行程并确认
+            </button>
+            <button
+              type="button"
+              className="rb-mini-btn"
+              disabled={Boolean(busy)}
+              onClick={async () => {
+                setBusy("grip");
+                try {
+                  const tgt = Number(gripClosedInput);
+                  const res = await client.jogGripperCalib({ target_deg: Number.isFinite(tgt) ? tgt : 0.2 });
+                  setGripperStatus(res);
+                  setGripMsg({ ok: true, text: `测试闭合到位：${res.current_gripper_deg.toFixed(1)}°` });
+                } catch (err) {
+                  setGripMsg({ ok: false, text: formatApiErr(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+            >
+              测试闭合
+            </button>
+            <button
+              type="button"
+              className="rb-mini-btn"
+              disabled={Boolean(busy)}
+              onClick={async () => {
+                setBusy("grip");
+                try {
+                  const tgt = Number(gripOpenInput);
+                  const res = await client.jogGripperCalib({ target_deg: Number.isFinite(tgt) ? tgt : 287.6 });
+                  setGripperStatus(res);
+                  setGripMsg({ ok: true, text: `测试张开到位：${res.current_gripper_deg.toFixed(1)}°` });
+                } catch (err) {
+                  setGripMsg({ ok: false, text: formatApiErr(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+            >
+              测试张开
+            </button>
+          </div>
+          {gripMsg && (
+            <div className={`rb-mono ${gripMsg.ok ? "rb-text-ok" : "rb-text-danger"}`} style={{ fontSize: 11 }}>
+              {gripMsg.text}
+            </div>
+          )}
+        </div>
+        {levels &&
         <div className="rb-sparkline-box" style={{ flex: "1 1 auto", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span style={{ fontWeight: 600, fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -452,7 +795,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
               {tactileMsg.text}
             </div>
           )}
-        </div>
+        </div>}
 
         {assembly && <div className="rb-sparkline-box" style={{fontSize: 12, lineHeight: 1.7}}>
           <strong>辨识与重力补偿 · 装配 {assembly.assembly_hash}</strong>
@@ -736,15 +1079,39 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
             </span>
           </div>
           <span className="rb-muted" style={{ fontSize: 11.5 }}>
-            锁定阶段一重力，三步安全流程运行多段傅里叶激励并求解物理可行伪惯性 SDP（保障全工作区 M(q) ≻ 0，驱动 GMO / OSC / 轨道前馈）。
+            锁定阶段一重力，按 4 步向导运行多段 C² 傅里叶激励并求解物理可行伪惯性 SDP（保障全工作区 M(q) ≻ 0，驱动 GMO / OSC / 轨道前馈）。
           </span>
-          {onRunAutoGraph && (
+          {/* Pre-flight readiness chips */}
+          <div className="rb-row" style={{ gap: 6, flexWrap: "wrap", fontSize: 11 }}>
+            <span className={`rb-pill rb-mono ${dynStatus?.stage1_ready !== false ? "rb-pill-ok" : "rb-pill-warn"}`}>
+              {dynStatus?.stage1_ready !== false ? "✓" : "○"} 阶段一重力已确认
+            </span>
+            <span className={`rb-pill rb-mono ${dynStatus?.right_wall_accepted !== false ? "rb-pill-ok" : "rb-pill-warn"}`}>
+              {dynStatus?.right_wall_accepted !== false ? "✓" : "○"} 右墙 40mm 已验收
+            </span>
+            <span className={`rb-pill rb-mono ${dynStatus?.motors_enabled ? "rb-pill-ok" : "rb-pill-warn"}`}>
+              {dynStatus?.motors_enabled ? "✓" : "○"} 电机已使能
+            </span>
+            <span className={`rb-pill rb-mono ${executionMode !== "REAL_DRY_RUN" ? "rb-pill-ok" : "rb-pill-warn"}`}>
+              {executionMode !== "REAL_DRY_RUN" ? `✓ ${executionMode}` : "○ Dry-Run（仅可预检）"}
+            </span>
+          </div>
+          {dynStatus?.invalidation_reason && (
+            <div className="rb-muted rb-mono" style={{ fontSize: 11, padding: "4px 8px", borderRadius: 6, background: "var(--bg-well)", border: "1px solid var(--border-etched)" }}>
+              当前引导：{dynStatus.invalidation_reason}
+            </div>
+          )}
+          {onRunAutoGraph && (() => {
+            const pfDone = dynStatus ? Boolean(dynStatus.preflight_valid) : dynStep >= 1;
+            const halfDone = dynStatus ? Boolean(dynStatus.half_speed_passed) : dynStep >= 2;
+            const recStep = dynStatus?.recommended_step ?? (halfDone ? 3 : pfDone ? 2 : 1);
+            return (
             <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
               <button
                 type="button"
-                className="rb-btn rb-btn-primary"
+                className={`rb-btn ${recStep === 1 ? "rb-btn-primary" : ""}`}
                 style={{ flex: "1 1 130px", justifyContent: "center" }}
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || dynRunning}
                 onClick={async () => {
                   setBusy("dyn_preflight");
                   setDynMsg(null);
@@ -766,8 +1133,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                         },
                       ],
                     });
-                    setDynStep((prev) => (prev < 1 ? 1 : prev));
-                    setDynMsg({ ok: true, text: "① 离线安全预检已启动，请确认无自碰撞后进入 ② 0.5x 半速试跑" });
+                    setDynMsg({ ok: true, text: "① 预检已提交，完成后自动解锁 ② 0.5x 半速试跑" });
                   } catch (err) {
                     setDynMsg({ ok: false, text: formatApiErr(err) });
                   } finally {
@@ -776,13 +1142,13 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                 }}
               >
                 <Play size={12} />
-                {busy === "dyn_preflight" ? "预检中..." : "① 离线安全预检"}
+                {busy === "dyn_preflight" ? "预检中..." : `${pfDone ? "✓ " : ""}① 离线安全预检`}
               </button>
               <button
                 type="button"
-                className="rb-btn"
+                className={`rb-btn ${recStep === 2 ? "rb-btn-primary" : ""}`}
                 style={{ flex: "1 1 130px", justifyContent: "center" }}
-                disabled={Boolean(busy) || wallBlocked || dynStep < 1 || executionMode === "REAL_DRY_RUN"}
+                disabled={Boolean(busy) || dynRunning || estopLatched || m6Latched || wallBlocked || !pfDone || executionMode === "REAL_DRY_RUN"}
                 title={executionMode === "REAL_DRY_RUN" ? "请先退出 REAL_DRY_RUN 后再执行真机半速试跑" : "需先完成 ① 离线安全预检"}
                 onClick={async () => {
                   if (backend === "real" && onConfirm) {
@@ -807,7 +1173,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                       version: "1.0",
                       robot_id: robotId,
                       execution_mode: executionMode,
-                      global_safety: { cbf_enabled: false, tactile_guard: false, max_speed_rad_s: 0.75 },
+                      global_safety: { cbf_enabled: false, tactile_guard: false, max_speed_rad_s: 0.5 },
                       nodes: [
                         {
                           id: "dynamic_sdp_sysid",
@@ -819,8 +1185,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                         },
                       ],
                     });
-                    setDynStep(2);
-                    setDynMsg({ ok: true, text: "② 0.5x 半速试跑已下发，确认平稳通过后可执行 ③ 1.0x 正式采集+SDP" });
+                    setDynMsg({ ok: true, text: "② 半速试跑已提交，完成后自动解锁 ③ 1.0x 正式采集" });
                   } catch (err) {
                     setDynMsg({ ok: false, text: formatApiErr(err) });
                   } finally {
@@ -828,13 +1193,13 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                   }
                 }}
               >
-                ② 0.5x 半速试跑
+                {`${halfDone ? "✓ " : ""}② 0.5x 半速试跑`}
               </button>
               <button
                 type="button"
-                className="rb-btn"
+                className={`rb-btn ${recStep === 3 ? "rb-btn-primary" : ""}`}
                 style={{ flex: "1 1 150px", justifyContent: "center" }}
-                disabled={Boolean(busy) || wallBlocked || dynStep < 2 || executionMode === "REAL_DRY_RUN"}
+                disabled={Boolean(busy) || dynRunning || estopLatched || m6Latched || wallBlocked || !halfDone || executionMode === "REAL_DRY_RUN"}
                 title={executionMode === "REAL_DRY_RUN" ? "请先切换非 Dry-Run 模式" : "需先完成 ① 预检与 ② 半速试跑"}
                 onClick={async () => {
                   if (backend === "real" && onConfirm) {
@@ -842,7 +1207,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                       title: "启动阶段二 1.0x 正式激励与 SDP 辨识",
                       badge: `48V REAL · ${executionMode}`,
                       tone: "danger",
-                      description: "即将连续采集 train + val 多段激励轨迹并求解 6-DoF 伪惯性 SDP（锁定阶段一重力），校验通过后热加载至 L0 RT。",
+                      description: "即将采集训练与验证轨迹并求解动力学参数。真机只生成候选参数，须另行验证。",
                       checklist: [
                         "已完成 ① 预检与 ② 0.5x 半速试跑且无异常震荡",
                         "工作空间 0.8 m 净空，物理急停触手可及",
@@ -859,7 +1224,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                       version: "1.0",
                       robot_id: robotId,
                       execution_mode: executionMode,
-                      global_safety: { cbf_enabled: false, tactile_guard: false, max_speed_rad_s: 1.35 },
+                      global_safety: { cbf_enabled: false, tactile_guard: false, max_speed_rad_s: 1.0 },
                       nodes: [
                         {
                           id: "dynamic_sdp_sysid",
@@ -871,7 +1236,7 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                         },
                       ],
                     });
-                    setDynMsg({ ok: true, text: "③ 1.0x 正式采集与 SDP 求解任务已下发，请在「混合任务图」查看进度" });
+                    setDynMsg({ ok: true, text: "③ 1.0x 正式采集与 SDP 求解任务已下发，完成后请在下方 ④ 验证并生效" });
                   } catch (err) {
                     setDynMsg({ ok: false, text: formatApiErr(err) });
                   } finally {
@@ -881,6 +1246,99 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
               >
                 ③ 1.0x 正式采集+SDP
               </button>
+              <button
+                type="button"
+                className={`rb-btn ${recStep === 4 && dynStatus?.candidate?.ready && !dynStatus?.candidate?.already_applied ? "rb-btn-primary" : ""}`}
+                style={{ flex: "1 1 160px", justifyContent: "center" }}
+                disabled={
+                  Boolean(busy) ||
+                  dynRunning ||
+                  estopLatched ||
+                  m6Latched ||
+                  wallBlocked ||
+                  !(dynStatus?.candidate?.ready && !dynStatus?.candidate?.already_applied)
+                }
+                title={
+                  dynStatus?.candidate?.ready && !dynStatus?.candidate?.already_applied
+                    ? "核对候选指标后热加载至 RT 并持久化（默认开启 GMO/OSC 惯量，轨迹动态前馈由下方开关独立控制）"
+                    : dynStatus?.pi_phys_active
+                    ? "当前候选模型已生效至 RT"
+                    : "需先完成 ③ 1.0x 正式采集+SDP 产出候选模型"
+                }
+                onClick={async () => {
+                  const cand = dynStatus?.candidate;
+                  if (!cand?.ready) return;
+                  const rmseTxt = typeof cand.val_rmse_nm === "number" ? `${cand.val_rmse_nm.toFixed(4)} Nm` : "-";
+                  const r2Txt = typeof cand.val_r2 === "number" ? cand.val_r2.toFixed(4) : "-";
+                  const condTxt = typeof cand.cond_norm === "number" ? cand.cond_norm.toFixed(1) : "-";
+                  const spdTxt = `${cand.spd_n_spd ?? 0}/${cand.spd_n_poses ?? 0}`;
+                  const fcTxt = Array.isArray(cand.fc_nm) ? `[${cand.fc_nm.map((v) => Number(v).toFixed(3)).join(", ")}]` : "-";
+                  const fvTxt = Array.isArray(cand.fv_nms_rad) ? `[${cand.fv_nms_rad.map((v) => Number(v).toFixed(3)).join(", ")}]` : "-";
+                  if (onConfirm) {
+                    const ok = await onConfirm({
+                      title: "④ 验证并应用阶段二 SDP 候选模型",
+                      badge: `R²=${r2Txt} · M(q)≻0 ${spdTxt}`,
+                      tone: "warning",
+                      description: "即将热加载候选惯量/摩擦参数至 L0 RT 并持久化配置文件（保留阶段一重力标定状态不变）。",
+                      checklist: [
+                        `验证集 RMSE=${rmseTxt} · R²=${r2Txt} · cond=${condTxt} · M(q)正定=${spdTxt}`,
+                        `库仑摩擦 fc=${fcTxt} Nm · 粘滞摩擦 fv=${fvTxt} Nms/rad`,
+                        "默认仅启用 GMO/OSC 辨识惯量；TRAJ_TRACK 动态前馈保持关闭，可在下方开关独立启用",
+                      ],
+                      confirmLabel: "确认应用并持久化",
+                    });
+                    if (!ok) return;
+                  }
+                  setBusy("dyn_promote");
+                  setDynMsg(null);
+                  try {
+                    const next = await client.promoteDynamicsCandidate({ enable_traj_dyn_ff: false, persist: true });
+                    setDynStatus(next as typeof dynStatus);
+                    setDynMsg({
+                      ok: true,
+                      text: `④ 候选模型已热生效至 RT${next.profile_persisted ? " 并持久化" : ""}（GMO/OSC 惯量=ON，TRAJ_TRACK 动态前馈=OFF）`,
+                    });
+                  } catch (err) {
+                    setDynMsg({ ok: false, text: formatApiErr(err) });
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+              >
+                <CheckCircle2 size={12} />
+                {busy === "dyn_promote"
+                  ? "应用中..."
+                  : dynStatus?.candidate?.ready && !dynStatus?.candidate?.already_applied
+                  ? "④ 验证并应用候选模型"
+                  : dynStatus?.pi_phys_active
+                  ? "✓ ④ 已验证生效 (PI_PHYS)"
+                  : "④ 验证并应用候选模型"}
+              </button>
+            </div>
+            );
+          })()}
+          {dynStatus?.candidate?.ready && !dynStatus?.candidate?.already_applied && (
+            <div
+              className="rb-mono"
+              style={{
+                fontSize: 10.5,
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "var(--bg-well)",
+                border: "1px solid var(--border-etched)",
+                lineHeight: 1.5,
+              }}
+            >
+              <div>
+                <strong>待应用候选模型</strong>（{dynStatus.candidate.timestamp_utc || "staged"} ·{" "}
+                {dynStatus.candidate.gravity_lock_mode || "two_stage"}）
+              </div>
+              <div>
+                RMSE={typeof dynStatus.candidate.val_rmse_nm === "number" ? `${dynStatus.candidate.val_rmse_nm.toFixed(4)} Nm` : "-"} ·{" "}
+                R²={typeof dynStatus.candidate.val_r2 === "number" ? dynStatus.candidate.val_r2.toFixed(4) : "-"} ·{" "}
+                cond={typeof dynStatus.candidate.cond_norm === "number" ? dynStatus.candidate.cond_norm.toFixed(1) : "-"} ·{" "}
+                M(q)≻0={dynStatus.candidate.spd_n_spd ?? 0}/{dynStatus.candidate.spd_n_poses ?? 0}
+              </div>
             </div>
           )}
           {dynMsg && (
@@ -899,7 +1357,8 @@ export const GuidedCalibrationCenter: React.FC<GuidedCalibrationCenterProps> = (
                 <input
                   type="checkbox"
                   checked={Boolean(dynStatus?.dynamics_identified_enable)}
-                  disabled={Boolean(busy)}
+                  disabled={Boolean(busy) || (!dynStatus?.pi_phys_active && !dynStatus?.dynamics_identified_enable)}
+                  title={!dynStatus?.pi_phys_active ? "请先完成 ③ 并点击「④ 验证并应用候选模型」" : undefined}
                   onChange={async (e) => {
                     const checked = e.target.checked;
                     setBusy("dyn_rt");

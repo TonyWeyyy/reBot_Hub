@@ -176,9 +176,9 @@ class MultiStreamVideoRenderer:
         cv2.rectangle(canvas, (18, 18), (622, 342), (48, 86, 124), 1)
         cv2.circle(canvas, (320, 132), 24, (36, 72, 62), -1, cv2.LINE_AA)
         cv2.circle(canvas, (320, 132), 24, (80, 220, 140), 2, cv2.LINE_AA)
-        cv2.putText(canvas, "PALM V14 DEDICATED 60FPS WINDOW", (128, 198), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (110, 240, 165), 2, cv2.LINE_AA)
-        cv2.putText(canvas, "Camera owned exclusively by native OpenCV window (zero MJPEG overhead)", (78, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (175, 190, 210), 1, cv2.LINE_AA)
-        cv2.putText(canvas, "[Space / G] Toggle Follow    [Q / Esc] Hold & Return Camera", (120, 264), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (140, 165, 190), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "PALM V14 DEDICATED HUB WINDOW", (128, 198), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (110, 240, 165), 2, cv2.LINE_AA)
+        cv2.putText(canvas, "Camera owned exclusively by Palm Tracking Popup Window", (96, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (175, 190, 210), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "[Space / G] Toggle Follow    [Close / Esc] Hold & Return Camera", (102, 264), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (140, 165, 190), 1, cv2.LINE_AA)
         jpg = self._encode_jpeg(canvas, quality=80)
         with self._lock:
             self._palm_placeholder_jpeg = jpg
@@ -571,6 +571,40 @@ class MultiStreamVideoRenderer:
             meta_vg=meta_vg,
         )
 
+    def _is_calibration_running(self) -> bool:
+        ag = getattr(self.belief, "active_graph", None)
+        if not isinstance(ag, dict) or str(ag.get("status") or "") != "running":
+            return False
+        tokens = ("calib", "gravity", "sysid")
+        if any(t in str(ag.get("graph_id") or "").lower() for t in tokens):
+            return True
+        if any(t in str(ag.get("current_node") or "").lower() for t in tokens):
+            return True
+        for node in ag.get("nodes") or ():
+            if isinstance(node, dict):
+                nid = str(node.get("node_id") or "").lower()
+                pid = str(node.get("plugin_id") or "").lower()
+                if any(t in nid or t in pid for t in tokens):
+                    return True
+        return False
+
+    def _is_dynamic_sysid_running(self) -> bool:
+        ag = getattr(self.belief, "active_graph", None)
+        if not isinstance(ag, dict) or str(ag.get("status") or "") != "running":
+            return False
+        tokens = ("dynamic_sdp", "dyn_sdp")
+        if any(t in str(ag.get("graph_id") or "").lower() for t in tokens):
+            return True
+        if any(t in str(ag.get("current_node") or "").lower() for t in tokens):
+            return True
+        for node in ag.get("nodes") or ():
+            if isinstance(node, dict):
+                nid = str(node.get("node_id") or "").lower()
+                pid = str(node.get("plugin_id") or "").lower()
+                if any(t in nid or t in pid for t in tokens):
+                    return True
+        return False
+
     def render_once(self) -> None:
         palm_active = self.is_palm_overlay_active("wrist_rgbd") or self.is_palm_dedicated_active()
         rgb_q = 86 if palm_active else 92
@@ -579,6 +613,23 @@ class MultiStreamVideoRenderer:
                 tac_bgr = self._render_tactile()
                 with self._lock:
                     self._jpegs["tactile"] = self._encode_jpeg(tac_bgr)
+                return
+            if self._is_dynamic_sysid_running():
+                with self._lock:
+                    if "rgb" in self._jpegs:
+                        return
+            if self._is_calibration_running():
+                rgb_bgr, depth_bgr = self._render_rgb_and_depth()
+                tac_bgr = self._render_tactile()
+                with self._lock:
+                    need_pc = "pointcloud" not in self._jpegs
+                pc_bgr = self._render_pointcloud_and_grasps() if need_pc else None
+                with self._lock:
+                    self._jpegs["rgb"] = self._encode_jpeg(rgb_bgr, quality=rgb_q)
+                    self._jpegs["depth"] = self._encode_jpeg(depth_bgr)
+                    self._jpegs["tactile"] = self._encode_jpeg(tac_bgr)
+                    if pc_bgr is not None:
+                        self._jpegs["pointcloud"] = self._encode_jpeg(pc_bgr)
                 return
             rgb_bgr, depth_bgr = self._render_rgb_and_depth()
             tac_bgr = self._render_tactile()
@@ -592,10 +643,14 @@ class MultiStreamVideoRenderer:
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
             t0 = time.perf_counter()
-            # Palm MJPEG is demand-driven (or disabled in dedicated window). Throttle background renders to keep GPU/GIL free.
+            # Palm MJPEG is demand-driven (or disabled in dedicated window). Throttle background renders during palm/calibration to keep GPU/GIL free.
             period = (
                 0.5
-                if (self.is_palm_overlay_active("wrist_rgbd") or self.is_palm_dedicated_active())
+                if (
+                    self.is_palm_overlay_active("wrist_rgbd")
+                    or self.is_palm_dedicated_active()
+                    or self._is_calibration_running()
+                )
                 else (1.0 / self.fps)
             )
             try:

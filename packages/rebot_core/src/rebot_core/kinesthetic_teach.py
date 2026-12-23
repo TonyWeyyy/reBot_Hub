@@ -98,6 +98,7 @@ class KinestheticTeachManager:
         self._gripper_events = 0
         self._last_guard_reason = ""
         self._last_hotkey_mono: dict[str, float] = {}
+        self._inflight_hotkey: dict[str, float] = {}
         self._last_saved_path_name = ""
         self._last_episode_id = ""
         self._last_evdev_error = ""
@@ -134,6 +135,28 @@ class KinestheticTeachManager:
                 return False
             self._last_hotkey_mono[action] = now
             return True
+
+    def _try_claim_hotkey(self, action: str, window_s: float = HOTKEY_DEBOUNCE_S) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            prev = self._last_hotkey_mono.get(action, -1e9)
+            if now - prev < window_s:
+                return False
+            self._last_hotkey_mono[action] = now
+            self._inflight_hotkey[action] = now
+            return True
+
+    def _release_hotkey(self, action: str) -> None:
+        with self._lock:
+            self._inflight_hotkey.pop(action, None)
+
+    def _is_hotkey_debounced_or_inflight(self, action: str, window_s: float = HOTKEY_DEBOUNCE_S) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if action in self._inflight_hotkey and (now - self._inflight_hotkey[action]) < 2.0:
+                return True
+            prev = self._last_hotkey_mono.get(action, -1e9)
+            return (now - prev) < window_s
 
     def _get_ee_limits(self) -> tuple[float, float]:
         try:
@@ -259,26 +282,42 @@ class KinestheticTeachManager:
             stop = self._stop_evt
         period = 1.0 / max(5.0, fps)
         loop_t0 = time.monotonic()
+        last_rpc_chk_mono = 0.0
 
         while not stop.is_set():
             tick_start = time.monotonic()
-            # Runaway / external lock / E-Stop synchronization during interactive drag recording
+            # SHM-first safety & mode check during interactive drag recording (avoids 20 Hz blocking RPC)
             if not is_legacy:
                 try:
-                    sf = self.bridge.get_safety_status()
-                    if sf.estop_latched or sf.m6_fault_latched:
-                        self.on_estop()
-                        return
-                    if sf.active_mode != ControlMode.FREE_TEACH or sf.active_lease.lease_id != self._lease_id:
-                        guard_reason = str(getattr(sf, "free_teach_guard_reason", "") or "") or "rt_auto_locked"
-                        with self._lock:
-                            if not stop.is_set() and self._state == "recording":
-                                self._active_elapsed_s = base_elapsed + max(0.0, time.monotonic() - seg_start)
-                                self._state = "paused"
-                                self._active = True
-                                self._last_guard_reason = guard_reason
-                                stop.set()
-                        return
+                    st_js = self.bridge.read_joint_state()
+                    need_rpc = (tick_start - last_rpc_chk_mono) >= 0.5
+                    if st_js is not None:
+                        if st_js.estop_latched or st_js.m6_fault_latched:
+                            self.on_estop()
+                            return
+                        if st_js.safety_fault_epoch > 0 and st_js.safety_fault_epoch != self._safety_epoch:
+                            self.on_estop()
+                            return
+                        if st_js.active_mode != ControlMode.FREE_TEACH:
+                            need_rpc = True
+                    else:
+                        need_rpc = True
+                    if need_rpc:
+                        last_rpc_chk_mono = tick_start
+                        sf = self.bridge.get_safety_status()
+                        if sf.estop_latched or sf.m6_fault_latched:
+                            self.on_estop()
+                            return
+                        if sf.active_mode != ControlMode.FREE_TEACH or sf.active_lease.lease_id != self._lease_id:
+                            guard_reason = str(getattr(sf, "free_teach_guard_reason", "") or "") or "rt_auto_locked"
+                            with self._lock:
+                                if not stop.is_set() and self._state == "recording":
+                                    self._active_elapsed_s = base_elapsed + max(0.0, time.monotonic() - seg_start)
+                                    self._state = "paused"
+                                    self._active = True
+                                    self._last_guard_reason = guard_reason
+                                    stop.set()
+                            return
                 except Exception:
                     pass
 
@@ -443,138 +482,170 @@ class KinestheticTeachManager:
                 self._stop_evt.set()
         self._join_record_thread()
 
-    @_session_action
     def toggle_drag_pause(self, *, source: str = "api") -> dict[str, Any]:
-        if not self._allow_hotkey("toggle"):
+        # Debounce/dedup BEFORE acquiring non-blocking _action_lock so concurrent evdev+web_ui Space presses return 200 cleanly.
+        if self._is_hotkey_debounced_or_inflight("toggle"):
             return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
-        cur = self._state
-        if self._legacy_mode or cur not in ("armed", "recording", "paused"):
-            raise RuntimeError(f"当前状态 '{cur}' 不支持切换拖动/暂停")
-        if cur == "recording":
-            self._hold()
-            transition = "recording->paused"
-        else:
-            self._join_dwell_thread()
-            self._check_ownership(holding=True)
-            if self._state != cur:
-                raise RuntimeError("示教已中断")
-            lease = self.bridge.acquire_motion_lease("kinesthetic_teach", ControlMode.FREE_TEACH,
-                                                     auto_enable_in_sim=False)
-            with self._lock:
-                if self._state != cur:
-                    self.bridge.release_motion_lease(lease.lease_id)
-                    raise RuntimeError("示教已中断")
-                self._lease_id = lease.lease_id
-                self._state = "recording"
-                self._segment_id += 1
-                self._pending_event = "start" if cur == "armed" else "resume"
-                self._seg_started_mono = time.monotonic()
-                self._last_guard_reason = ""
-                self._start_record_thread()
-            transition = f"{cur}->recording"
-        self._last_input_error = ""
-        return {"ok": True, "source": source, "transition": transition, "free_teach": self.status_dict()}
+        if not self._action_lock.acquire(blocking=False):
+            if self._is_hotkey_debounced_or_inflight("toggle"):
+                return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+            raise RuntimeError("示教操作正在进行，请稍后重试")
+        try:
+            if not self._try_claim_hotkey("toggle"):
+                return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+            try:
+                cur = self._state
+                if self._legacy_mode or cur not in ("armed", "recording", "paused"):
+                    raise RuntimeError(f"当前状态 '{cur}' 不支持切换拖动/暂停")
+                if cur == "recording":
+                    self._hold()
+                    transition = "recording->paused"
+                else:
+                    self._join_dwell_thread()
+                    self._check_ownership(holding=True)
+                    if self._state != cur:
+                        raise RuntimeError("示教已中断")
+                    lease = self.bridge.acquire_motion_lease("kinesthetic_teach", ControlMode.FREE_TEACH,
+                                                             auto_enable_in_sim=False)
+                    with self._lock:
+                        if self._state != cur:
+                            self.bridge.release_motion_lease(lease.lease_id)
+                            raise RuntimeError("示教已中断")
+                        self._lease_id = lease.lease_id
+                        self._state = "recording"
+                        self._segment_id += 1
+                        self._pending_event = "start" if cur == "armed" else "resume"
+                        self._seg_started_mono = time.monotonic()
+                        self._last_guard_reason = ""
+                        self._start_record_thread()
+                    transition = f"{cur}->recording"
+                self._last_input_error = ""
+                return {"ok": True, "source": source, "transition": transition, "free_teach": self.status_dict()}
+            finally:
+                self._release_hotkey("toggle")
+        finally:
+            self._action_lock.release()
 
-    @_session_action
     def toggle_gripper(self, *, source: str = "api") -> dict[str, Any]:
         """Handle G key: toggle gripper open/close in armed/recording/paused (records 0.6s in-place dwell when paused)."""
-        if not self._allow_hotkey("gripper"):
+        if self._is_hotkey_debounced_or_inflight("gripper"):
             return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+        if not self._action_lock.acquire(blocking=False):
+            if self._is_hotkey_debounced_or_inflight("gripper"):
+                return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+            raise RuntimeError("示教操作正在进行，请稍后重试")
+        try:
+            if not self._try_claim_hotkey("gripper"):
+                return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+            try:
+                with self._lock:
+                    cur_state = self._state
+                if self._legacy_mode or cur_state not in ("armed", "recording", "paused"):
+                    raise RuntimeError(f"当前状态 '{cur_state}' 不支持按键控制夹爪")
 
-        with self._lock:
-            cur_state = self._state
-        if self._legacy_mode or cur_state not in ("armed", "recording", "paused"):
-            raise RuntimeError(f"当前状态 '{cur_state}' 不支持按键控制夹爪")
+                self._join_dwell_thread()
+                self._check_ownership(holding=cur_state != "recording")
+                if cur_state != self._state:
+                    raise RuntimeError("示教已中断")
+                closed_deg, open_deg = self._get_ee_limits()
+                st = self.bridge.read_joint_state() or self.belief.joint_state
+                if st is None:
+                    raise RuntimeError("缺少夹爪反馈")
+                cur_deg = float(st.gripper_deg)
+                mid = 0.5 * (closed_deg + open_deg)
+                if cur_deg > mid:
+                    target_deg = closed_deg
+                    action_label = "gripper_close"
+                else:
+                    target_deg = open_deg
+                    action_label = "gripper_open"
 
-        self._join_dwell_thread()
-        self._check_ownership(holding=cur_state != "recording")
-        if cur_state != self._state:
-            raise RuntimeError("示教已中断")
-        closed_deg, open_deg = self._get_ee_limits()
-        st = self.bridge.read_joint_state() or self.belief.joint_state
-        if st is None:
-            raise RuntimeError("缺少夹爪反馈")
-        cur_deg = float(st.gripper_deg)
-        mid = 0.5 * (closed_deg + open_deg)
-        if cur_deg > mid:
-            target_deg = closed_deg
-            action_label = "gripper_close"
-        else:
-            target_deg = open_deg
-            action_label = "gripper_open"
+                g_res = self.bridge.set_gripper_target(target_deg)
+                if not g_res.get("ok", True):
+                    return {"ok": False, "error": str(g_res.get("error") or "gripper_target_failed"), "free_teach": self.status_dict()}
 
-        g_res = self.bridge.set_gripper_target(target_deg)
-        if not g_res.get("ok", True):
-            return {"ok": False, "error": str(g_res.get("error") or "gripper_target_failed"), "free_teach": self.status_dict()}
+                with self._lock:
+                    self._last_input_error = ""
+                    if cur_state != "armed":
+                        self._gripper_events += 1
+                    if cur_state == "recording":
+                        self._pending_event = action_label
 
-        with self._lock:
-            self._last_input_error = ""
-            if cur_state != "armed":
-                self._gripper_events += 1
-            if cur_state == "recording":
-                self._pending_event = action_label
+                if cur_state == "paused":
+                    self._join_dwell_thread()
+                    with self._lock:
+                        self._dwell_stop_evt.clear()
+                        dt = threading.Thread(
+                            target=self._record_paused_gripper_dwell,
+                            args=(action_label, self._gripper_dwell_s),
+                            daemon=True,
+                            name="rebot-teach-grip-dwell",
+                        )
+                        self._dwell_thread = dt
+                        dt.start()
 
-        if cur_state == "paused":
-            self._join_dwell_thread()
-            with self._lock:
-                self._dwell_stop_evt.clear()
-                dt = threading.Thread(
-                    target=self._record_paused_gripper_dwell,
-                    args=(action_label, self._gripper_dwell_s),
-                    daemon=True,
-                    name="rebot-teach-grip-dwell",
-                )
-                self._dwell_thread = dt
-                dt.start()
-
-        return {
-            "ok": True,
-            "source": source,
-            "action": action_label,
-            "target_deg": round(target_deg, 2),
-            "previous_deg": round(cur_deg, 2),
-            "free_teach": self.status_dict(),
-        }
-
-    @_session_action
-    def finish_session(self, *, source: str = "api") -> dict[str, Any]:
-        """Handle Enter key: stop evdev hotkeys, lock arm in HOLD_GRAVITY, and enter naming state."""
-        if not self._allow_hotkey("finish"):
-            return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
-
-        if self._state == "naming":
-            return {"ok": True, "needs_name": True, "free_teach": self.status_dict()}
-        if self._legacy_mode or self._state not in ("armed", "recording", "paused"):
-            raise RuntimeError(f"当前状态 '{self._state}' 无法结束示教")
-        self._hold()
-        self._stop_evdev()
-        self._join_dwell_thread()
-        with self._lock:
-            if self._state not in ("armed", "paused"):
-                raise RuntimeError("示教已中断")
-            n_frames = len(self._path_frames)
-            dur_s = round(self._active_elapsed_s, 2)
-            g_cnt = self._gripper_events
-            self._active = False
-            if n_frames == 0:
-                self._state = "idle"
                 return {
-                    "ok": False,
-                    "error": "no_frames_recorded",
-                    "detail": "尚未录制任何拖动轨迹帧（需先按 Space 开始拖动）",
+                    "ok": True,
+                    "source": source,
+                    "action": action_label,
+                    "target_deg": round(target_deg, 2),
+                    "previous_deg": round(cur_deg, 2),
                     "free_teach": self.status_dict(),
                 }
-            self._state = "naming"
-        return {
-            "ok": True,
-            "source": source,
-            "needs_name": True,
-            "frame_count": n_frames,
-            "duration_s": dur_s,
-            "gripper_events": g_cnt,
-            "paths_dir": str(self.path_store.root_dir),
-            "free_teach": self.status_dict(),
-        }
+            finally:
+                self._release_hotkey("gripper")
+        finally:
+            self._action_lock.release()
+
+    def finish_session(self, *, source: str = "api") -> dict[str, Any]:
+        """Handle Enter key: stop evdev hotkeys, lock arm in HOLD_GRAVITY, and enter naming state."""
+        if self._is_hotkey_debounced_or_inflight("finish"):
+            return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+        if not self._action_lock.acquire(blocking=False):
+            if self._is_hotkey_debounced_or_inflight("finish"):
+                return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+            raise RuntimeError("示教操作正在进行，请稍后重试")
+        try:
+            if not self._try_claim_hotkey("finish"):
+                return {"ok": True, "debounced": True, "source": source, "free_teach": self.status_dict()}
+            try:
+                if self._state == "naming":
+                    return {"ok": True, "needs_name": True, "free_teach": self.status_dict()}
+                if self._legacy_mode or self._state not in ("armed", "recording", "paused"):
+                    raise RuntimeError(f"当前状态 '{self._state}' 无法结束示教")
+                self._hold()
+                self._stop_evdev()
+                self._join_dwell_thread()
+                with self._lock:
+                    if self._state not in ("armed", "paused"):
+                        raise RuntimeError("示教已中断")
+                    n_frames = len(self._path_frames)
+                    dur_s = round(self._active_elapsed_s, 2)
+                    g_cnt = self._gripper_events
+                    self._active = False
+                    if n_frames == 0:
+                        self._state = "idle"
+                        return {
+                            "ok": False,
+                            "error": "no_frames_recorded",
+                            "detail": "尚未录制任何拖动轨迹帧（需先按 Space 开始拖动）",
+                            "free_teach": self.status_dict(),
+                        }
+                    self._state = "naming"
+                return {
+                    "ok": True,
+                    "source": source,
+                    "needs_name": True,
+                    "frame_count": n_frames,
+                    "duration_s": dur_s,
+                    "gripper_events": g_cnt,
+                    "paths_dir": str(self.path_store.root_dir),
+                    "free_teach": self.status_dict(),
+                }
+            finally:
+                self._release_hotkey("finish")
+        finally:
+            self._action_lock.release()
 
     @_session_action
     def save_named_path(self, name: str, *, overwrite: bool = False, description: str = "") -> dict[str, Any]:

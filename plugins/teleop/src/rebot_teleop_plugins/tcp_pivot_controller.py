@@ -244,10 +244,13 @@ class TcpPivotIKSolver:
         q_lo = np.asarray(q_min, dtype=np.float64).reshape(6)
         q_hi = np.asarray(q_max, dtype=np.float64).reshape(6)
         margin = max(0.0, float(joint_margin_rad))
+        lo_margin = np.maximum(margin, np.array([0.04, 0.055, 0.055, 0.04, 0.04, 0.04], dtype=np.float64))
+        hi_margin = np.maximum(margin, np.array([0.04, 0.04, 0.04, 0.04, 0.04, 0.04], dtype=np.float64))
         span_safe = np.maximum(0.0, (q_hi - q_lo) * 0.25)
-        eff_margin = np.minimum(margin, span_safe)
-        self.q_min_safe = q_lo + eff_margin
-        self.q_max_safe = q_hi - eff_margin
+        self.q_min_hard = q_lo
+        self.q_max_hard = q_hi
+        self.q_min_safe = q_lo + np.minimum(lo_margin, span_safe)
+        self.q_max_safe = q_hi - np.minimum(hi_margin, span_safe)
 
     def solve(
         self,
@@ -266,9 +269,9 @@ class TcpPivotIKSolver:
         p_tgt = np.asarray(p_anchor, dtype=np.float64).reshape(3)
         R_tgt = np.asarray(R_des, dtype=np.float64).reshape(3, 3)
         q0 = np.asarray(q_seed, dtype=np.float64).reshape(6)
-        q_lo = np.minimum(self.q_min_safe, q0)
-        q_hi = np.maximum(self.q_max_safe, q0)
-        q = q0.copy()
+        q_lo = np.maximum(self.q_min_hard, np.minimum(self.q_min_safe, q0))
+        q_hi = np.minimum(self.q_max_hard, np.maximum(self.q_max_safe, q0))
+        q = np.clip(q0, q_lo, q_hi)
 
         min_sv = 1.0
         eye6 = np.eye(6, dtype=np.float64)

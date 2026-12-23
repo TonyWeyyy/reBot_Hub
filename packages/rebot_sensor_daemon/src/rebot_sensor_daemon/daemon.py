@@ -23,6 +23,7 @@ from rebot_contracts import (
 )
 
 from rebot_contracts.camera_binding import bound_handeye
+from .camera_discovery import scan_usb_cameras
 from .cameras import BaseCameraDriver, create_camera_driver
 from .tactile import BaseTactileDriver, MockTactileDriver, SEN0705TactileDriver, compute_tactile_features
 
@@ -181,6 +182,7 @@ class ReBotSensorDaemon:
         self._calibration_lock = threading.Lock()
         self._tare_lock = threading.Lock()
         self._rebind_tactile = threading.Event()
+        self._tactile_stop = threading.Event()
         self._tare_requested = threading.Event()
         self._tare_done = threading.Event()
         self._tare_error = ""
@@ -288,15 +290,18 @@ class ReBotSensorDaemon:
         if cam_cfg.role == "eye_in_hand":
             T_cam2tcp = self._load_t_cam2tcp(cam_cfg).copy()
             comp = self._t_comp_cache.get(cam_cfg.cam_id)
-            if comp is not None:
-                T_cam2tcp[:3, 3] += comp
             reader = self._ensure_state_reader()
             if reader is not None:
                 st = reader.read()
                 if st is not None:
                     T_tcp2base = np.asarray(_quat_pos_to_mat4(st.tcp_pos_m, st.tcp_quat_wxyz), dtype=np.float64).reshape(4, 4)
                     T_cam2base = T_tcp2base @ T_cam2tcp
+                    if comp is not None:
+                        # Apply hand-eye residual compensation in BASE frame (matches rebot_grasp camera_utils.py)
+                        T_cam2base[:3, 3] += comp
                     return T_cam2base.flatten().tolist()
+            if comp is not None:
+                T_cam2tcp[:3, 3] += comp
             return T_cam2tcp.flatten().tolist()
         if cam_cfg.role == "eye_to_hand":
             T_cam2base = self._load_t_cam2base_static(cam_cfg).copy()
@@ -561,12 +566,13 @@ class ReBotSensorDaemon:
         self._pair_stage = "done"
         return True
 
-    def request_tare(self):
+    def request_tare(self, *, preserve_verified: bool = False):
         """Serial reads and tare must have one owner: the sensor thread."""
         with self._tare_lock:
-            self._verified_pair = False
-            self._pair_stage = "tare"
-            self._pair_epoch += 1
+            if not preserve_verified:
+                self._verified_pair = False
+                self._pair_stage = "tare"
+                self._pair_epoch += 1
             self._tare_error = ""
             req_id = getattr(self, "_tare_req_id", 0) + 1
             self._tare_req_id = req_id
@@ -594,7 +600,7 @@ class ReBotSensorDaemon:
         reconnect_fail_logged = False
         zeros = np.zeros((4, 8), dtype=np.float32)
 
-        while not self._stop_evt.is_set():
+        while not self._stop_evt.is_set() and not self._tactile_stop.is_set():
             t0 = time.perf_counter()
             if self._rebind_tactile.is_set():
                 self._rebind_tactile.clear()
@@ -624,6 +630,20 @@ class ReBotSensorDaemon:
             if not self._tactile_opened or not driver.is_healthy:
                 now = time.monotonic()
                 if self._tactile_opened and not driver.is_healthy:
+                    err_detail = str(getattr(driver, "last_error_detail", "") or "unknown")
+                    fail_cnt = int(getattr(driver, "_consecutive_failures", 0) or 0)
+                    log_hub_event(
+                        "sensor_daemon",
+                        "tactile_unhealthy",
+                        level="WARNING",
+                        summary=f"SEN0705 tactile marked unhealthy (failures={fail_cnt}): {err_detail}",
+                        data={
+                            "last_error_detail": err_detail,
+                            "consecutive_failures": fail_cnt,
+                            "active_ports": dict(getattr(driver, "active_ports", {}) or {}),
+                            "last_pair_complete": bool(getattr(driver, "last_pair_complete", False)),
+                        },
+                    )
                     # Wait a short backoff after hub drop so USB has time to re-enumerate
                     self._tactile_opened = False
                     if self._pair_stage in ("left", "right"):
@@ -670,6 +690,10 @@ class ReBotSensorDaemon:
                     if not self._tactile_opened:
                         raise RuntimeError("触觉离线")
                     driver.tare(samples=15)
+                    monitor.reset()
+                    prev_cop_l = None
+                    prev_cop_r = None
+                    prev_total = 0.0
                 except Exception as exc:
                     self._tare_error = str(exc)
                 finally:
@@ -746,6 +770,21 @@ class ReBotSensorDaemon:
         self.camera_errors.clear()
         with self._cam_lock:
             self.camera_hardware_info.clear()
+        # Pre-scan live UVC devices once when skip_manual_bind=True so unique serials can safely auto-bind.
+        live_uvc_serial_counts: dict[str, int] = {}
+        configured_uvc_serial_counts: dict[str, int] = {}
+        if skip_manual_bind and not self.force_mock:
+            try:
+                for dc in scan_usb_cameras(probe_v4l2_caps=False):
+                    if not dc.has_depth and (dc.serial or "").strip():
+                        s_key = dc.serial.strip()
+                        live_uvc_serial_counts[s_key] = live_uvc_serial_counts.get(s_key, 0) + 1
+                for cc in cameras:
+                    if cc.driver == "uvc" and (cc.serial or "").strip():
+                        s_key = cc.serial.strip()
+                        configured_uvc_serial_counts[s_key] = configured_uvc_serial_counts.get(s_key, 0) + 1
+            except Exception:
+                live_uvc_serial_counts = {}
         for cam_cfg in cameras:
             if (
                 skip_manual_bind
@@ -753,16 +792,30 @@ class ReBotSensorDaemon:
                 and cam_cfg.driver == "uvc"
                 and (cam_cfg.manual_bind_on_startup or cam_cfg.mount_slot in ("front", "side"))
             ):
-                self.pending_manual_cameras.append(cam_cfg.cam_id)
-                self.skipped_optional_cameras.append(cam_cfg.cam_id)
+                want_ser = (cam_cfg.serial or "").strip()
+                unique_match = (
+                    bool(want_ser)
+                    and live_uvc_serial_counts.get(want_ser, 0) == 1
+                    and configured_uvc_serial_counts.get(want_ser, 0) == 1
+                )
+                if not unique_match:
+                    self.pending_manual_cameras.append(cam_cfg.cam_id)
+                    self.skipped_optional_cameras.append(cam_cfg.cam_id)
+                    log_hub_event(
+                        "sensor_daemon",
+                        "camera_awaiting_manual_bind",
+                        level="INFO",
+                        summary=f"External UVC camera {cam_cfg.cam_id} awaits manual selection on startup",
+                        data={"cam_id": cam_cfg.cam_id, "mount_slot": cam_cfg.mount_slot, "serial": cam_cfg.serial},
+                    )
+                    continue
                 log_hub_event(
                     "sensor_daemon",
-                    "camera_awaiting_manual_bind",
+                    "camera_auto_bound_by_serial",
                     level="INFO",
-                    summary=f"External UVC camera {cam_cfg.cam_id} awaits manual selection on startup",
-                    data={"cam_id": cam_cfg.cam_id, "mount_slot": cam_cfg.mount_slot, "serial": cam_cfg.serial},
+                    summary=f"External UVC camera {cam_cfg.cam_id} auto-bound by unique serial {want_ser}",
+                    data={"cam_id": cam_cfg.cam_id, "mount_slot": cam_cfg.mount_slot, "serial": want_ser},
                 )
-                continue
             drv = None
             try:
                 drv = create_camera_driver(cam_cfg, force_mock=self.force_mock)
@@ -1102,6 +1155,106 @@ class ReBotSensorDaemon:
                 skip_manual_bind=skip_manual_bind,
             )
 
+    def reconfigure_tactile(self):
+        """Stop the sole writer before invalidating its last frame. Keep the RT channel attached."""
+        from rebot_contracts import TactileFrame
+        self._tactile_stop.set()
+        if self._tactile_thread:
+            self._tactile_thread.join(timeout=3)
+            if self._tactile_thread.is_alive():
+                raise RuntimeError("触觉采集线程未退出，禁止重复打开串口")
+            self._tactile_thread = None
+            if self.tactile_driver:
+                self.tactile_driver.close()
+                self.tactile_driver = None
+        self._verified_pair = self._tactile_opened = False
+        self._pair_epoch += 1
+        self._pair_stage = "tare"
+        self._rebind_tactile.clear()
+        if self.shm_tactile is None:
+            try:
+                self.shm_tactile = ShmTactileChannel(
+                    self.robot_id, create=False, prefix=f"{self._shm_prefix}_tactile"
+                )
+                self._tactile_owns_shm = False
+            except FileNotFoundError:
+                self.shm_tactile = ShmTactileChannel(
+                    self.robot_id, create=True, prefix=f"{self._shm_prefix}_tactile"
+                )
+                self._tactile_owns_shm = True
+        self.shm_tactile.write(TactileFrame(robot_id=self.robot_id, sensor_ok=False))
+        self._tactile_stop.clear()
+        # Start tactile sensor thread (non-fatal on real HW if SEN0705 dongle is unplugged)
+        if self.robot_cfg.end_effector.tactile_sensor:
+            if self.tactile_driver is None:
+                ee_cfg = self.robot_cfg.end_effector
+                self.tactile_driver = (
+                    MockTactileDriver(self.robot_id)
+                    if self.force_mock
+                    else SEN0705TactileDriver(
+                        port=ee_cfg.tactile_port,
+                        baudrate=ee_cfg.tactile_baudrate,
+                        left_port=ee_cfg.tactile_left_port,
+                        right_port=ee_cfg.tactile_right_port,
+                        left_gain=ee_cfg.tactile_left_gain,
+                        right_gain=ee_cfg.tactile_right_gain,
+                        left_flip_length=ee_cfg.tactile_left_flip_length,
+                        left_flip_width=ee_cfg.tactile_left_flip_width,
+                        right_flip_length=ee_cfg.tactile_right_flip_length,
+                        right_flip_width=ee_cfg.tactile_right_flip_width,
+                    )
+                )
+            try:
+                from rebot_contracts import v13
+                strict = v13.installed(self.profile) and not self.force_mock
+                self._verified_pair = False
+                self._pair_stage = "tare"
+                restored = False
+                if strict:
+                    self.tactile_driver.require_v13 = True
+                    self.tactile_driver.left_gain, self.tactile_driver.right_gain = v13.GAINS
+                self.tactile_driver.open()
+                if strict:
+                    restored = self._restore_persisted_tactile_calibration(self.tactile_driver, strict=True)
+                    if not restored:
+                        self._verified_pair = False
+                        self._pair_stage = "tare"
+                        self.robot_cfg.calibration_status.tactile_stale = True
+                else:
+                    self.tactile_driver.tare(samples=3 if self.force_mock else 10)
+                self._tactile_opened = True
+                log_hub_event(
+                    "sensor_daemon",
+                    "tactile_opened",
+                    level="INFO",
+                    summary=f"Tactile driver ready ({type(self.tactile_driver).__name__}, mock={self.force_mock})",
+                    data={
+                        "ports": getattr(self.tactile_driver, "active_ports", {}),
+                        "resolved": getattr(self.tactile_driver, "resolved_ports", {}),
+                        "chips": getattr(self.tactile_driver, "adapter_chips", {}),
+                        "device_info": getattr(self.tactile_driver, "device_info", {}),
+                        "calibration_restored": restored,
+                    },
+                )
+            except Exception as exc:
+                log_hub_event(
+                    "sensor_daemon",
+                    "tactile_open_failed",
+                    level="ERROR" if self.force_mock else "WARNING",
+                    summary=f"Tactile sensor open failed (will auto-retry): {exc}",
+                    exc=exc if self.force_mock else None,
+                )
+                if self.force_mock:
+                    raise
+                self._tactile_opened = False
+            self._tactile_thread = threading.Thread(
+                target=self._tactile_loop,
+                args=(self.tactile_driver, self.shm_tactile),
+                daemon=True,
+                name="rebot-tactile",
+            )
+            self._tactile_thread.start()
+
     def start(self) -> None:
         self._stop_evt.clear()
         self._ensure_state_reader()
@@ -1116,86 +1269,7 @@ class ReBotSensorDaemon:
                     skip_manual_bind=not self.force_mock,
                 )
 
-            # Start tactile sensor thread (non-fatal on real HW if SEN0705 dongle is unplugged)
-            if self.robot_cfg.end_effector.tactile_sensor:
-                if self.tactile_driver is None:
-                    ee_cfg = self.robot_cfg.end_effector
-                    self.tactile_driver = (
-                        MockTactileDriver(self.robot_id)
-                        if self.force_mock
-                        else SEN0705TactileDriver(
-                            port=ee_cfg.tactile_port,
-                            baudrate=ee_cfg.tactile_baudrate,
-                            left_port=ee_cfg.tactile_left_port,
-                            right_port=ee_cfg.tactile_right_port,
-                            left_gain=ee_cfg.tactile_left_gain,
-                            right_gain=ee_cfg.tactile_right_gain,
-                            left_flip_length=ee_cfg.tactile_left_flip_length,
-                            left_flip_width=ee_cfg.tactile_left_flip_width,
-                            right_flip_length=ee_cfg.tactile_right_flip_length,
-                            right_flip_width=ee_cfg.tactile_right_flip_width,
-                        )
-                    )
-                try:
-                    from rebot_contracts import v13
-                    strict = v13.installed(self.profile) and not self.force_mock
-                    self._verified_pair = False
-                    self._pair_stage = "tare"
-                    restored = False
-                    if strict:
-                        self.tactile_driver.require_v13 = True
-                        self.tactile_driver.left_gain, self.tactile_driver.right_gain = v13.GAINS
-                    self.tactile_driver.open()
-                    if strict:
-                        restored = self._restore_persisted_tactile_calibration(self.tactile_driver, strict=True)
-                        if not restored:
-                            self._verified_pair = False
-                            self._pair_stage = "tare"
-                            self.robot_cfg.calibration_status.tactile_stale = True
-                    else:
-                        self.tactile_driver.tare(samples=3 if self.force_mock else 10)
-                    self._tactile_opened = True
-                    log_hub_event(
-                        "sensor_daemon",
-                        "tactile_opened",
-                        level="INFO",
-                        summary=f"Tactile driver ready ({type(self.tactile_driver).__name__}, mock={self.force_mock})",
-                        data={
-                            "ports": getattr(self.tactile_driver, "active_ports", {}),
-                            "resolved": getattr(self.tactile_driver, "resolved_ports", {}),
-                            "chips": getattr(self.tactile_driver, "adapter_chips", {}),
-                            "device_info": getattr(self.tactile_driver, "device_info", {}),
-                            "calibration_restored": restored,
-                        },
-                    )
-                except Exception as exc:
-                    log_hub_event(
-                        "sensor_daemon",
-                        "tactile_open_failed",
-                        level="ERROR" if self.force_mock else "WARNING",
-                        summary=f"Tactile sensor open failed (will auto-retry): {exc}",
-                        exc=exc if self.force_mock else None,
-                    )
-                    if self.force_mock:
-                        raise
-                    self._tactile_opened = False
-                try:
-                    self.shm_tactile = ShmTactileChannel(
-                        self.robot_id, create=False, prefix=f"{self._shm_prefix}_tactile"
-                    )
-                    self._tactile_owns_shm = False
-                except FileNotFoundError:
-                    self.shm_tactile = ShmTactileChannel(
-                        self.robot_id, create=True, prefix=f"{self._shm_prefix}_tactile"
-                    )
-                    self._tactile_owns_shm = True
-                self._tactile_thread = threading.Thread(
-                    target=self._tactile_loop,
-                    args=(self.tactile_driver, self.shm_tactile),
-                    daemon=True,
-                    name="rebot-tactile",
-                )
-                self._tactile_thread.start()
+            self.reconfigure_tactile()
         except Exception:
             self.stop()
             raise

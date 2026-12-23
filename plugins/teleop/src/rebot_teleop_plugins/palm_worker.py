@@ -34,6 +34,7 @@ from rebot_contracts import (
     ControlMode,
     RTCommandPacket,
     ShmCommandChannel,
+    ShmJpegPreviewChannel,
     ShmStateChannel,
     load_profile,
     resolve_asset_path,
@@ -382,6 +383,8 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
     stop_event = threading.Event()
     state_lock = threading.Lock()
     headless = bool(startup.get("headless", False))
+    preview_shm_name = str(startup.get("preview_shm_name") or "").strip()
+    open_cv_window = bool(startup.get("open_cv_window", (not headless and not preview_shm_name)))
     enable_gripper = bool(startup.get("enable_gripper", True))
     distance_m = float(np.clip(float(startup.get("distance_m", 0.35)), 0.15, 0.58))
     speed_level = str(startup.get("speed_level", "full"))
@@ -390,6 +393,8 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
 
     shared: dict[str, Any] = {
         "following": bool(startup.get("start_following", False)),
+        "enable_gripper": enable_gripper,
+        "distance_m": distance_m,
         "speed_level": speed_level,
         "speed_scale": _SPEED_SCALES[speed_level],
         "obs": Observation(seq=0, meas_time_s=0.0, host_time_s=0.0, visible=False, frozen=False, p_cam=None),
@@ -422,6 +427,11 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
     detector: Any = None
     pipeline: ServoV14Pipeline | None = None
     servo_thread: threading.Thread | None = None
+    preview_shm: ShmJpegPreviewChannel | None = None
+    preview_thread: threading.Thread | None = None
+    preview_lock = threading.Lock()
+    preview_evt = threading.Event()
+    preview_slot: list[Any] = [None]
 
     def toggle_following(new_val: bool | None = None, *, from_window: bool = False) -> None:
         now = time.monotonic()
@@ -474,6 +484,18 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
                 if lvl in _SPEED_SCALES:
                     with state_lock:
                         shared["speed_level"] = lvl
+            elif cmd == "set_enable_gripper":
+                with state_lock:
+                    shared["enable_gripper"] = bool(msg.get("enable_gripper", True))
+            elif cmd == "set_distance_m":
+                val = float(np.clip(float(msg.get("distance_m", 0.35)), 0.15, 0.58))
+                with state_lock:
+                    shared["distance_m"] = val
+                if pipeline is not None:
+                    try:
+                        pipeline.cfg = replace(pipeline.cfg, pbvs=replace(pipeline.cfg.pbvs, distance=val))
+                    except Exception:
+                        pass
             elif cmd in ("stop", "estop"):
                 with state_lock:
                     shared["stop_reason"] = cmd
@@ -545,7 +567,42 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
         )
         gripper_mapper.seed(backend.get_gripper_deg())
 
-        if not headless:
+        if preview_shm_name:
+            try:
+                preview_shm = ShmJpegPreviewChannel(name=preview_shm_name, create=False)
+            except Exception:
+                preview_shm = None
+
+        if preview_shm is not None:
+            def preview_loop() -> None:
+                p_seq = 0
+                while not stop_event.is_set():
+                    if not preview_evt.wait(timeout=0.05):
+                        continue
+                    preview_evt.clear()
+                    with preview_lock:
+                        item = preview_slot[0]
+                        preview_slot[0] = None
+                    if item is None:
+                        continue
+                    frame_bgr, hud_kw = item
+                    try:
+                        _draw_hud(frame_bgr, **hud_kw)
+                        fh, fw = frame_bgr.shape[:2]
+                        if fw > 960:
+                            nh = max(1, int(round(fh * (960.0 / float(fw)))))
+                            frame_bgr = cv2.resize(frame_bgr, (960, nh), interpolation=cv2.INTER_AREA)
+                        ok_enc, enc_buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+                        if ok_enc and enc_buf is not None:
+                            p_seq += 1
+                            preview_shm.write_jpeg(enc_buf.tobytes(), p_seq)
+                    except Exception:
+                        pass
+
+            preview_thread = threading.Thread(target=preview_loop, name="rebot-v14-worker-preview", daemon=True)
+            preview_thread.start()
+
+        if open_cv_window:
             cv2.namedWindow(_WIN_NAME, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(_WIN_NAME, int(camera.width), int(camera.height))
             window_created = True
@@ -626,7 +683,7 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
                         tcp_p, tcp_r = backend.fk_only(telem.q_act)
                         cam_r = tcp_r @ pipeline.estimator.R_tcp_cam
                         cam_p = tcp_p + tcp_r @ pipeline.estimator.t_tcp_cam
-                    ray_end = cam_p + cam_r[:, 2] * distance_m
+                    ray_end = cam_p + cam_r[:, 2] * float(shared["distance_m"])
                     pw = [round(float(x), 4) for x in telem.p_world_est] if (telem.visible and telem.kf_valid) else None
 
                     perf_ticks += 1
@@ -805,6 +862,7 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
 
             with state_lock:
                 cur_following = bool(shared["following"])
+                cur_enable_gripper = bool(shared["enable_gripper"])
                 cur_js = float(shared["joint_speed"])
                 shared["frames_processed"] += 1
             if cur_following and not prev_following:
@@ -817,7 +875,7 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
             pinch_ratio_val: float | None = None
             if landmarks is not None:
                 pinch_ratio_val, pinch_px_val, pinch_p1, pinch_p2 = pinch_ratio_and_px(landmarks, color_bgr.shape)
-                if enable_gripper and cur_following and src == "det":
+                if cur_enable_gripper and cur_following and src == "det":
                     g_deg = gripper_mapper.update(
                         pinch_px_val,
                         host_t,
@@ -907,6 +965,31 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
                 cur_age_ms = float(shared["obs_age_ms_avg"])
                 cur_pf = bool(shared["pinch_frozen"])
 
+            if preview_shm is not None:
+                hud_kw = dict(
+                    landmarks=landmarks,
+                    track=dict(track) if isinstance(track, dict) else None,
+                    cam_cx=int(round(camera.cx)),
+                    cam_cy=int(round(camera.cy)),
+                    pinch_p1=pinch_p1,
+                    pinch_p2=pinch_p2,
+                    pinch_ratio=pinch_ratio_val,
+                    pinch_px=pinch_px_val,
+                    pinch_frozen=cur_pf,
+                    fsm_mode=cur_mode,
+                    following=cur_following,
+                    vis_fps=cur_vis_fps,
+                    servo_hz=cur_srv_hz,
+                    det_ms=cur_det_ms,
+                    obs_age_ms=cur_age_ms,
+                    err_norm_m=cur_err,
+                    cam_res=str(getattr(camera, "camera_resolution", "")),
+                    exposure_mode=str(getattr(camera, "exposure_mode", "")),
+                )
+                with preview_lock:
+                    preview_slot[0] = (color_bgr.copy(), hud_kw)
+                preview_evt.set()
+
             if window_created:
                 # Never draw in-place on color_bgr because LKPalmBridge caches it as _prev_img
                 vis = color_bgr.copy()
@@ -960,6 +1043,14 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
         stop_event.set()
         if servo_thread is not None and servo_thread.is_alive():
             servo_thread.join(timeout=1.5)
+        if preview_thread is not None and preview_thread.is_alive():
+            preview_evt.set()
+            preview_thread.join(timeout=1.0)
+        if preview_shm is not None:
+            try:
+                preview_shm.close()
+            except Exception:
+                pass
         if backend is not None:
             with state_lock:
                 reason = str(shared["stop_reason"])

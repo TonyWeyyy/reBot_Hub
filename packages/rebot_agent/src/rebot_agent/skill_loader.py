@@ -126,6 +126,8 @@ class SkillLoader:
         name: str,
         title: str = "",
         description: str = "",
+        category: str = "自定义组合",
+        risk_tier: str = "L2_REAL_MOTION",
         triggers: list[str] | None = None,
     ) -> SkillSummary:
         clean_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).strip("_").lower()
@@ -140,12 +142,15 @@ class SkillLoader:
             yaml.safe_dump(wf_data, sort_keys=False, allow_unicode=True),
             encoding="utf-8",
         )
+        cat_clean = (category or "自定义组合").strip()
+        risk_clean = (risk_tier or "L2_REAL_MOTION").strip()
         front = {
             "name": clean_name,
             "title": title or clean_name,
+            "category": cat_clean,
             "description": description or f"Saved HybridTaskGraph skill ({len(graph.nodes)} nodes)",
             "triggers": triggers or [clean_name],
-            "risk_tier": "L2_REAL_MOTION",
+            "risk_tier": risk_clean,
         }
         md_text = (
             "---\n"
@@ -161,7 +166,9 @@ class SkillLoader:
             name=clean_name,
             title=front["title"],
             description=front["description"],
+            category=cat_clean,
             triggers=[str(t).lower() for t in front["triggers"]],
+            risk_tier=risk_clean,
             skill_dir=target_dir,
             has_workflow=True,
         )

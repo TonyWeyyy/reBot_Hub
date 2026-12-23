@@ -6,22 +6,10 @@ global_safety:
   cbf_enabled: false
   tactile_guard: false
 nodes:
-  - id: "detect_ov"
+  - id: "start_eskf"
     kind: "action"
-    plugin: "perception.detect_open_vocab"
+    plugin: "perception.eskf_session_control"
     params:
+      action: "start"
       cam_id: "wrist_rgbd"
-      query: "blue cup"
-    next: "track_eskf"
-  - id: "track_eskf"
-    kind: "action"
-    plugin: "perception.track_6d_eskf"
-    params:
-      alpha: 0.72
-      beta: 0.20
-    next: "preplan_grasp"
-  - id: "preplan_grasp"
-    kind: "action"
-    plugin: "grasp.plan_candidates"
-    params:
-      target: "blue_cup"
+      burst_frames: 3

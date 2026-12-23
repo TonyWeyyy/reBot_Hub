@@ -8,6 +8,8 @@ from math import pi
 from pathlib import Path
 from typing import Literal
 
+from rebot_contracts.grippers import GRIPPERS
+
 
 @dataclass(frozen=True)
 class ComponentSpec:
@@ -43,7 +45,7 @@ _BUILTIN_COMPONENTS: dict[str, ComponentSpec] = {
     "rigid_gripper_official": ComponentSpec(
         component_id="rigid_gripper_official",
         category="end_effector",
-        display_name="硬爪",
+        display_name=GRIPPERS["rigid_gripper_official"].name,
         parent_link="gripper_end",
         urdf_template_key="urdf_rigid",
         finger_mass_kg=0.0752,
@@ -52,16 +54,16 @@ _BUILTIN_COMPONENTS: dict[str, ComponentSpec] = {
     "soft_gripper_tpu": ComponentSpec(
         component_id="soft_gripper_tpu",
         category="end_effector",
-        display_name="软爪",
+        display_name=GRIPPERS["soft_gripper_tpu"].name,
         parent_link="gripper_end",
         urdf_template_key="urdf_soft_gemini305",
         finger_mass_kg=0.07914,
-        affects_calibrations=("gravity", "gripper", "tactile", "mit_gains"),
+        affects_calibrations=("gravity", "gripper", "mit_gains"),
     ),
     "tactile_gripper_v13": ComponentSpec(
         component_id="tactile_gripper_v13",
         category="end_effector",
-        display_name="自研触觉夹爪",
+        display_name=GRIPPERS["tactile_gripper_v13"].name,
         parent_link="gripper_end",
         urdf_template_key="urdf_rigid",
         finger_mass_kg=0.050,

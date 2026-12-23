@@ -53,6 +53,11 @@ class HybridTaskGraphEngine:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         persist_profile_fn: Callable[[], bool] | None = None,
         vision_config_store: Any = None,
+        skill_loader: Any = None,
+        skill_config_store: Any = None,
+        sorting_config_store: Any = None,
+        eskf_session: Any = None,
+        handover_release_event: threading.Event | None = None,
     ) -> None:
         self.registry = registry
         self.bridge = bridge
@@ -63,11 +68,18 @@ class HybridTaskGraphEngine:
         self._on_event = on_event
         self._persist_profile_fn = persist_profile_fn
         self.vision_config_store = vision_config_store
+        self.skill_loader = skill_loader
+        self.skill_config_store = skill_config_store
+        self.sorting_config_store = sorting_config_store
+        self.eskf_session = eskf_session
+        self.handover_release_event = handover_release_event
 
         self._lock = threading.RLock()
         self.motion_lock = threading.RLock()
         self.real_motion_interlock: Callable[[], None] | None = None
         self._graph: HybridTaskGraphSpec | None = None
+        self._authoring_graph: HybridTaskGraphSpec | None = None
+        self._macro_meta: dict[str, dict[str, Any]] = {}
         self._run_id: str = ""
         self._status: str = "idle"  # idle | running | paused | succeeded | failed | cancelled
         self._node_states: dict[str, NodeRunState] = {}
@@ -119,9 +131,35 @@ class HybridTaskGraphEngine:
         except Exception:
             pass
 
+    def _compute_macro_states_unlocked(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for mid, meta in self._macro_meta.items():
+            child_ids = list(meta.get("child_ids") or [])
+            statuses = [self._node_states[cid].status if cid in self._node_states else "pending" for cid in child_ids]
+            completed = sum(1 for s in statuses if s == "succeeded")
+            if "failed" in statuses:
+                agg = "failed"
+            elif "paused" in statuses:
+                agg = "paused"
+            elif "running" in statuses:
+                agg = "running"
+            elif child_ids and completed == len(child_ids):
+                agg = "succeeded"
+            else:
+                agg = "pending"
+            out[mid] = {
+                "skill_name": meta.get("skill_name", ""),
+                "label": meta.get("label", mid),
+                "status": agg,
+                "completed_count": completed,
+                "total_count": len(child_ids),
+                "child_ids": child_ids,
+            }
+        return out
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            snap: dict[str, Any] = {
                 "run_id": self._run_id,
                 "status": self._status,
                 "current_node_id": self._current_node_id,
@@ -139,14 +177,223 @@ class HybridTaskGraphEngine:
                 "pending_card": self._pending_card.model_dump(mode="json") if self._pending_card else None,
                 "logs": list(self._logs[-30:]),
             }
+            if self._macro_meta:
+                snap["macro_states"] = self._compute_macro_states_unlocked()
+                if self._authoring_graph is not None:
+                    snap["authoring_graph"] = self._authoring_graph.model_dump(mode="json")
+            return snap
+
+    def expand_graph(
+        self,
+        graph: HybridTaskGraphSpec,
+        *,
+        _depth: int = 0,
+        _seen: frozenset[str] = frozenset(),
+    ) -> tuple[HybridTaskGraphSpec, dict[str, dict[str, Any]]]:
+        """Recursively expand `kind='skill'` macro blocks into concrete plugin nodes.
+
+        Fast-paths untouched when no node uses `kind='skill'` to preserve strict 1–2 node
+        gravity calibration topology invariants.
+        """
+        if not any(n.kind == "skill" for n in graph.nodes):
+            return graph, {}
+        if _depth > 4:
+            raise ValueError("技能积木嵌套层数超过上限 (max=4)")
+        if self.skill_loader is None:
+            raise ValueError("当前任务图引擎未挂载 skill_loader，无法展开技能积木")
+
+        expanded_nodes: list[TaskNodeSpec] = []
+        macro_meta: dict[str, dict[str, Any]] = {}
+        entry_map: dict[str, str] = {}
+        merged_safety = dict(graph.global_safety or {})
+
+        for idx, node in enumerate(graph.nodes):
+            if node.kind != "skill":
+                expanded_nodes.append(node.model_copy(deep=True))
+                entry_map[node.id] = node.id
+                continue
+
+            sk_name = (node.skill_name or node.plugin or "").strip()
+            if not sk_name:
+                raise ValueError(f"技能积木节点 '{node.id}' 缺少 skill_name")
+            if sk_name in _seen:
+                raise ValueError(f"检测到循环技能积木引用: {sk_name}")
+
+            sub_wf = self.skill_loader.load_workflow(sk_name)
+            sub_exp, _ = self.expand_graph(sub_wf, _depth=_depth + 1, _seen=_seen | {sk_name})
+            if not sub_exp.nodes:
+                raise ValueError(f"技能积木 '{sk_name}' 的工作流为空")
+
+            # Merge safety conservatively: OR guards, MIN speed cap
+            sub_gs = sub_exp.global_safety or {}
+            if sub_gs.get("cbf_enabled"):
+                merged_safety["cbf_enabled"] = True
+            if sub_gs.get("tactile_guard"):
+                merged_safety["tactile_guard"] = True
+            if sub_gs.get("max_speed_rad_s") is not None:
+                sub_cap = float(sub_gs["max_speed_rad_s"])
+                if merged_safety.get("max_speed_rad_s") is not None:
+                    merged_safety["max_speed_rad_s"] = min(float(merged_safety["max_speed_rad_s"]), sub_cap)
+                else:
+                    merged_safety["max_speed_rad_s"] = sub_cap
+
+            child_id_map = {c.id: f"{node.id}__{c.id}" for c in sub_exp.nodes}
+            macro_params = dict(node.params or {})
+            scalar_overrides = {k: v for k, v in macro_params.items() if not (isinstance(v, dict) and k in child_id_map)}
+            exit_next = node.on_success or node.next or (graph.nodes[idx + 1].id if idx + 1 < len(graph.nodes) else None)
+            first_action_applied = False
+            child_ids: list[str] = []
+
+            for c_idx, child in enumerate(sub_exp.nodes):
+                new_id = child_id_map[child.id]
+                child_ids.append(new_id)
+                c_params = dict(child.params or {})
+                per_child = macro_params.get(child.id)
+                if isinstance(per_child, dict):
+                    c_params.update(per_child)
+                elif scalar_overrides:
+                    overlap = [k for k in scalar_overrides if k in c_params]
+                    if overlap:
+                        for k in overlap:
+                            c_params[k] = scalar_overrides[k]
+                    elif not first_action_applied and child.kind in ("action", "pipeline_stage"):
+                        c_params.update(scalar_overrides)
+                        first_action_applied = True
+
+                c_next = child_id_map[child.next] if child.next in child_id_map else child.next
+                c_succ = child_id_map[child.on_success] if child.on_success in child_id_map else child.on_success
+                c_fail = child_id_map[child.on_failure] if child.on_failure in child_id_map else child.on_failure
+
+                is_last = c_idx == len(sub_exp.nodes) - 1
+                if c_next is None and c_succ is None and (child.kind != "condition" and is_last):
+                    c_next = exit_next
+                elif c_next is None and c_succ is None and child.kind != "condition" and c_idx + 1 < len(sub_exp.nodes):
+                    c_next = child_id_map[sub_exp.nodes[c_idx + 1].id]
+                if c_fail is None and node.on_failure:
+                    c_fail = node.on_failure
+
+                merged_stream = list(child.streaming_nodes or [])
+                if node.streaming_nodes:
+                    seen_p = {str(s.get("plugin", "")) for s in merged_stream}
+                    for sn in node.streaming_nodes:
+                        if str(sn.get("plugin", "")) not in seen_p:
+                            merged_stream.append(dict(sn))
+
+                expanded_nodes.append(
+                    child.model_copy(
+                        deep=True,
+                        update={
+                            "id": new_id,
+                            "params": c_params,
+                            "next": c_next,
+                            "on_success": c_succ,
+                            "on_failure": c_fail,
+                            "breakpoint": bool(child.breakpoint or (node.breakpoint and c_idx == 0)),
+                            "streaming_nodes": merged_stream,
+                        },
+                    )
+                )
+
+            entry_map[node.id] = child_ids[0]
+            macro_meta[node.id] = {
+                "skill_name": sk_name,
+                "label": node.label or sk_name,
+                "child_ids": child_ids,
+            }
+
+        # Rewire any edges pointing at a macro ID to that macro's first expanded child node
+        rewired_nodes: list[TaskNodeSpec] = []
+        for n in expanded_nodes:
+            upd: dict[str, Any] = {}
+            if n.next and n.next in entry_map and entry_map[n.next] != n.next:
+                upd["next"] = entry_map[n.next]
+            if n.on_success and n.on_success in entry_map and entry_map[n.on_success] != n.on_success:
+                upd["on_success"] = entry_map[n.on_success]
+            if n.on_failure and n.on_failure in entry_map and entry_map[n.on_failure] != n.on_failure:
+                upd["on_failure"] = entry_map[n.on_failure]
+            rewired_nodes.append(n.model_copy(update=upd) if upd else n)
+
+        expanded_graph = graph.model_copy(
+            deep=True,
+            update={"nodes": rewired_nodes, "global_safety": merged_safety},
+        )
+        return expanded_graph, macro_meta
+
+    def validate_graph(self, graph: HybridTaskGraphSpec) -> dict[str, Any]:
+        """Validate authoring graph, expand skill macros, check plugins/edges/safety scope."""
+        from rebot_contracts.workspace import graph_scope
+
+        errors: list[str] = []
+        warnings: list[str] = []
+        if not graph.nodes:
+            return {
+                "ok": False,
+                "errors": ["任务图不能为空，请至少添加一个积木或插件节点"],
+                "warnings": [],
+                "expanded_node_count": 0,
+                "risk_tier": RiskTier.L0_READONLY.value,
+                "safety_scope": "normal",
+            }
+
+        seen_ids: set[str] = set()
+        for n in graph.nodes:
+            if n.id in seen_ids:
+                errors.append(f"存在重复节点 ID: {n.id}")
+            seen_ids.add(n.id)
+
+        for n in graph.nodes:
+            for field_name in ("next", "on_success", "on_failure"):
+                tgt = getattr(n, field_name, None)
+                if tgt and tgt not in seen_ids:
+                    errors.append(f"节点 '{n.id}' 的 {field_name} 指向不存在的节点 '{tgt}'")
+            if n.kind == "condition" and not str((n.params or {}).get("key", "")).strip():
+                warnings.append(f"条件节点 '{n.id}' 未设置判断字段 key")
+
+        expanded = graph
+        try:
+            expanded, _ = self.expand_graph(graph)
+        except Exception as exc:
+            errors.append(str(exc))
+
+        risk_rank = {
+            RiskTier.L0_READONLY.value: 0,
+            RiskTier.L1_SIM_OR_FILTER.value: 1,
+            RiskTier.L2_REAL_MOTION.value: 2,
+            RiskTier.L3_CONTACT_OR_CALIB.value: 3,
+        }
+        top_risk = RiskTier.L0_READONLY.value
+        for en in expanded.nodes:
+            if en.kind in ("action", "pipeline_stage"):
+                plug = self.registry.get(en.plugin)
+                if plug is None:
+                    errors.append(f"未找到插件 '{en.plugin}'（节点 '{en.id}'）")
+                else:
+                    rv = plug.manifest.risk_tier.value
+                    if risk_rank.get(rv, 0) > risk_rank.get(top_risk, 0):
+                        top_risk = rv
+
+        safety_scope = graph_scope(n.plugin for n in expanded.nodes if n.plugin).value
+        try:
+            self.check_wall_preflight(graph)
+        except ValueError as exc:
+            warnings.append(str(exc))
+
+        return {
+            "ok": len(errors) == 0,
+            "errors": errors,
+            "warnings": warnings,
+            "expanded_node_count": len(expanded.nodes),
+            "risk_tier": top_risk,
+            "safety_scope": safety_scope,
+        }
 
     def update_graph(self, graph: HybridTaskGraphSpec) -> dict[str, Any]:
         """Update editable graph definition (params, breakpoints, streaming filters, node topology)."""
         with self._lock:
             if (self._status in ("running", "paused") and getattr(self.bridge, "backend_name", None) == "real"
-                    and any(n.plugin == "calibration.auto_gravity_friction"
+                    and any(n.plugin in ("calibration.auto_gravity_friction", "calibration.dynamic_sdp_sysid")
                             for g in (self._graph, graph) if g for n in g.nodes)):
-                raise ValueError("重力标定运行期间不可修改任务图，请结束后重新预检")
+                raise ValueError("标定运行期间不可修改任务图，请结束后重新预检")
             self._graph = graph.model_copy(deep=True)
             for node in self._graph.nodes:
                 self._node_states.setdefault(node.id, NodeRunState(node_id=node.id))
@@ -160,17 +407,18 @@ class HybridTaskGraphEngine:
     def check_wall_preflight(self, graph, execution_mode=None):
         """Reject before replacing a running graph or releasing any interactive control."""
         from rebot_contracts.workspace import MotionSafetyScope, graph_scope
-        mode = execution_mode or graph.execution_mode
+        expanded, _ = self.expand_graph(graph)
+        mode = execution_mode or expanded.execution_mode
         if (getattr(self.bridge, "backend_name", None) == "real" and mode not in
                 (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP, ExecutionMode.REAL_DRY_RUN)
-                and any(n.plugin == "calibration.auto_gravity_friction" for n in graph.nodes)):
+                and any(n.plugin == "calibration.auto_gravity_friction" for n in expanded.nodes)):
             raise ValueError("真机重力标定仅支持真机执行或 Dry-Run")
         if getattr(self.bridge, "backend_name", None) != "real" or mode not in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
             return
-        if graph_scope(n.plugin for n in graph.nodes) == MotionSafetyScope.NORMAL:
+        if graph_scope(n.plugin for n in expanded.nodes) == MotionSafetyScope.NORMAL:
             return
         if all(n.plugin == "calibration.dynamic_sdp_sysid" and
-               n.params.get("phase", "preflight") == "preflight" for n in graph.nodes):
+               n.params.get("phase", "preflight") == "preflight" for n in expanded.nodes):
             return
         status = self.bridge.get_safety_status()
         if not status.rt_connected:
@@ -181,10 +429,10 @@ class HybridTaskGraphEngine:
             log_hub_event("task_graph", "wall_preflight_blocked", level="WARNING", summary=message,
                           data={"graph_id": graph.graph_id, "signature": status.right_wall_signature})
             raise ValueError(message)
-        gravity_nodes = [n for n in graph.nodes if n.plugin == "calibration.auto_gravity_friction"]
+        gravity_nodes = [n for n in expanded.nodes if n.plugin == "calibration.auto_gravity_friction"]
         if gravity_nodes:
             from rebot_contracts.gravity_commissioning import gravity_release
-            nodes = graph.nodes
+            nodes = expanded.nodes
             if (len(gravity_nodes) != 1 or len(nodes) not in (1, 2) or nodes[-1] is not gravity_nodes[0]
                     or any(n.kind != "action" or n.on_failure or n.on_success for n in nodes)
                     or (len(nodes) == 2 and (nodes[0].plugin != "teleop.move_ready"
@@ -201,19 +449,22 @@ class HybridTaskGraphEngine:
 
     def start_async(self, graph: HybridTaskGraphSpec, *, start_node_id: str | None = None) -> str:
         """Start graph execution on a background thread; returns run_id."""
+        expanded, macro_meta = self.expand_graph(graph)
+        if start_node_id and start_node_id in macro_meta:
+            start_node_id = macro_meta[start_node_id]["child_ids"][0]
         self.check_wall_preflight(graph)
-        if (getattr(self.bridge, "backend_name", None) == "real" and graph.execution_mode in
+        if (getattr(self.bridge, "backend_name", None) == "real" and expanded.execution_mode in
                 (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP) and start_node_id
-                and any(n.plugin == "calibration.auto_gravity_friction" for n in graph.nodes)
-                and start_node_id != graph.nodes[0].id):
+                and any(n.plugin == "calibration.auto_gravity_friction" for n in expanded.nodes)
+                and start_node_id != expanded.nodes[0].id):
             raise ValueError("真机重力标定必须从预检后的首节点开始")
         old_thread: threading.Thread | None = None
         with self._lock:
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 if (getattr(self.bridge, "backend_name", None) == "real"
-                        and any(n.plugin == "calibration.auto_gravity_friction"
-                                for g in (self._graph, graph) if g for n in g.nodes)):
-                    raise ValueError("重力标定或回滚尚未结束，请等待任务完全停止")
+                        and any(n.plugin in ("calibration.auto_gravity_friction", "calibration.dynamic_sdp_sysid")
+                                for g in (self._graph, expanded) if g for n in g.nodes)):
+                    raise ValueError("标定或回滚尚未结束，请等待任务完全停止")
                 old_thread = self._worker_thread
                 self._cancel_evt.set()
                 self._gate_action = "cancel"
@@ -224,14 +475,27 @@ class HybridTaskGraphEngine:
 
         with self.motion_lock, self._lock:
             if (getattr(self.bridge, "backend_name", None) == "real"
-                    and graph.execution_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP)):
+                    and expanded.execution_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP)):
                 if self.real_motion_interlock is not None:
                     self.real_motion_interlock()
                 if (self._status in ("running", "paused") and
                         any(n.plugin == "calibration.auto_gravity_friction"
-                            for g in (self._graph, graph) if g for n in g.nodes)):
+                            for g in (self._graph, expanded) if g for n in g.nodes)):
                     raise ValueError("重力标定或其他任务尚未结束")
-            self._graph = graph.model_copy(deep=True)
+            # Starting another real calibration attempt invalidates a prior half-speed pass,
+            # even when this graph is cancelled at the first breakpoint.
+            if getattr(self.bridge, "backend_name", None) == "real":
+                for node in expanded.nodes:
+                    if node.plugin != "calibration.dynamic_sdp_sysid":
+                        continue
+                    phase = node.params.get("phase", "preflight")
+                    if phase == "preflight" or expanded.execution_mode == ExecutionMode.REAL_DRY_RUN:
+                        self.bridge.dynamic_preflight = None
+                    elif phase == "half_speed_test" and getattr(self.bridge, "dynamic_preflight", None):
+                        self.bridge.dynamic_preflight.update(passed=False, half_complete=False)
+            self._authoring_graph = graph.model_copy(deep=True)
+            self._macro_meta = macro_meta
+            self._graph = expanded.model_copy(deep=True)
             self._run_id = f"run_{uuid.uuid4().hex[:10]}"
             self._status = "running"
             self._current_node_id = None
@@ -244,11 +508,12 @@ class HybridTaskGraphEngine:
             self._gate_action = "resume"
             run_id = self._run_id
 
+        macro_hint = f"，展开自 {len(macro_meta)} 个技能积木" if macro_meta else ""
         self._log(
             "info",
-            f"启动任务图 {graph.graph_id}（模式={graph.execution_mode.value}，共 {len(graph.nodes)} 个节点）",
+            f"启动任务图 {graph.graph_id}（模式={expanded.execution_mode.value}，共 {len(expanded.nodes)} 个节点{macro_hint}）",
         )
-        self._emit("graph_started", {"graph_id": graph.graph_id, "mode": graph.execution_mode.value})
+        self._emit("graph_started", {"graph_id": graph.graph_id, "mode": expanded.execution_mode.value})
         worker = threading.Thread(
             target=self._run_loop,
             args=(start_node_id,),
@@ -302,6 +567,8 @@ class HybridTaskGraphEngine:
             self._pending_card = None
             if self._status in ("running", "paused"):
                 self._status = "cancelled"
+                if self._graph and any(n.plugin == "calibration.dynamic_sdp_sysid" for n in self._graph.nodes):
+                    self.bridge.dynamic_preflight = None
         self._emit("graph_cancelled")
         return self.snapshot()
 
@@ -324,16 +591,36 @@ class HybridTaskGraphEngine:
             self._status = "running"
             return True
 
-    def _resolve_params(self, raw_params: dict[str, Any]) -> dict[str, Any]:
-        """Resolve simple '$key' references against outputs from earlier nodes."""
-        resolved: dict[str, Any] = {}
-        for k, v in raw_params.items():
-            if isinstance(v, str) and v.startswith("$"):
-                ref = v[1:]
-                resolved[k] = self._context_bag.get(ref, v)
+    def _lookup_context_path(self, ref: str, default: Any = None) -> Any:
+        """Look up flat or dotted '$node_id.field.subfield' paths in `_context_bag`."""
+        if ref in self._context_bag:
+            return self._context_bag[ref]
+        if "." not in ref:
+            return default
+        parts = ref.split(".")
+        cur: Any = self._context_bag
+        for part in parts:
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            elif isinstance(cur, (list, tuple)) and part.isdigit() and int(part) < len(cur):
+                cur = cur[int(part)]
             else:
-                resolved[k] = v
-        return resolved
+                return default
+        return cur
+
+    def _resolve_value(self, value: Any) -> Any:
+        if isinstance(value, str) and value.startswith("$"):
+            ref = value[1:].strip()
+            return self._lookup_context_path(ref, value)
+        if isinstance(value, dict):
+            return {k: self._resolve_value(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._resolve_value(v) for v in value]
+        return value
+
+    def _resolve_params(self, raw_params: dict[str, Any]) -> dict[str, Any]:
+        """Resolve '$key' and dotted '$node_id.field.sub' references recursively."""
+        return {k: self._resolve_value(v) for k, v in raw_params.items()}
 
     def _invalidate_gravity_on_fault(self, expected_epoch=None):
         if (getattr(self.bridge, "backend_name", None) != "real" or not self._graph
@@ -466,13 +753,28 @@ class HybridTaskGraphEngine:
                         ns.finished_at = time.time()
                     next_id = node.on_success or node.next
                 elif node.kind == "condition":
-                    expr_key = str(node.params.get("key", ""))
-                    expected = node.params.get("equals", True)
-                    cond_ok = self._context_bag.get(expr_key) == expected
+                    expr_key = str(node.params.get("key", "")).strip()
+                    op = str(node.params.get("op", "equals")).strip().lower()
+                    actual = self._lookup_context_path(expr_key, None)
+                    expected = node.params["value"] if "value" in node.params else node.params.get("equals", True)
+                    if op == "not_equals":
+                        cond_ok = actual != expected
+                    elif op == "truthy":
+                        cond_ok = bool(actual)
+                    elif op == "contains":
+                        cond_ok = (expected in actual) if isinstance(actual, (str, list, tuple, set, dict)) else False
+                    elif op in ("gt", "lt", "gte", "lte"):
+                        try:
+                            a_f, e_f = float(actual), float(expected)
+                            cond_ok = {"gt": a_f > e_f, "lt": a_f < e_f, "gte": a_f >= e_f, "lte": a_f <= e_f}[op]
+                        except (TypeError, ValueError):
+                            cond_ok = False
+                    else:
+                        cond_ok = actual == expected
                     with self._lock:
                         ns.status = "succeeded"
-                        ns.summary = f"Condition {expr_key}=={expected} -> {cond_ok}"
-                        ns.output = {"matched": cond_ok}
+                        ns.summary = f"Condition {expr_key} ({op} {expected}) actual={actual} -> {cond_ok}"
+                        ns.output = {"matched": cond_ok, "actual": actual}
                         ns.finished_at = time.time()
                     next_id = node.on_success if cond_ok else node.on_failure
                 elif node.kind == "loop":
@@ -525,6 +827,10 @@ class HybridTaskGraphEngine:
                         log_fn=self._log,
                         persist_profile_fn=self._persist_profile_fn,
                         vision_config_store=self.vision_config_store,
+                        skill_config_store=self.skill_config_store,
+                        sorting_config_store=self.sorting_config_store,
+                        eskf_session=self.eskf_session,
+                        handover_release_event=self.handover_release_event,
                         prepared_gravity_plan=prepared_gravity,
                         calibration_ready=(
                             len(self._graph.nodes) == 2 and node is self._graph.nodes[0]
@@ -563,7 +869,7 @@ class HybridTaskGraphEngine:
                                     [{"name": "safety", "value": res.data["safety"]},
                                      {"name": "visit", "value": res.data.get("visit")}]
                                     if "safety" in res.data else []),
-                                actions=(["cancel"] if node.plugin == "calibration.auto_gravity_friction"
+                                actions=(["cancel"] if node.plugin in ("calibration.auto_gravity_friction", "calibration.dynamic_sdp_sysid")
                                          else ["replan", "retry", "cancel"]),
                             )
                     self._log(
@@ -574,6 +880,8 @@ class HybridTaskGraphEngine:
                     if res.ok:
                         next_id = node.on_success or node.next
                     else:
+                        if any(n.plugin == "calibration.dynamic_sdp_sysid" for n in self._graph.nodes):
+                            self.bridge.dynamic_preflight = None
                         if gravity_nodes:
                             self._invalidate_gravity_on_fault(gravity_epoch)
                         if node.on_failure and res.error not in ("safety_aborted", "estop_or_m6_latched"):
@@ -597,6 +905,12 @@ class HybridTaskGraphEngine:
                     self._status = "cancelled"
                 elif self._status not in ("failed", "cancelled"):
                     self._status = "succeeded"
+                session = getattr(self.bridge, "dynamic_preflight", None)
+                if session and any(n.plugin == "calibration.dynamic_sdp_sysid" for n in self._graph.nodes):
+                    if self._status != "succeeded":
+                        self.bridge.dynamic_preflight = None
+                    elif session.pop("half_complete", False):
+                        session["passed"] = True
                 final_status = self._status
                 self._current_node_id = None
             self._log(
@@ -611,6 +925,8 @@ class HybridTaskGraphEngine:
                 log_hub_event("task_graph", "gravity_invalidation_failed", level="ERROR",
                               summary=str(invalidation_error), exc=invalidation_error)
             with self._lock:
+                if any(n.plugin == "calibration.dynamic_sdp_sysid" for n in self._graph.nodes):
+                    self.bridge.dynamic_preflight = None
                 self._status = "failed"
                 if self._current_node_id and self._current_node_id in self._node_states:
                     self._node_states[self._current_node_id].status = "failed"

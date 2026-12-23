@@ -33,6 +33,14 @@ export const UsbCameraAssignCard: React.FC<UsbCameraAssignCardProps> = ({
   const [assignments, setAssignments] = useState<Record<SlotKey, CameraSlotAssignment> | null>(null);
   const [recommended, setRecommended] = useState<Record<SlotKey, string> | null>(null);
   const [awaitingManualSlots, setAwaitingManualSlots] = useState<Array<"front" | "side">>([]);
+  const [offlineConfigured, setOfflineConfigured] = useState<Array<{
+    cam_id: string;
+    mount_slot: string;
+    product_name: string;
+    expected_serial: string;
+    last_usb_port?: string;
+    advice: string;
+  }>>([]);
   const [selection, setSelection] = useState<Record<SlotKey, string>>({
     wrist: "mock",
     front: "none",
@@ -51,6 +59,7 @@ export const UsbCameraAssignCard: React.FC<UsbCameraAssignCardProps> = ({
     setAssignments(res.assignments);
     setRecommended(res.recommended);
     setAwaitingManualSlots(res.awaiting_manual_slots ?? []);
+    setOfflineConfigured(res.offline_configured_cameras ?? []);
     setSelection({
       wrist: res.assignments.wrist?.hardware_id || "mock",
       front: res.assignments.front?.hardware_id || "none",
@@ -110,6 +119,7 @@ export const UsbCameraAssignCard: React.FC<UsbCameraAssignCardProps> = ({
       setDetected(res.detected);
       setAssignments(res.assignments);
       setAwaitingManualSlots(res.awaiting_manual_slots ?? []);
+      setOfflineConfigured((res as { offline_configured_cameras?: typeof offlineConfigured }).offline_configured_cameras ?? []);
       const boundSummary = (["wrist", "front", "side"] as SlotKey[])
         .map((k) => {
           const a = res.assignments[k];
@@ -282,6 +292,23 @@ export const UsbCameraAssignCard: React.FC<UsbCameraAssignCardProps> = ({
         </>
       ) : (
         <>
+          {offlineConfigured.length > 0 && (
+            <div className="rb-fault-banner is-warn" style={{ marginBottom: 0 }}>
+              <div className="rb-stack" style={{ gap: 4 }}>
+                {offlineConfigured.map((oc) => (
+                  <div key={oc.cam_id} className="rb-fault-row">
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>
+                      <strong>{oc.cam_id}</strong>（{oc.mount_slot} · {oc.product_name} · SN:{" "}
+                      <span className="rb-mono">{oc.expected_serial}</span>
+                      {oc.last_usb_port ? ` · 原端口 ${oc.last_usb_port}` : ""}）当前离线：{oc.advice}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {awaitingManualSlots.length > 0 && (
             <div className="rb-fault-banner is-warn" style={{ marginBottom: 0 }}>
               <div className="rb-fault-row">

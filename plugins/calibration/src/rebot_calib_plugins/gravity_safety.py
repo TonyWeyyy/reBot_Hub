@@ -48,6 +48,16 @@ def plan_leg(wall, checker, start, end, speed, *, allow_via=True, allow_start_at
     def check(x, y, cap, min_pred=None):
         if not calibration_segment_safe(checker, x, y):
             return False
+        if (
+            allow_via
+            and not allow_start_at_limit
+            and getattr(checker, "safety_cfg", None) is not None
+            and hasattr(checker, "dyn")
+        ):
+            from .two_stage_sysid import _clear_of_singularity, _segment_clear_of_singularity
+            if _clear_of_singularity(checker, x, factor=1.15) and _clear_of_singularity(checker, y, factor=1.15):
+                if not _segment_clear_of_singularity(checker, x, y, steps=10, factor=1.15):
+                    return False
         res = wall.preview_calibration_segment(x, y, cap)
         if not res.get("ok"):
             return False

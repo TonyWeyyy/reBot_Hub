@@ -440,6 +440,13 @@ def build_static_safe_tour(
         if not (checker.segment_safe(pre_p, q, steps=4) and checker.segment_safe(q, pre_m, steps=4)
                 and checker.segment_safe(q_center, pre_p, steps=12)):
             return None, None
+        if checker.safety_cfg is not None:
+            if not (
+                _clear_of_singularity(checker, pre_p, factor=1.15)
+                and _clear_of_singularity(checker, pre_m, factor=1.15)
+                and _segment_clear_of_singularity(checker, q_center, pre_p, factor=1.15)
+            ):
+                return None, None
         return [round(float(v), 5) for v in pre_p], [round(float(v), 5) for v in pre_m]
 
     pool_q: list[np.ndarray] = []
@@ -449,7 +456,11 @@ def build_static_safe_tour(
         qc = np.round(np.asarray(q_raw, dtype=np.float64).reshape(6), 3)
         if checker.violation(qc, extra_safety=extra_safety) is not None:
             return False
+        if checker.safety_cfg is not None and not _clear_of_singularity(checker, qc, factor=1.15):
+            return False
         if not checker.segment_safe(q_center, qc, steps=14, extra_safety=extra_safety):
+            return False
+        if checker.safety_cfg is not None and not _segment_clear_of_singularity(checker, q_center, qc, factor=1.15):
             return False
         if any(np.allclose(qc, ex, atol=2e-2) for ex in pool_q):
             return False
@@ -525,7 +536,9 @@ def build_static_safe_tour(
         picked = None
         for ci in cands:
             entry = pool_pre[ci][0] if bidirectional else pq[ci]
-            if checker.segment_safe(cur, entry, steps=16):
+            if checker.segment_safe(cur, entry, steps=16) and (
+                checker.safety_cfg is None or _segment_clear_of_singularity(checker, cur, entry, factor=1.15)
+            ):
                 picked = ci
                 break
         if picked is None:
@@ -651,17 +664,53 @@ def _synthesize_split_trajectory(
     q_home: np.ndarray,
     seed: int,
     n_harm: int = 5,
+    stop_margin: float = 0.0,
+    commissioning: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     rng = np.random.default_rng(seed)
     lo, hi = checker.q_lo, checker.q_hi
     segments: list[dict[str, Any]] = []
     cur_t = 0.0
+    trans_vel = min(0.65, max(0.15, float(max_vel)))
+    trans_acc = min(2.0, max(0.4, float(max_acc)))
+
+    def trackable(a, va, b, vb):
+        if commissioning:
+            # Budget tracking error and encoder noise before entering the RT soft brake zone.
+            cfg = checker.safety_cfg
+            twist = checker.dyn.fk_and_jacobian(a)[2] @ va
+            if (np.linalg.norm(twist[:3]) > .90 * cfg.max_tcp_vel_m_s
+                    or np.linalg.norm(twist[3:]) > .90 * cfg.max_tcp_ang_vel_rad_s):
+                return False
+            va = np.abs(va) + .12
+            b = a + np.sign(b - a + 1.e-15) * (np.abs(b - a) + .020)
+        return checker.wall.predict(a, va, b, vb, .005)[2] > stop_margin
 
     def _add_trans(qa: np.ndarray, qb: np.ndarray, dur: float) -> None:
         nonlocal cur_t
         q_delta = float(np.abs(qb - qa).max())
-        dur_req = max(float(dur), 1.875 * q_delta / max(0.65, 1e-3), float(np.sqrt(5.7735 * q_delta / max(2.0, 1e-3))))
+        dur_req = max(
+            float(dur),
+            1.875 * q_delta / max(trans_vel, 1e-3),
+            float(np.sqrt(5.7735 * q_delta / max(trans_acc, 1e-3))),
+        )
         dur_q = max(sample_dt, np.ceil(dur_req / sample_dt) * sample_dt)
+        for _ in range(10):
+            t_chk = np.arange(0.0, dur_q + 0.5 * sample_dt, sample_dt)
+            q_prev_t = qa
+            qd_prev_t = np.zeros(6, dtype=np.float64)
+            safe_t = True
+            for tt in t_chk[1:]:
+                qt, qdt, _ = _eval_quintic_transition(float(tt), qa, qb, dur_q)
+                if not trackable(q_prev_t, qd_prev_t, qt, qdt):
+                    safe_t = False
+                    break
+                q_prev_t, qd_prev_t = qt, qdt
+            if safe_t:
+                break
+            dur_q = np.ceil((dur_q * 1.35) / sample_dt) * sample_dt
+        if not safe_t:
+            raise ValueError("动态过渡段制动距离不足")
         segments.append({"kind": "transition", "t0": cur_t, "t1": cur_t + dur_q, "qa": qa.copy(), "qb": qb.copy(), "dur": dur_q})
         cur_t += dur_q
 
@@ -678,11 +727,18 @@ def _synthesize_split_trajectory(
             cur_amp = amp_init * (0.72 ** (attempt // 5))
             A, B, shift, w = _fourier_segment_coeffs(center, cur_amp, period_s, n_harm, max_vel, max_acc, rng)
             safe = True
+            q_prev_f = center
+            qd_prev_f = np.zeros(6, dtype=np.float64)
             for ts in t_eval:
-                qt, _, _ = _eval_fourier_point(float(ts), center, A, B, shift, w)
-                if checker.violation(qt, extra_safety=True) is not None:
+                qt, qdt, _ = _eval_fourier_point(float(ts), center, A, B, shift, w)
+                if (
+                    checker.violation(qt, extra_safety=True) is not None
+                    or (commissioning and not _clear_of_singularity(checker, qt))
+                    or not trackable(q_prev_f, qd_prev_f, qt, qdt)
+                ):
                     safe = False
                     break
+                q_prev_f, qd_prev_f = qt, qdt
             if safe:
                 accepted = (A, B, shift, w)
                 break
@@ -713,10 +769,31 @@ def _synthesize_split_trajectory(
     return {"time": t_grid, "q": q_arr, "qd": qd_arr, "qdd": qdd_arr, "duration_s": float(cur_t)}, segments
 
 
+def _clear_of_singularity(checker, q, *, factor: float = 1.05):
+    from rebot_rt_daemon.safety_shield import compute_manipulability
+    jac = checker.dyn.fk_and_jacobian(q)[2]
+    return compute_manipulability(jac) > checker.safety_cfg.manipulability_threshold * float(factor)
+
+
+def _segment_clear_of_singularity(checker, q0, q1, *, steps: int = 12, factor: float = 1.15) -> bool:
+    if checker.safety_cfg is None:
+        return True
+    a = np.asarray(q0, dtype=np.float64).reshape(6)
+    b = np.asarray(q1, dtype=np.float64).reshape(6)
+    for k in range(steps + 1):
+        u = k / float(max(1, steps))
+        s = u * u * (3.0 - 2.0 * u)
+        if not _clear_of_singularity(checker, (1.0 - s) * a + s * b, factor=factor):
+            return False
+    return True
+
+
 def generate_fourier_excitation_trajectories(
     dyn: Any,
     *,
     wall_margin_m: float = 0.0,
+    wall_delay_s: float | None = None,
+    wall_decel_rad_s2: float | None = None,
     mjcf_path: str | Path | None = None,
     safety_cfg: Any | None = None,
     q_home: np.ndarray | None = None,
@@ -728,12 +805,22 @@ def generate_fourier_excitation_trajectories(
     amp_scale: float = 0.85,
     seg_period_s: float = 7.0,
     seed: int = 42,
+    commissioning: bool = False,
 ) -> dict[str, Any]:
     """Generate C2-continuous multi-segment Fourier train/val excitation trajectories with collision preflight."""
     checker = MuJoCoSelfCollisionChecker(dyn, mjcf_path, safety_cfg=safety_cfg)
+    if wall_delay_s is not None and np.isfinite(wall_delay_s) and wall_delay_s > 0.0:
+        checker.wall.delay = max(checker.wall.delay, float(wall_delay_s))
+    if wall_decel_rad_s2 is not None and np.isfinite(wall_decel_rad_s2) and wall_decel_rad_s2 > 0.0:
+        checker.wall.decel = min(checker.wall.decel, float(wall_decel_rad_s2))
     # Reserve buffer beyond the L0 35 mm soft-brake zone so calibration waypoints do not stall.
     base_margin = max(checker.wall.margin, wall_margin_m)
     checker.wall.margin = base_margin + 0.045 if base_margin > 0.0 else 0.045
+    stop_margin = base_margin + (.050 if commissioning else .025)
+    if commissioning:
+        cushion = safety_cfg.shield_joint_margin_rad + safety_cfg.joint_limit_cushion_rad + .015
+        checker.q_lo = np.maximum(checker.q_lo, dyn.q_min + cushion)
+        checker.q_hi = np.minimum(checker.q_hi, dyn.q_max - cushion)
     lo, hi = checker.q_lo, checker.q_hi
     q0 = np.clip(
         np.array([0.0, 0.58, 0.68, 0.15, 0.0, 0.0], dtype=np.float64) if q_home is None else np.asarray(q_home, dtype=np.float64),
@@ -745,7 +832,14 @@ def generate_fourier_excitation_trajectories(
     pool: list[tuple[np.ndarray, np.ndarray]] = []
     jw = np.array([1.0, 1.8, 1.8, 1.5, 1.0, 1.0], dtype=np.float64)
     cands = [q0] + list(_lhs_samples(600, lo + 0.04 * span, hi - 0.04 * span, rng))
+    if commissioning:
+        checker.safety_cfg = safety_cfg
+        if not _clear_of_singularity(checker, q0):
+            raise ValueError("动态辨识 HOME 过于接近奇异位形，请重新选择安全 HOME")
     for qc in cands:
+        if commissioning and (not _clear_of_singularity(checker, qc)
+                              or checker.wall.clearances(qc).min() < base_margin + .115):
+            continue
         # Leave excitation headroom around every proposed centre.
         if (checker.violation(qc) is None and checker.wall.clearances(qc).min() > .095
                 and all(checker.violation(qc + delta) is None for delta in
@@ -757,6 +851,14 @@ def generate_fourier_excitation_trajectories(
                 break
     if len(pool) < 2 or checker.violation(q0):
         raise ValueError("动态辨识起点或候选姿态不安全")
+
+    def connected(a, b):
+        if commissioning:
+            for q in np.linspace(a, b, 33):
+                if (not _clear_of_singularity(checker, q)
+                        or checker.wall.clearances(q).min() < base_margin + .115):
+                    return False
+        return checker.segment_safe(a, b)
 
     # FPS selection of centers
     total_centers = max(2, int(n_train_segments) + int(n_val_segments))
@@ -771,7 +873,7 @@ def generate_fourier_excitation_trajectories(
             if idx in used:
                 continue
             d_min = min(float(np.linalg.norm(feat - sf)) for sf in sel_feats)
-            if d_min > best_d and checker.segment_safe(last_q, qc) and checker.segment_safe(qc, q0):
+            if d_min > best_d and connected(last_q, qc) and connected(qc, q0):
                 best_d = d_min
                 best_i = idx
         if best_i < 0:
@@ -796,6 +898,8 @@ def generate_fourier_excitation_trajectories(
         max_acc=max_acc,
         q_home=q0,
         seed=seed + 1,
+        stop_margin=stop_margin,
+        commissioning=commissioning,
     )
     val_traj, _ = _synthesize_split_trajectory(
         checker,
@@ -807,22 +911,37 @@ def generate_fourier_excitation_trajectories(
         max_acc=max_acc,
         q_home=q0,
         seed=seed + 2,
+        stop_margin=stop_margin,
+        commissioning=commissioning,
     )
 
     col_violations = 0
-    previous = q0
-    for q_row in np.vstack([train_traj["q"], val_traj["q"]]):
-        if checker.violation(q_row) is not None or not checker.wall.segment_safe(previous, q_row):
-            col_violations += 1
-        previous = q_row
+    stop_margin_violations = 0
+    min_stop_clearance_m = float("inf")
+    stop_check_threshold = base_margin + 0.015
+    for split_traj in (train_traj, val_traj):
+        previous = q0
+        prev_qd = np.zeros(6, dtype=np.float64)
+        for q_row, qd_row in zip(split_traj["q"], split_traj["qd"]):
+            if checker.violation(q_row) is not None or not checker.wall.segment_safe(previous, q_row):
+                col_violations += 1
+            _, _, pred_stop, _ = checker.wall.predict(previous, prev_qd, q_row, qd_row, 0.005)
+            if pred_stop < min_stop_clearance_m:
+                min_stop_clearance_m = pred_stop
+            if pred_stop <= stop_check_threshold:
+                stop_margin_violations += 1
+            previous = q_row
+            prev_qd = qd_row
     all_q = np.vstack([train_traj["q"], val_traj["q"]])
     all_qd = np.vstack([train_traj["qd"], val_traj["qd"]])
     all_qdd = np.vstack([train_traj["qdd"], val_traj["qdd"]])
     min_margin = float(np.min(np.minimum(all_q - lo[None, :], hi[None, :] - all_q)))
     report = {
-        "ok": col_violations == 0,
+        "ok": col_violations == 0 and stop_margin_violations == 0,
         "self_collision_checked": bool(checker.has_mujoco),
         "self_collision_violations": col_violations,
+        "stop_margin_violations": stop_margin_violations,
+        "min_stop_clearance_m": round(float(min_stop_clearance_m), 4) if np.isfinite(min_stop_clearance_m) else None,
         "train_duration_s": round(float(train_traj["duration_s"]), 2),
         "val_duration_s": round(float(val_traj["duration_s"]), 2),
         "train_steps": int(len(train_traj["time"])),
@@ -969,6 +1088,11 @@ def _eval_static_gravity_for_dyn(
 ) -> np.ndarray:
     if not static_gravity:
         return np.zeros(6, dtype=np.float64)
+    eval_fn = static_gravity.get("eval_fn")
+    if callable(eval_fn):
+        tg = np.asarray(eval_fn(q), dtype=np.float64).reshape(6).copy()
+        tg[0] = 0.0
+        return tg
     zeros = np.zeros(6, dtype=np.float64)
     Yg_full = pin.computeJointTorqueRegressor(model, data, q, zeros, zeros)
     idx_g = np.asarray(static_gravity["idx_g"], dtype=int).reshape(-1)
@@ -1014,10 +1138,14 @@ def build_dynamic_regressor_matrix(
         if static_gravity is not None:
             Y_grav = pin.computeJointTorqueRegressor(model, data, qpos[k], zeros, zeros)
             W[row, :r_struct] = (Y_full - Y_grav)[:, base_cols]
-            idx_g = np.asarray(static_gravity["idx_g"], dtype=int).reshape(-1)
-            pi_g = np.asarray(static_gravity["pi_g"], dtype=np.float64).reshape(-1)
-            off = np.asarray(static_gravity.get("offset", np.zeros(6)), dtype=np.float64).reshape(6)
-            tg = Y_grav[:, GRAVITY_STATIC_COLS][:, idx_g] @ pi_g + off
+            eval_fn = static_gravity.get("eval_fn")
+            if callable(eval_fn):
+                tg = np.asarray(eval_fn(qpos[k]), dtype=np.float64).reshape(6).copy()
+            else:
+                idx_g = np.asarray(static_gravity["idx_g"], dtype=int).reshape(-1)
+                pi_g = np.asarray(static_gravity["pi_g"], dtype=np.float64).reshape(-1)
+                off = np.asarray(static_gravity.get("offset", np.zeros(6)), dtype=np.float64).reshape(6)
+                tg = Y_grav[:, GRAVITY_STATIC_COLS][:, idx_g] @ pi_g + off
             tg[0] = 0.0
             tau_static[k] = tg
         else:
@@ -1444,7 +1572,7 @@ def export_param_id_npz(
     d.mkdir(parents=True, exist_ok=True)
     exported: dict[str, str] = {}
 
-    if static_result is not None:
+    if static_result is not None and "idx_g" in static_result and "pi_g" in static_result:
         idx_g = np.asarray(static_result["idx_g"], dtype=np.int64).reshape(-1)
         pi_g = np.asarray(static_result["pi_g"], dtype=np.float64).reshape(-1)
         offset = np.asarray(static_result.get("offset", np.zeros(6)), dtype=np.float64).reshape(6)

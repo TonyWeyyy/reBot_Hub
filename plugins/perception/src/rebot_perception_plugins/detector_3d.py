@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 from rebot_contracts import (
     DetectedObject,
+    ExecutionMode,
     ObjectTrack6D,
     ObstacleBox,
     ObstacleField,
@@ -398,58 +399,246 @@ def update_obstacle_field(
     )
 
 
+def _fuse_multiview_objects(raw_groups: list[list[DetectedObject]], *, cluster_radius_m: float = 0.065) -> list[DetectedObject]:
+    """Cluster & deduplicate multi-viewpoint 3D detections in base_link using confidence-weighted fusion."""
+    clusters: list[list[DetectedObject]] = []
+    for group in raw_groups:
+        for obj in group:
+            p = np.asarray(obj.position_base_m, dtype=np.float64)
+            best_ci = -1
+            best_d = float("inf")
+            for ci, cl in enumerate(clusters):
+                c_pos = np.mean([np.asarray(x.position_base_m, dtype=np.float64) for x in cl], axis=0)
+                d = float(np.linalg.norm(p - c_pos))
+                if d > cluster_radius_m:
+                    continue
+                same_lbl = any(
+                    obj.label.lower() == x.label.lower() or obj.color_tag == x.color_tag
+                    for x in cl
+                )
+                eff_d = d if same_lbl else d + 0.025
+                if eff_d < best_d and eff_d <= cluster_radius_m:
+                    best_d = eff_d
+                    best_ci = ci
+            if best_ci >= 0:
+                clusters[best_ci].append(obj)
+            else:
+                clusters.append([obj])
+
+    fused: list[DetectedObject] = []
+    for idx, cl in enumerate(clusters, start=1):
+        ws = np.array([max(0.1, float(x.confidence)) for x in cl], dtype=np.float64)
+        ws /= ws.sum()
+        pos = np.sum([w * np.asarray(x.position_base_m, dtype=np.float64) for w, x in zip(ws, cl)], axis=0)
+        sx = max(float(x.size_3d_m[0]) for x in cl)
+        sy = max(float(x.size_3d_m[1]) for x in cl)
+        sz = max(float(x.size_3d_m[2]) for x in cl)
+        best_obj = max(cl, key=lambda x: float(x.confidence))
+        fused.append(
+            DetectedObject(
+                obj_id=idx,
+                label=best_obj.label,
+                color_tag=best_obj.color_tag,
+                confidence=round(min(1.0, float(best_obj.confidence) + 0.03 * (len(cl) - 1)), 3),
+                bbox_xyxy=best_obj.bbox_xyxy,
+                position_base_m=(round(float(pos[0]), 4), round(float(pos[1]), 4), round(float(pos[2]), 4)),
+                size_3d_m=(round(sx, 4), round(sy, 4), round(sz, 4)),
+                fragility_hint=best_obj.fragility_hint,
+                freshness_s=0.0,
+            )
+        )
+    return fused
+
+
+def panoramic_scan_and_fuse(
+    ctx: PluginExecutionContext,
+    params: dict[str, Any],
+) -> PluginResult:
+    """Visit multiple taught/preset viewpoints, fuse 3D detections in base_link & publish L0 ObstacleField."""
+    from rebot_core import SkillWorkspaceConfigStore
+
+    cam_id = str(params.get("cam_id", "wrist_rgbd"))
+    settle_s = float(np.clip(params.get("settle_s", 0.35), 0.0, 2.0))
+    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    if isinstance(params.get("viewpoints"), list) and params["viewpoints"]:
+        viewpoints = [v for v in params["viewpoints"] if isinstance(v, dict) and isinstance(v.get("q_rad"), list) and len(v["q_rad"]) == 6]
+    elif getattr(ctx, "skill_config_store", None) is not None:
+        viewpoints = ctx.skill_config_store.list_panoramic_viewpoints(enabled_only=True)
+    else:
+        viewpoints = SkillWorkspaceConfigStore().list_panoramic_viewpoints(enabled_only=True)
+
+    if not viewpoints:
+        return PluginResult(ok=False, summary="全景扫描视点为空，请先通过自由拖动添加至少 1 个视点或恢复默认预设。", error="no_viewpoints")
+
+    st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    shadow_q: list[list[float]] = []
+    if dry_run:
+        prev = np.asarray(st0.q_act_rad, dtype=np.float64)
+        for vp in viewpoints:
+            q_vp = np.asarray(vp["q_rad"], dtype=np.float64)
+            for k in range(1, 13):
+                u = k / 12.0
+                s = u * u * (3.0 - 2.0 * u)
+                shadow_q.append([round(float(v), 5) for v in ((1.0 - s) * prev + s * q_vp)])
+            prev = q_vp
+        ctx.belief.set_shadow_trajectory(shadow_q, [])
+        # Still run a single read-only scan + obstacle field build in dry-run so user sees 3D obstacles immediately
+        det = detect_scene_objects(ctx, {"cam_id": cam_id})
+        obs = update_obstacle_field(ctx, {"exclude_label": ""})
+        return PluginResult(
+            ok=True,
+            summary=(
+                f"全景桌面扫描影子预演完成（{len(viewpoints)} 个视点）· "
+                f"当前检出 {len(ctx.belief.detected_objects)} 个物体，生成 {obs.data.get('sphere_count', 0)} 个 3D 避障球体"
+            ),
+            data={
+                "dry_run": True,
+                "viewpoint_count": len(viewpoints),
+                "viewpoint_reports": [{"name": vp.get("name", ""), "detected": len(ctx.belief.detected_objects)} for vp in viewpoints],
+                "fused_count": len(ctx.belief.detected_objects),
+                "sphere_count": obs.data.get("sphere_count", 0),
+                "box_count": obs.data.get("box_count", 0),
+            },
+            shadow_trajectory=shadow_q,
+        )
+
+    from rebot_teleop_plugins.jog_controller import teleop_move_ready
+
+    raw_groups: list[list[DetectedObject]] = []
+    vp_reports: list[dict[str, Any]] = []
+    for idx, vp in enumerate(viewpoints, start=1):
+        if ctx.cancel_event.is_set():
+            return PluginResult(ok=False, summary="全景桌面扫描已被中止。", error="cancelled")
+        vp_name = str(vp.get("name") or f"视点{idx}")
+        ctx.log_fn("info", f"[全景扫描] 正在前往 {idx}/{len(viewpoints)}：{vp_name}")
+        mv = teleop_move_ready(
+            ctx,
+            {
+                "q_target_rad": list(vp["q_rad"]),
+                "max_speed_rad_s": float(params.get("max_speed_rad_s", 0.35)),
+                "settle_s": settle_s,
+            },
+        )
+        if not mv.ok:
+            return PluginResult(
+                ok=False,
+                summary=f"全景扫描前往「{vp_name}」失败：{mv.summary}",
+                error=mv.error or "viewpoint_move_failed",
+                data={"viewpoint_reports": vp_reports},
+            )
+        det = detect_scene_objects(ctx, {"cam_id": cam_id})
+        found = list(ctx.belief.detected_objects)
+        raw_groups.append(found)
+        vp_reports.append({"name": vp_name, "detected": len(found)})
+        ctx.log_fn("info", f"[全景扫描] {vp_name} 检出 {len(found)} 个物体")
+
+    fused = _fuse_multiview_objects(raw_groups, cluster_radius_m=float(params.get("cluster_radius_m", 0.065)))
+    ctx.belief.update_detections(fused)
+    trk = track_6d_eskf(ctx, {"alpha": 0.65, "beta": 0.15})
+    obs = update_obstacle_field(ctx, {"exclude_label": "", "box_ttl_s": float(params.get("box_ttl_s", 35.0))})
+
+    # Return gently to saved observation pose or first viewpoint
+    if bool(params.get("return_to_observe", True)):
+        teleop_move_ready(ctx, {"use_vision_obs_pose": True, "max_speed_rad_s": 0.35})
+
+    raw_total = sum(len(g) for g in raw_groups)
+    return PluginResult(
+        ok=True,
+        summary=(
+            f"全景桌面扫描完成：{len(viewpoints)} 视角共检出 {raw_total} 次 → 融合去重 {len(fused)} 个物体，"
+            f"已发布 {obs.data.get('sphere_count', 0)} 个 3D 避障球体 / {obs.data.get('box_count', 0)} 个盒体至 L0 CBF-QP。"
+        ),
+        data={
+            "viewpoint_count": len(viewpoints),
+            "raw_detection_total": raw_total,
+            "fused_count": len(fused),
+            "viewpoint_reports": vp_reports,
+            "objects": [o.model_dump(mode="json") for o in fused],
+            "tracks_count": len(trk.data.get("tracks", [])),
+            "sphere_count": obs.data.get("sphere_count", 0),
+            "box_count": obs.data.get("box_count", 0),
+        },
+    )
+
+
 def track_6d_eskf(
     ctx: PluginExecutionContext,
     params: dict[str, Any],
 ) -> PluginResult:
-    """Smooth 6D pose tracks via lightweight constant-velocity SE(3) alpha-beta filter."""
+    """Smooth 6D pose tracks via persistent 3D-associated constant-velocity SE(3) ESKF filter."""
+    from rebot_core import EskfCoreTracker
+
     alpha = float(params.get("alpha", 0.65))
-    beta = float(params.get("beta", 0.15))
-    prev_map = {t.obj_id: t for t in ctx.belief.tracks_6d}
-    now_ns = time.monotonic_ns()
-    tracks: list[ObjectTrack6D] = []
+    beta = float(params.get("beta", 0.18))
+    lead_s = float(params.get("lead_s", 0.25))
+    tracker = getattr(ctx.belief, "_eskf_core_tracker", None)
+    if tracker is None:
+        tracker = EskfCoreTracker()
+        setattr(ctx.belief, "_eskf_core_tracker", tracker)
 
-    for obj in ctx.belief.detected_objects:
-        pos = np.asarray(obj.position_base_m, dtype=np.float64)
-        prev = prev_map.get(obj.obj_id)
-        if prev is None:
-            tracks.append(
-                ObjectTrack6D(
-                    obj_id=obj.obj_id,
-                    label=obj.label,
-                    position_m=obj.position_base_m,
-                    confidence=obj.confidence,
-                    monotonic_ns=now_ns,
-                )
-            )
-        else:
-            dt = max(0.02, min(1.0, (now_ns - prev.monotonic_ns) * 1e-9))
-            prev_p = np.asarray(prev.position_m, dtype=np.float64)
-            prev_v = np.asarray(prev.linear_vel_m_s, dtype=np.float64)
-            pred_p = prev_p + prev_v * dt
-            resid = pos - pred_p
-            new_p = pred_p + alpha * resid
-            new_v = prev_v + (beta / dt) * resid
-            speed = float(np.linalg.norm(new_v))
-            if speed > 1.0:
-                new_v *= 1.0 / speed
-            tracks.append(
-                ObjectTrack6D(
-                    obj_id=obj.obj_id,
-                    label=obj.label,
-                    position_m=(round(float(new_p[0]), 4), round(float(new_p[1]), 4), round(float(new_p[2]), 4)),
-                    linear_vel_m_s=(round(float(new_v[0]), 4), round(float(new_v[1]), 4), round(float(new_v[2]), 4)),
-                    confidence=round(min(1.0, 0.5 * prev.confidence + 0.5 * obj.confidence), 3),
-                    monotonic_ns=now_ns,
-                )
-            )
-
-    ctx.belief.update_tracks(tracks)
+    model_tracks, rich_tracks = tracker.update(
+        list(ctx.belief.detected_objects),
+        alpha=alpha,
+        beta=beta,
+        lead_s=lead_s,
+    )
+    ctx.belief.update_tracks(model_tracks)
     return PluginResult(
         ok=True,
-        summary=f"Updated {len(tracks)} 6D SE(3) object tracks",
-        data={"tracks": [t.model_dump(mode="json") for t in tracks]},
+        summary=f"已更新 {len(model_tracks)} 个 6D ESKF 持续追踪目标（3D 邻近匹配 + 速度预测）",
+        data={
+            "tracks": [t.model_dump(mode="json") for t in model_tracks],
+            "rich_tracks": rich_tracks,
+        },
     )
+
+
+def eskf_session_control(
+    ctx: PluginExecutionContext,
+    params: dict[str, Any],
+) -> PluginResult:
+    """Start, stop, configure, or step a continuous 6D ESKF tracking session (read-only, never moves arm)."""
+    action = str(params.get("action") or "start").strip().lower()
+    session = getattr(ctx, "eskf_session", None)
+    cfg_patch = {
+        k: params[k]
+        for k in ("cam_id", "target_query", "alpha", "beta", "lead_s", "hz", "preplan_grasp")
+        if k in params and params[k] is not None
+    }
+    if session is not None:
+        if action == "stop":
+            st = session.stop()
+            return PluginResult(ok=True, summary="已停止动态目标 6D ESKF 持续追踪会话。", data=st)
+        if action == "config":
+            st = session.configure(cfg_patch)
+            return PluginResult(ok=True, summary="已更新 6D ESKF 追踪参数。", data=st)
+        if action == "status":
+            st = session.status_dict()
+            return PluginResult(ok=True, summary=f"ESKF 状态：{'运行中' if st.get('active') else '已停止'}，追踪 {len(st.get('tracks', []))} 个目标", data=st)
+        st = session.start(cfg_patch)
+        # Perform one immediate synchronous tick so callers get instant feedback
+        st = session.step_once()
+        return PluginResult(
+            ok=True,
+            summary=f"已开启 6D ESKF 实时追踪会话（目标={st.get('target_query') or '自动锁定'}, 当前追踪 {len(st.get('tracks', []))} 个目标）",
+            data=st,
+        )
+
+    # Standalone fallback when invoked without gateway session (multi-frame burst)
+    burst = max(1, min(10, int(params.get("burst_frames", 3))))
+    cam_id = str(params.get("cam_id", "wrist_rgbd"))
+    query = str(params.get("target_query") or params.get("query") or "").strip()
+    last_trk: PluginResult | None = None
+    for i in range(burst):
+        det_p: dict[str, Any] = {"cam_id": cam_id}
+        if query:
+            det_p["query"] = query
+        detect_scene_objects(ctx, det_p)
+        last_trk = track_6d_eskf(ctx, params)
+        if i + 1 < burst:
+            time.sleep(0.05)
+    assert last_trk is not None
+    return last_trk
 
 
 def register_plugins(registry: PluginRegistry) -> list[str]:
@@ -471,6 +660,21 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
         ),
         (
             PluginManifest(
+                id="perception.panoramic_scan_fuse",
+                version="0.1.0",
+                domain="perception",
+                archetype=PluginArchetype.SYNC_TOOL,
+                description="Sweep multiple taught/preset viewpoints, fuse & deduplicate 3D detections in base_link, and publish unified CBF-QP ObstacleField.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["cam_id", "viewpoints", "settle_s", "cluster_radius_m", "box_ttl_s", "return_to_observe", "max_speed_rad_s"],
+                outputs=["fused_count", "viewpoint_reports", "sphere_count", "box_count", "objects"],
+                risk_tier=RiskTier.L2_REAL_MOTION,
+                requires_lease=True,
+            ),
+            panoramic_scan_and_fuse,
+        ),
+        (
+            PluginManifest(
                 id="perception.update_obstacles",
                 version="0.1.0",
                 domain="perception",
@@ -486,16 +690,30 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
         (
             PluginManifest(
                 id="perception.track_6d_eskf",
-                version="0.1.0",
+                version="0.2.0",
                 domain="perception",
                 archetype=PluginArchetype.STREAMING_NODE,
-                description="Track 6D object poses and velocities with constant-velocity SE(3) filtering.",
+                description="Track 6D object poses and velocities with 3D-associated constant-velocity SE(3) ESKF filtering.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
-                inputs=["alpha", "beta"],
-                outputs=["tracks"],
+                inputs=["alpha", "beta", "lead_s"],
+                outputs=["tracks", "rich_tracks"],
                 risk_tier=RiskTier.L0_READONLY,
             ),
             track_6d_eskf,
+        ),
+        (
+            PluginManifest(
+                id="perception.eskf_session_control",
+                version="0.1.0",
+                domain="perception",
+                archetype=PluginArchetype.STREAMING_NODE,
+                description="Start, stop, configure, or step a continuous 6D ESKF tracking session with live velocity & lead-pose prediction.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["action", "cam_id", "target_query", "alpha", "beta", "lead_s", "hz", "preplan_grasp"],
+                outputs=["active", "tracks", "locked_track"],
+                risk_tier=RiskTier.L0_READONLY,
+            ),
+            eskf_session_control,
         ),
     ]
     ids: list[str] = []

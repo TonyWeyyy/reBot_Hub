@@ -51,42 +51,42 @@ robots:
     motor_id: 1
     model: rs-06
     kp: 72.0
-    kd: 3.6
+    kd: 4.787
     torque_soft_nm: 18.0
     torque_hard_nm: 36.0
   - name: joint2
     motor_id: 2
     model: rs-06
     kp: 216.0
-    kd: 12.0
+    kd: 9.323
     torque_soft_nm: 28.0
     torque_hard_nm: 36.0
   - name: joint3
     motor_id: 3
     model: rs-06
     kp: 216.0
-    kd: 12.0
+    kd: 12.275
     torque_soft_nm: 28.0
     torque_hard_nm: 36.0
   - name: joint4
     motor_id: 4
     model: rs-00
     kp: 50.0
-    kd: 5.0
+    kd: 3.297
     torque_soft_nm: 10.0
     torque_hard_nm: 14.0
   - name: joint5
     motor_id: 5
     model: rs-00
     kp: 50.0
-    kd: 4.0
+    kd: 2.196
     torque_soft_nm: 10.0
     torque_hard_nm: 14.0
   - name: joint6
     motor_id: 6
     model: rs-00
     kp: 50.0
-    kd: 4.0
+    kd: 1.852
     torque_soft_nm: 10.0
     torque_hard_nm: 14.0
   - name: gripper
@@ -119,16 +119,16 @@ robots:
     gravity_ff_scale:
     - 0.0
     - 1.0
-    - 1.0007
-    - 1.0632
-    - 1.0224
+    - 0.9944
+    - 1.018
+    - 1.0282
     - 0.0
     gravity_ff_bias_nm:
     - 0.0
-    - -0.164
     - 0.0
     - 0.0
-    - 0.0308
+    - 0.0279
+    - 0.0513
     - 0.0
     gravity_ff_max_nm:
     - 0.0
@@ -150,36 +150,36 @@ robots:
     gravity_static_delta:
     - 0.0
     - 0.0
-    - -0.0
+    - 0.0
     - -0.0
     - 0.0
-    - -0.019638
-    - 0.054096
+    - -0.02049
+    - 0.057774
+    - 0.0
+    - 0.004836
+    - 0.054837
+    - -0.007794
     - -0.0
-    - 0.004635
-    - 0.031574
-    - -0.00685
+    - 0.017905
+    - 0.020985
+    - -0.005119
     - 0.0
-    - 0.012332
-    - 0.009062
-    - -0.003791
-    - 0.0
-    - 0.013302
-    - -0.003475
-    - -0.000325
-    - -0.003791
-    - 0.012993
-    - 0.001496
-    - 0.000485
-    - -0.003475
-    - 0.012561
-    - 0.001496
-    - 0.003475
-    - 0.000485
-    - 0.012561
-    - 0.001496
-    - -0.003475
-    - -0.000485
+    - 0.019977
+    - -0.004384
+    - 0.004931
+    - -0.005119
+    - 0.019571
+    - -0.002368
+    - 0.000515
+    - -0.004384
+    - 0.019026
+    - -0.002368
+    - 0.004384
+    - 0.000515
+    - 0.019026
+    - -0.002368
+    - -0.004384
+    - -0.000515
     gravity_static_delta_hash: 6ef3290d0bf0
     gravity_model_mode: legacy
     gravity_static_base_cols: []
@@ -192,25 +192,85 @@ robots:
     - 0.0
     - 0.0
     gravity_static_base_hash: ''
-    dynamics_identified_enable: false
-    dynamics_pi_phys: []
-    dynamics_pi_phys_hash: ''
+    dynamics_identified_enable: true
+    dynamics_pi_phys:
+    - 0.4655223
+    - 7.8e-06
+    - 1.2e-06
+    - 0.0154279
+    - 0.0007163
+    - -0.0
+    - 0.0007163
+    - -3.0e-07
+    - -0.0
+    - 0.0002
+    - 1.8079375
+    - -0.2100894
+    - 0.0191496
+    - 0.0464523
+    - 0.0438506
+    - -0.0343832
+    - 0.0593799
+    - -0.0004396
+    - -0.007063
+    - 0.0985476
+    - 3.3438011
+    - 0.0736625
+    - -0.2565449
+    - 0.0664273
+    - 0.021203
+    - 0.0056517
+    - 0.0031425
+    - -0.0014634
+    - 0.0050966
+    - 0.0215062
+    - 0.1427823
+    - 0.0152256
+    - -0.0032512
+    - -0.020206
+    - 0.0031356
+    - 0.0003469
+    - 0.0046862
+    - 0.0021562
+    - -0.0004604
+    - 0.0018988
+    - 1.2824707
+    - 0.0468675
+    - 0.0388054
+    - 0.0669441
+    - 0.004869
+    - -0.0014182
+    - 0.0054076
+    - -0.0024466
+    - -0.0020258
+    - 0.0030872
+    - 0.923035
+    - 0.0113752
+    - -0.0180026
+    - -0.0026815
+    - 0.0005589
+    - 0.0002219
+    - 0.000348
+    - 3.3e-05
+    - -5.23e-05
+    - 0.0006914
+    dynamics_pi_phys_hash: 6ef3290d0bf0
     dynamics_coulomb_nm:
-    - 0.0
-    - 0.0
-    - 0.0
-    - 0.0
-    - 0.0
-    - 0.0
+    - 0.2564
+    - 0.2445
+    - 0.3887
+    - 0.1893
+    - 0.1647
+    - 0.1353
     dynamics_viscous_nms_rad:
     - 0.0
-    - 0.0
+    - 0.133
     - 0.0
     - 0.0
     - 0.0
     - 0.0
     dynamics_coulomb_v0_rad_s: 0.05
-    free_teach_fric_assist_scale: 0.0
+    free_teach_fric_assist_scale: 0.2
     free_teach_fric_v0_rad_s: 0.1
     traj_dyn_ff_enable: false
     traj_dyn_ff_scale: 0.85
@@ -221,19 +281,19 @@ robots:
     gain_sched_r_min_m: 0.18
     gain_sched_r_max_m: 0.36
     gain_sched_kd_near:
-    - 4.6
-    - 13.5
-    - 14.0
-    - 5.0
-    - 4.0
-    - 4.0
+    - 4.764
+    - 9.936
+    - 12.8
+    - 3.776
+    - 2.508
+    - 1.202
     gain_sched_kd_far:
-    - 6.4
-    - 14.5
-    - 15.0
-    - 5.0
-    - 4.0
-    - 4.0
+    - 4.917
+    - 9.936
+    - 12.8
+    - 3.776
+    - 2.508
+    - 1.237
     gain_sched_slew_per_s: 10.0
     supervisor_enable: true
     track_err_limit_deg: 12.0
@@ -269,8 +329,8 @@ robots:
   end_effector:
     type: parallel_gripper_tactile
     joint_name: joint7
-    open_deg: 287.65
-    closed_deg: 0.22
+    open_deg: 273.7
+    closed_deg: 0.0
     tactile_sensor: sen0705_dual_4x8
     tactile_port: /dev/tactile_left
     tactile_left_port: /dev/tactile_left
@@ -283,15 +343,43 @@ robots:
     tactile_right_flip_length: false
     tactile_right_flip_width: false
   active_mit_preset: precision_grasp
-  mit_presets: {}
+  mit_presets:
+    precision_grasp:
+      style: precision_grasp
+      kp:
+      - 72.0
+      - 216.0
+      - 216.0
+      - 50.0
+      - 50.0
+      - 50.0
+      kd_near:
+      - 4.764
+      - 9.936
+      - 12.8
+      - 3.776
+      - 2.508
+      - 1.202
+      kd_far:
+      - 4.917
+      - 9.936
+      - 12.8
+      - 3.776
+      - 2.508
+      - 1.237
+      created_at_utc: '2026-12-22T11:57:32Z'
+      metrics:
+        max_overshoot_pct: 4.45
+        min_zeta: 0.783
+        max_steady_err_deg: 0.174
   calibration_status:
     gravity_stale: false
-    gravity_verified_digest: a793b4e654bea9b7f7a7ec336b6a439dfdabf44eb0fa35defa6b5af8d6eb1cb4
+    gravity_verified_digest: feb0eabd13d059a0a144f8b9f4dbf03829351b9c4dbe3162daf29ebfba26a99e
     handeye_stale: false
     tactile_stale: false
-    mit_gains_stale: true
-    gripper_stale: true
-    last_updated_utc: '2026-12-20T15:19:03Z'
+    mit_gains_stale: false
+    gripper_stale: false
+    last_updated_utc: '2026-12-22T15:40:20Z'
 cameras:
 - cam_id: wrist_rgbd
   mount_slot: wrist

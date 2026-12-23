@@ -80,6 +80,9 @@ class RealB601RSBackend(ArmBackend):
         self._last_gripper_vel = 0.0
         self._last_gripper_tau = 0.0
         self._last_status_codes = [0] * 7
+        self._trusted_positions = None
+        self._trusted_time = 0.
+        self._jump_ids: set[int] = set()
         self.can_ifindex: int | None = None
         self._last_complete_poll = 0.0
         self._poll_stop = threading.Event()
@@ -89,7 +92,6 @@ class RealB601RSBackend(ArmBackend):
         self._last_reply_time: float | None = None
         self._last_reply_mono: float | None = None
         self._passive = self._snapshot(False, {})
-        self._last_fallback_poll_mono = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -131,12 +133,23 @@ class RealB601RSBackend(ArmBackend):
     def last_reply_mono(self) -> float | None:
         return self._last_reply_mono
 
-    def _snapshot(self, valid, faults):
+    def _effective_stale_cap_s(self) -> float:
+        base = float(self.cfg.mit_v15.feedback_max_age_s)
+        if self.right_wall is not None and getattr(self.right_wall, "accepted", False):
+            delay = float(getattr(self.right_wall, "delay", 0.0) or 0.0)
+            if delay > 0.0:
+                base = min(base, delay * 0.70)
+        return float(min(0.040, max(0.020, base)))
+
+    def _snapshot(self, valid, faults, extra=None):
+        payload = {"hardware_faults": faults, "status_codes": list(self._last_status_codes)}
+        if extra:
+            payload.update(extra)
         return BackendFeedback(
             q_act=self._last_q.copy(), dq_act=self._last_dq.copy(), tau_act=self._last_tau.copy(),
             t_mos_c=self._last_t_mos.copy(), gripper_deg=float(self._last_gripper_deg),
             gripper_vel_rad_s=float(self._last_gripper_vel), gripper_torque_nm=float(self._last_gripper_tau),
-            can_ok=valid, extra={"hardware_faults": faults, "status_codes": list(self._last_status_codes)},
+            can_ok=valid, extra=payload,
         )
 
     def _invalidate(self):
@@ -270,6 +283,7 @@ class RealB601RSBackend(ArmBackend):
                 raise RuntimeError("No RobStride motors registered on CAN bus")
             if not self.can_feedback_fresh:
                 raise RuntimeError("没有完整的七轴反馈，请检查供电、急停及 CAN 连接")
+            passive = self._passive
             self._invalidate()
             enabled_so_far: list = []
             try:
@@ -306,6 +320,14 @@ class RealB601RSBackend(ArmBackend):
 
                 if len(self._motors) != 7 or not np.isfinite(g_pos):
                     raise RuntimeError("缺少完整的七轴位置反馈")
+                measured = np.r_[self._last_q, np.deg2rad(self._last_gripper_deg)]
+                if self._jump_ids:
+                    reference = np.r_[passive.q_act, np.deg2rad(passive.gripper_deg)]
+                    if not passive.can_ok or not np.all(np.abs(measured - reference) <= .005):
+                        raise RuntimeError("跳变后七轴位置复读不一致，已中止使能，请核实现场姿态")
+                self._trusted_positions = measured
+                self._trusted_time = time.monotonic()
+                self._jump_ids.clear()
                 self._watch = FeedbackWatch(self.cfg)
                 # 3. Enable motors sequentially with guaranteed rollback on partial failure
                 for m in self._motors:
@@ -359,7 +381,8 @@ class RealB601RSBackend(ArmBackend):
         with self._io_lock:
             # Drop-proof guard: if elevated and not emergency forced, apply firm per-motor viscous braking
             # while holding kd within RS-06 (<=14) and RS-00 (<=4.5) protocol limits (never fade kd to 1.5!)
-            if self._enabled and self._motors and not force and float(np.max(np.abs(self._last_q))) > 0.12:
+            uncertain = bool(self._jump_ids) or not self.can_feedback_fresh
+            if self._enabled and self._motors and not force and (uncertain or np.max(np.abs(self._last_q)) > .12):
                 try:
                     steps = 25
                     for k in range(steps):
@@ -367,9 +390,10 @@ class RealB601RSBackend(ArmBackend):
                         for i in range(min(6, len(self._motors))):
                             kd_brake = (14.0 if i < 3 else 4.5) * max(0.75, alpha)
                             kd_brake = min(kd_brake, self._kd_cap_for_joint(i))
-                            kp_fade = (18.0 if i < 3 else 8.0) * alpha
+                            kp_fade = 0. if uncertain else (18.0 if i < 3 else 8.0) * alpha
                             try:
-                                self._motors[i].send_mit(float(self._last_q[i]), 0.0, kp_fade, kd_brake, 0.0)
+                                target = 0. if uncertain else float(self._last_q[i])
+                                self._motors[i].send_mit(target, 0.0, kp_fade, kd_brake, 0.0)
                                 st = self._motors[i].get_state()
                                 if st is not None:
                                     self._last_q[i] = float(getattr(st, "pos", self._last_q[i]))
@@ -392,6 +416,49 @@ class RealB601RSBackend(ArmBackend):
             self._watch.sock.close()
             self._watch = None
 
+    def _validate_sample(self, sample, now, ages, drive_status):
+        """Never publish a mixed seven-axis snapshot as an actuator reference."""
+        ids = [m.motor_id for m in self.cfg.motors]
+        extra = sample.extra
+        extra["feedback_age_ms"] = [round(1000 * ages[mid], 3)
+                                    if mid in ages and np.isfinite(ages[mid]) else None for mid in ids]
+        extra["drive_status"] = [drive_status.get(mid) for mid in ids]
+        faults = extra["motor_faults"]
+        for mid in ids:
+            if drive_status.get(mid) != 0x80:
+                faults[f"joint{mid}"] = drive_status.get(mid, -1)
+        pos = np.r_[sample.q_act, np.deg2rad(sample.gripper_deg)]
+        valid = bool(sample.can_ok and not faults and np.isfinite(pos).all()
+                     and np.isfinite(sample.dq_act).all() and np.isfinite(sample.gripper_vel_rad_s))
+        if any(mid not in ages or not 0 <= ages[mid] <= .020 for mid in ids):
+            valid = False
+        if ages and max(ages.values()) - min(ages.values()) > .015:
+            extra["incoherent_feedback"] = True
+            valid = False
+        anchor = self._trusted_positions
+        if anchor is not None:
+            # The bound stops growing during dropout. A long gap is not permission
+            # to rebase on an arbitrary encoder value when communication resumes.
+            elapsed = min(.035, max(.005, now - self._trusted_time))
+            bound = .015 + elapsed * np.array([5., 4., 4., 6., 6., 5., 24.])
+            jumps = np.flatnonzero((np.abs(pos - anchor) > bound) | ~np.isfinite(pos))
+            self._jump_ids.update(ids[i] for i in jumps)
+        if self._jump_ids:
+            extra["jump_ids"] = sorted(self._jump_ids)
+            valid = False
+        if valid:
+            self._trusted_positions = pos
+            self._trusted_time = now
+            return sample
+        self._last_complete_poll = 0.
+        extra["raw_positions_rad"] = [float(x) if np.isfinite(x) else None for x in pos]
+        extra["hardware_faults"]["untrusted_feedback"] = 1
+        if anchor is None:
+            return replace(sample, can_ok=False)
+        return replace(sample, can_ok=False, q_act=anchor[:6].copy(),
+                       gripper_deg=float(np.rad2deg(anchor[6])), dq_act=np.zeros(6),
+                       gripper_vel_rad_s=0.)
+
     def read_feedback(self) -> BackendFeedback:
         if not self._enabled:
             # Atomic replacement, readers receive their own arrays.
@@ -402,6 +469,8 @@ class RealB601RSBackend(ArmBackend):
         with self._io_lock:
             now = time.monotonic()
             hw_faults: dict[str, int] = {}
+            motor_faults: dict[str, int] = {}
+            extra_diag: dict[str, object] = {}
             if self._motors and self._enabled and self.cfg.mit_v15.feedback_cache and self.cfg.mit_v15.feedback_trusted:
                 if self._watch is None or not self._watch.recent():
                     hw_faults["stale_feedback"] = 1
@@ -412,6 +481,7 @@ class RealB601RSBackend(ArmBackend):
                     st = self._motors[i].get_state()
                     if st is None:
                         hw_faults[f"joint{i+1}"] = -1
+                        motor_faults[f"joint{i+1}"] = -1
                     else:
                         self._last_q[i] = float(getattr(st, "pos", self._last_q[i]))
                         self._last_dq[i] = float(getattr(st, "vel", self._last_dq[i]))
@@ -421,10 +491,12 @@ class RealB601RSBackend(ArmBackend):
                         self._last_status_codes[i] = code
                         if code >= 8:
                             hw_faults[f"joint{i + 1}"] = code
+                            motor_faults[f"joint{i + 1}"] = code
                 if len(self._motors) >= 7:
                     st7 = self._motors[6].get_state()
                     if st7 is None:
                         hw_faults["joint7"] = -1
+                        motor_faults["joint7"] = -1
                     if st7 is not None:
                         self._last_gripper_deg = float(np.rad2deg(getattr(st7, "pos", np.deg2rad(self._last_gripper_deg))))
                         self._last_gripper_vel = float(getattr(st7, "vel", self._last_gripper_vel))
@@ -434,7 +506,82 @@ class RealB601RSBackend(ArmBackend):
                         self._last_status_codes[6] = code7
                         if code7 >= 8:
                             hw_faults["joint7"] = code7
+                            motor_faults["joint7"] = code7
                 fresh = self._watch.fresh_ids() if self._watch else ()
+                stale_cap_s = self._effective_stale_cap_s()
+                statuses = getattr(self._watch, "drive_status", None) if self._watch else None
+                status_map = statuses if isinstance(statuses, dict) else {}
+                all_ids = [motor.motor_id for motor in self.cfg.motors]
+                if self._watch:
+                    raw_ages = self._watch.ages_s() if hasattr(self._watch, "ages_s") else {}
+                    ages = raw_ages if isinstance(raw_ages, dict) else {}
+                    # Bounded micro-drain (<=1.5 ms) when all 7 motors are healthy (0x80)
+                    # to avoid transient inter-axis spread right after send_mit().
+                    all_healthy = (
+                        not motor_faults
+                        and len(all_ids) == 7
+                        and all(status_map.get(mid) == 0x80 for mid in all_ids)
+                    )
+                    if all_healthy and (
+                        any(mid not in ages or not (0.0 <= float(ages[mid]) <= 0.015) for mid in all_ids)
+                        or (ages and (max(ages.values()) - min(ages.values())) > 0.012)
+                    ):
+                        drain_deadline = time.monotonic() + 0.0020
+                        for _ in range(8):
+                            if time.monotonic() >= drain_deadline:
+                                break
+                            time.sleep(0.00025)
+                            self._watch.recent()
+                            raw_ages = self._watch.ages_s() if hasattr(self._watch, "ages_s") else {}
+                            ages = raw_ages if isinstance(raw_ages, dict) else {}
+                            statuses = getattr(self._watch, "drive_status", None)
+                            status_map = statuses if isinstance(statuses, dict) else {}
+                            if (
+                                len(ages) == 7
+                                and all(0.0 <= float(ages.get(mid, float("inf"))) <= 0.015 for mid in all_ids)
+                                and (max(ages.values()) - min(ages.values())) <= 0.012
+                            ):
+                                break
+                        now = time.monotonic()
+                        fresh = self._watch.fresh_ids()
+                        # Re-read motor state caches so positions match drained timestamps.
+                        for i in range(min(6, len(self._motors))):
+                            st_d = self._motors[i].get_state()
+                            if st_d is not None:
+                                self._last_q[i] = float(getattr(st_d, "pos", self._last_q[i]))
+                                self._last_dq[i] = float(getattr(st_d, "vel", self._last_dq[i]))
+                                self._last_tau[i] = float(getattr(st_d, "torq", self._last_tau[i]))
+                                self._last_t_mos[i] = float(getattr(st_d, "t_mos", self._last_t_mos[i]))
+                                code_d = int(getattr(st_d, "status_code", 0) or 0)
+                                self._last_status_codes[i] = code_d
+                                if code_d >= 8:
+                                    hw_faults[f"joint{i + 1}"] = code_d
+                                    motor_faults[f"joint{i + 1}"] = code_d
+                        if len(self._motors) >= 7:
+                            st7_d = self._motors[6].get_state()
+                            if st7_d is not None:
+                                self._last_gripper_deg = float(np.rad2deg(getattr(st7_d, "pos", np.deg2rad(self._last_gripper_deg))))
+                                self._last_gripper_vel = float(getattr(st7_d, "vel", self._last_gripper_vel))
+                                self._last_gripper_tau = float(getattr(st7_d, "torq", self._last_gripper_tau))
+                                self._last_t_mos[6] = float(getattr(st7_d, "t_mos", self._last_t_mos[6]))
+                                code7_d = int(getattr(st7_d, "status_code", 0) or 0)
+                                self._last_status_codes[6] = code7_d
+                                if code7_d >= 8:
+                                    hw_faults["joint7"] = code7_d
+                                    motor_faults["joint7"] = code7_d
+                        if all(status_map.get(mid) == 0x80 for mid in all_ids) and len(fresh) == 7:
+                            hw_faults.pop("stale_feedback", None)
+                    try:
+                        fresh_budget = self._watch.fresh_ids(max_age_s=stale_cap_s)
+                    except TypeError:
+                        fresh_budget = fresh
+                else:
+                    fresh_budget = ()
+                    ages = {}
+                missing_ids_20ms = [mid for mid in all_ids if mid not in fresh]
+                missing_ids_budget = [mid for mid in all_ids if mid not in fresh_budget]
+                max_age_s = max((float(ages.get(mid, float("inf"))) for mid in all_ids), default=float("inf")) if ages else float("inf")
+                max_age_ms = round(max_age_s * 1000.0, 2) if np.isfinite(max_age_s) else None
                 self._feedback_ids = tuple(
                     motor.motor_id for i, motor in enumerate(self.cfg.motors, 1)
                     if motor.motor_id in fresh and f"joint{i}" not in hw_faults)
@@ -446,18 +593,19 @@ class RealB601RSBackend(ArmBackend):
                     hw_faults["stale_feedback"] = 1
                 if hw_faults:
                     self._last_complete_poll = 0.
-            elif self._motors:
-                # Non-cached enabled fallback throttled to 20 Hz to avoid saturating CAN0
-                if now - self._last_fallback_poll_mono >= 0.05:
-                    self._last_fallback_poll_mono = now
-                    for i in range(min(6, len(self._motors))):
-                        try:
-                            val = float(self._motors[i].robstride_get_param_f32_host_id(MECH_POS_PARAM, self.cfg.host_id, 50))
-                            if np.isfinite(val):
-                                self._last_q[i] = val
-                        except Exception:
-                            pass
-            return self._snapshot(not hw_faults, hw_faults)
+                extra_diag = {
+                    "motor_faults": motor_faults,
+                    "missing_ids_20ms": missing_ids_20ms,
+                    "missing_ids_budget": missing_ids_budget,
+                    "max_feedback_age_ms": max_age_ms,
+                    "stale_cap_ms": round(stale_cap_s * 1000.0, 1),
+                }
+                sample = self._snapshot(not hw_faults, hw_faults, extra=extra_diag)
+                return self._validate_sample(sample, now, ages, status_map)
+            # An enabled backend without the type-2 monitor has no trustworthy
+            # real-time snapshot. Never publish a partially refreshed SDK cache.
+            sample = self._snapshot(False, {"unverified_feedback": 1}, extra={"motor_faults": {}})
+            return self._validate_sample(sample, now, {}, {})
 
     def send_mit(
         self,

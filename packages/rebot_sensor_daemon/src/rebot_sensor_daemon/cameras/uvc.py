@@ -140,6 +140,13 @@ class UVCCameraDriver(BaseCameraDriver):
         if not self._cap.isOpened():
             self._cap = None
             raise RuntimeError(f"Failed to open UVC camera '{self.cfg.cam_id}': {src}")
+        for prop_name, val in (("CAP_PROP_OPEN_TIMEOUT_MSEC", 1500), ("CAP_PROP_READ_TIMEOUT_MSEC", 1500)):
+            prop_id = getattr(cv2, prop_name, None)
+            if prop_id is not None:
+                try:
+                    self._cap.set(prop_id, val)
+                except Exception:
+                    pass
         # Set MJPG fourcc before resolution/fps to avoid USB2/USB3 uncompressed bandwidth starvation
         try:
             self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))

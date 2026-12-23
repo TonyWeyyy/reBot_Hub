@@ -33,6 +33,8 @@ from rebot_contracts import (
 from rebot_core import CallablePlugin, PluginExecutionContext, PluginRegistry, PluginResult
 
 from .doctor import run_doctor
+from .dynamic_preview import excitation_quality, replay as replay_dynamic
+from rebot_rt_daemon.dynamic_tracking import TrackingAbort, tracking_config
 from .gravity_friction_sysid import (
     HOVER_TEST_DEFAULT_POSES,
     build_gravity_excitation_keyframes,
@@ -126,71 +128,120 @@ def _check_real_hw_ready(ctx: PluginExecutionContext, action_label: str) -> Plug
 
 
 def _run_doctor_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    from .doctor import format_doctor_report_zh
+
     rep = run_doctor(probe_mit=bool(params.get("probe_mit", False)), bridge=ctx.bridge)
+    counts = rep.summary_counts
     return PluginResult(
         ok=not rep.has_failures,
-        summary=f"Doctor check: {rep.summary_counts}",
+        summary=f"体检完成：通过 {counts.get('OK', 0)} 项 · 告警 {counts.get('WARN', 0)} 项 · 失败 {counts.get('FAIL', 0)} 项",
         data={
-            "counts": rep.summary_counts,
+            "counts": counts,
             "items": [
                 {"name": it.name, "status": it.status, "detail": it.detail, "hint": it.hint}
                 for it in rep.items
             ],
+            "items_zh": format_doctor_report_zh(rep),
         },
     )
 
 
 def _run_autotuner_plugin(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
-    from rebot_rt_daemon.backends import MockArmBackend, MuJoCoArmBackend, RealB601RSBackend
+    from rebot_rt_daemon.backends import MockArmBackend, MuJoCoArmBackend
     from rebot_urdf_studio import build_and_sync_profile
 
     style = str(params.get("style", "precision_grasp"))
+    if style not in ("soft_teleop", "precision_grasp", "fast_servo"):
+        style = "precision_grasp"
     step_deg = float(params.get("step_deg", params.get("step_amp_deg", 2.5)))
-    backend_name = str(
-        params.get(
-            "backend",
-            "mujoco" if ctx.execution_mode in (ExecutionMode.SIM_RUN, ExecutionMode.REAL_DRY_RUN) else ctx.bridge.backend_name,
-        )
-    )
+    apply_immediately = bool(params.get("apply_immediately", False))
+    raw_backend = str(params.get("backend") or "").strip().lower()
+    if raw_backend in ("", "auto", "real"):
+        # Always run closed-loop step excitation safely inside MuJoCo digital twin
+        backend_name = "mujoco"
+    else:
+        backend_name = raw_backend
 
-    released_bus = False
+    target_profile = ctx.profile if apply_immediately else ctx.profile.model_copy(deep=True)
     try:
         if backend_name == "mujoco":
-            built = build_and_sync_profile(ctx.profile, save_snapshot=False)
-            backend = MuJoCoArmBackend(built.mjcf_path, q_init=ctx.profile.primary_robot().home_joints_rad)
+            built = build_and_sync_profile(target_profile, save_snapshot=False)
+            backend = MuJoCoArmBackend(built.mjcf_path, q_init=target_profile.primary_robot().home_joints_rad)
         elif backend_name == "mock":
-            backend = MockArmBackend(q_init=ctx.profile.primary_robot().home_joints_rad)
+            backend = MockArmBackend(q_init=target_profile.primary_robot().home_joints_rad)
         else:
-            return PluginResult(ok=False, summary="独立自整定缺少 RT 整机保护，请使用 MuJoCo", error="right_wall_unprotected")
+            return PluginResult(ok=False, summary="独立自整定缺少 RT 整机保护，已强制限制为 MuJoCo/mock 后端", error="right_wall_unprotected")
 
-        tuner = MITGainAutoTuner(ctx.profile, backend)
+        tuner = MITGainAutoTuner(target_profile, backend)
         rep = tuner.run(style=style, step_deg=step_deg)  # type: ignore[arg-type]
-    finally:
-        if released_bus:
-            try:
-                ctx.bridge.reacquire_bus()
-            except Exception:
-                pass
+    except Exception as exc:
+        return PluginResult(ok=False, summary=f"MIT 自整定运行失败: {exc}", error=str(exc))
 
-    if rep.accepted:
+    applied = False
+    if rep.accepted and apply_immediately:
         try:
             ctx.bridge.set_mit_gains(rep.kp_after, rep.kd_near_after, rep.kd_far_after)
+            applied = True
         except Exception:
-            pass
+            applied = False
         try:
             ctx.persist_profile()
         except Exception:
             pass
+
+    comparison_rows: list[dict[str, Any]] = []
+    for i in range(6):
+        vm = rep.verify_metrics[i] if i < len(rep.verify_metrics) else None
+        sn = rep.sysid_near[i] if i < len(rep.sysid_near) else None
+        comparison_rows.append(
+            {
+                "joint": f"J{i + 1}",
+                "kp_before": round(float(rep.kp_before[i]), 2),
+                "kp_after": round(float(rep.kp_after[i]), 2),
+                "kd_near_before": round(float(rep.kd_near_before[i]), 2),
+                "kd_near_after": round(float(rep.kd_near_after[i]), 2),
+                "kd_far_before": round(float(rep.kd_far_before[i]), 2),
+                "kd_far_after": round(float(rep.kd_far_after[i]), 2),
+                "delay_ms": round(float(sn.delay_ms), 1) if sn else 0.0,
+                "overshoot_pct": round(float(vm.overshoot_pct), 1) if vm else 0.0,
+                "zeta": round(float(vm.zeta), 2) if vm else 0.0,
+                "steady_err_deg": round(float(vm.steady_err_deg), 2) if vm else 0.0,
+                "r2": round(float(vm.r2), 3) if vm else 0.0,
+            }
+        )
+    summary_metrics = {
+        "max_overshoot_pct": round(max((r["overshoot_pct"] for r in comparison_rows), default=0.0), 1),
+        "min_zeta": round(min((r["zeta"] for r in comparison_rows), default=0.0), 2),
+        "max_steady_err_deg": round(max((r["steady_err_deg"] for r in comparison_rows), default=0.0), 2),
+        "mean_r2": round(sum(r["r2"] for r in comparison_rows) / max(1, len(comparison_rows)), 3),
+    }
+    style_zh = {"soft_teleop": "轻柔遥操", "precision_grasp": "精准抓取", "fast_servo": "高速伺服"}.get(style, style)
     return PluginResult(
         ok=rep.accepted,
-        summary=f"MIT Auto-Tuner ({style}, {backend_name}): {'ACCEPTED' if rep.accepted else 'ROLLED BACK: ' + rep.rollback_reason}",
+        summary=(
+            f"MIT 自动整定（{style_zh} · {backend_name}）："
+            + (
+                f"验证通过（最大超调 {summary_metrics['max_overshoot_pct']}%, 最小阻尼比 ζ={summary_metrics['min_zeta']}, 平均 R²={summary_metrics['mean_r2']}）"
+                + (" · 已应用生效" if applied else " · 待确认应用")
+                if rep.accepted
+                else f"已自动回滚：{rep.rollback_reason}"
+            )
+        ),
         data={
+            "style": style,
+            "backend_used": backend_name,
             "accepted": rep.accepted,
+            "applied": applied,
+            "rolled_back": rep.rolled_back,
             "rollback_reason": rep.rollback_reason,
-            "kp_before": rep.kp_before,
-            "kp_after": rep.kp_after,
-            "kd_near_after": rep.kd_near_after,
-            "kd_far_after": rep.kd_far_after,
+            "kp_before": [round(float(x), 3) for x in rep.kp_before],
+            "kp_after": [round(float(x), 3) for x in rep.kp_after],
+            "kd_near_before": [round(float(x), 3) for x in rep.kd_near_before],
+            "kd_near_after": [round(float(x), 3) for x in rep.kd_near_after],
+            "kd_far_before": [round(float(x), 3) for x in rep.kd_far_before],
+            "kd_far_after": [round(float(x), 3) for x in rep.kd_far_after],
+            "comparison_rows": comparison_rows,
+            "summary_metrics": summary_metrics,
             "snapshot_path": str(rep.snapshot_path) if rep.snapshot_path else "",
         },
         error="" if rep.accepted else rep.rollback_reason,
@@ -220,12 +271,24 @@ def _gravity_runtime_snapshot(ctx):
     return snap
 
 
+def _read_joint_state_retry(bridge, attempts: int = 3, sleep_s: float = 0.004):
+    """Retry transient None from SHM seqlock preemption without masking faults."""
+    st = None
+    for i in range(max(1, int(attempts))):
+        st = bridge.read_joint_state()
+        if st is not None:
+            return st
+        if i + 1 < attempts and sleep_s > 0.0:
+            time.sleep(sleep_s)
+    return None
+
+
 def _measured_state(ctx):
     prepared = getattr(ctx, "prepared_gravity_plan", None) or {}
     epoch = prepared.get("fault_epoch")
     if epoch is not None and ctx.bridge.get_safety_status().safety_fault_epoch != epoch:
         raise RuntimeError("标定期间保护状态已变化，禁止续跑")
-    st = ctx.bridge.read_joint_state()
+    st = _read_joint_state_retry(ctx.bridge)
     if (st is None or not st.motors_enabled or st.m6_fault_latched or st.estop_latched
             or not 0 <= time.monotonic_ns() - st.monotonic_ns <= 100_000_000):
         raise RuntimeError("关节反馈不可用或已触发保护")
@@ -285,7 +348,14 @@ def _run_auto_gravity_friction_plugin(ctx: PluginExecutionContext, params: dict[
             "_planned_legs": ctx.prepared_gravity_plan["plan"]["validation_legs"],
         })
         if not verification.ok or ctx.cancel_event.is_set():
-            failure_reason = "hover_validation_failed"
+            ver_err = str(getattr(verification, "error", "") or "")
+            if (
+                ver_err in ("safety_aborted", "estop_or_m6_latched", "safety_epoch_changed", "watchdog_tripped", "unsafe_measured_path")
+                or ver_err.startswith("right_wall")
+            ):
+                failure_reason = ver_err
+            else:
+                failure_reason = "hover_validation_failed"
             return PluginResult(ok=False, summary="重力候选参数未通过悬停验证，回滚",
                                 error="hover_validation_failed", data=verification.data)
         _measured(ctx, None)
@@ -358,7 +428,21 @@ def _run_auto_gravity_friction_plugin(ctx: PluginExecutionContext, params: dict[
                 ctx.bridge.trigger_estop("gravity_rollback_failed")
                 raise
             finally:
-                if failure_reason not in ("cancelled", "motors_not_enabled"):
+                _quality_only_failures = {"incomplete_trim_probes", "preliminary_fit_failed", "hover_validation_failed"}
+                preserve_release = failure_reason in ("cancelled", "motors_not_enabled")
+                if not preserve_release and failure_reason in _quality_only_failures:
+                    try:
+                        sf_fin = ctx.bridge.get_safety_status()
+                        ep_fin = _gravity_epoch(ctx)
+                        preserve_release = bool(
+                            not sf_fin.estop_latched
+                            and not sf_fin.m6_fault_latched
+                            and not getattr(sf_fin, "watchdog_tripped", False)
+                            and (ep_fin is None or sf_fin.safety_fault_epoch == ep_fin)
+                        )
+                    except Exception:
+                        preserve_release = False
+                if not preserve_release:
                     try:
                         invalidate_gravity_release(robot, wall.signature, None, failure_reason)
                     except Exception:
@@ -570,7 +654,7 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
     def _sampler_loop() -> None:
         last_stamp = 0
         q_prev_s: np.ndarray | None = None
-        while not rec_stop.is_set() and not ctx.cancel_event.is_set():
+        while not rec_stop.is_set() and not (ctx.cancel_event and ctx.cancel_event.is_set()):
             st = ctx.bridge.read_joint_state()
             if st is not None and (not is_real_hw or (
                 st.monotonic_ns > last_stamp and 0 <= time.monotonic_ns() - st.monotonic_ns < 100_000_000
@@ -660,6 +744,87 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         skipped_visits = 0
         max_skipped_visits = max(2, int(len(visits) * 0.05))
         hard_errors = {"cancelled", "estop_or_m6_latched", "safety_epoch_changed", "unsafe_measured_path", "safety_aborted"}
+
+        def _leg_steps(a: np.ndarray, b: np.ndarray, base_steps: int) -> int:
+            if not is_real_hw:
+                return max(2, base_steps)
+            disp = float(np.max(np.abs(np.asarray(b, dtype=np.float64) - np.asarray(a, dtype=np.float64))))
+            return min(60, max(base_steps, int(np.ceil(disp / 0.035))))
+
+        def _replan_or_stream_leg(
+            a_q: np.ndarray,
+            b_q: np.ndarray,
+            speed_lim: float,
+            base_steps: int,
+            tol_rad: float,
+            *,
+            allow_via: bool,
+        ) -> dict[str, Any]:
+            if measured_path_ok(a_q, b_q):
+                seg_pts = _smooth_interp(a_q, b_q, steps=_leg_steps(a_q, b_q, base_steps))
+                return ctx.bridge.stream_joint_trajectory(
+                    seg_pts,
+                    gripper_deg=float(st0.gripper_deg),
+                    holder="auto_gravity_sysid",
+                    mode=ControlMode.TRAJ_TRACK,
+                    max_speed_rad_s=speed_lim,
+                    cbf_enabled=False,
+                    dt_s=seg_dt_s,
+                    dry_run=False,
+                    cancel_event=ctx.cancel_event,
+                    require_arrival=ctx.bridge.backend_name == "real",
+                    wait_for_arrival=is_real_hw,
+                    arrival_tol_rad=tol_rad,
+                    check_gripper_arrival=False,
+                    send_vel_ff=True,
+                    validate_stop_preview=is_real_hw,
+                    expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
+                )
+            if not is_real_hw or live_checker is None:
+                return {"ok": False, "error": "unsafe_measured_path"}
+            # Try a safe detour from the actual deflected pose before skipping the visit.
+            try:
+                detour_legs = plan_leg(
+                    wall,
+                    live_checker,
+                    a_q,
+                    b_q,
+                    speed_lim,
+                    allow_via=allow_via,
+                    allow_start_at_limit=True,
+                )
+            except Exception:
+                return {"ok": False, "error": "unsafe_measured_path_no_detour"}
+            cur_det = a_q
+            last_det_res: dict[str, Any] = {"ok": True}
+            for dleg in detour_legs:
+                dq_to = np.asarray(dleg["q"], dtype=np.float64)
+                if not measured_path_ok(cur_det, dq_to):
+                    return {"ok": False, "error": "unsafe_measured_path_no_detour"}
+                d_pts = _smooth_interp(cur_det, dq_to, steps=_leg_steps(cur_det, dq_to, base_steps))
+                last_det_res = ctx.bridge.stream_joint_trajectory(
+                    d_pts,
+                    gripper_deg=float(st0.gripper_deg),
+                    holder="auto_gravity_sysid",
+                    mode=ControlMode.TRAJ_TRACK,
+                    max_speed_rad_s=float(dleg["speed"]),
+                    cbf_enabled=False,
+                    dt_s=seg_dt_s,
+                    dry_run=False,
+                    cancel_event=ctx.cancel_event,
+                    require_arrival=True,
+                    wait_for_arrival=True,
+                    arrival_tol_rad=tol_rad,
+                    check_gripper_arrival=False,
+                    send_vel_ff=True,
+                    validate_stop_preview=True,
+                    expected_safety_epoch=_gravity_epoch(ctx),
+                )
+                if not last_det_res.get("ok", False):
+                    return last_det_res
+                cur_det = _measured(ctx, dq_to)
+            return last_det_res
+
         for idx, v in enumerate(visits, start=1):
             ctx.gravity_visit_index = idx
             if ctx.cancel_event.is_set():
@@ -693,31 +858,13 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                 res_pre: dict[str, Any] = {}
                 for attempt in range(2 if is_real_hw else 1):
                     prev = _measured(ctx, prev)
-                    if not measured_path_ok(prev, pq):
-                        return PluginResult(ok=False, summary=f"停靠 {idx} 实测过渡路径不安全",
-                                            error="unsafe_measured_path", data=_gravity_failure(ctx, idx))
-                    pre_seg = _smooth_interp(prev, pq, steps=max(6, seg_steps - 4) if is_real_hw else 2)
-                    res_pre = ctx.bridge.stream_joint_trajectory(
-                        pre_seg,
-                        gripper_deg=float(st0.gripper_deg),
-                        holder="auto_gravity_sysid",
-                        mode=ControlMode.TRAJ_TRACK,
-                        max_speed_rad_s=leg["speed"],
-                        cbf_enabled=False,
-                        dt_s=seg_dt_s,
-                        dry_run=False,
-                        cancel_event=ctx.cancel_event,
-                        require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-                        arrival_tol_rad=tol_pre,
-                        check_gripper_arrival=False,
-                        send_vel_ff=True,
-                        validate_stop_preview=is_real_hw,
-                        expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
+                    res_pre = _replan_or_stream_leg(
+                        prev, pq, float(leg["speed"]), max(6, seg_steps - 4) if is_real_hw else 2, tol_pre, allow_via=True
                     )
                     if res_pre.get("ok", False):
                         break
                     err_str = str(res_pre.get("error", "stream_failed"))
-                    if err_str in hard_errors or err_str.startswith("right_wall"):
+                    if err_str in hard_errors or err_str.startswith("right_wall") or err_str == "unsafe_measured_path_no_detour":
                         break
                     if attempt == 0 and is_real_hw:
                         ctx.log_fn("warn", f"停靠 {idx} 预备位首次未到达 ({err_str})，重试 1 次…")
@@ -729,10 +876,11 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                                             data=_gravity_failure(ctx, idx, res_pre))
                     if is_real_hw and err_str not in hard_errors and not err_str.startswith("right_wall") and skipped_visits < max_skipped_visits:
                         skipped_visits += 1
-                        ctx.log_fn("warn", f"停靠 {idx} 预备位未到达 ({err_str})，已跳过 ({skipped_visits}/{max_skipped_visits})")
+                        ctx.log_fn("warn", f"停靠 {idx} 预备位未到达 ({err_str})，已安全跳过 ({skipped_visits}/{max_skipped_visits})")
                         skip_this_visit = True
                         break
-                    return PluginResult(ok=False, summary=f"停靠 {idx} 预备位未到达", error=err_str,
+                    out_err = "unsafe_measured_path" if err_str == "unsafe_measured_path_no_detour" else err_str
+                    return PluginResult(ok=False, summary=f"停靠 {idx} 预备位未到达", error=out_err,
                                         data=_gravity_failure(ctx, idx, res_pre))
                 prev = _measured(ctx, pq)
 
@@ -745,31 +893,12 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
             res: dict[str, Any] = {}
             for attempt in range(2 if is_real_hw else 1):
                 prev = _measured(ctx, prev)
-                if not measured_path_ok(prev, tq):
-                    return PluginResult(ok=False, summary=f"停靠 {idx} 实测路径不安全",
-                                        error="unsafe_measured_path", data=_gravity_failure(ctx, idx))
-                seg = _smooth_interp(prev, tq, steps=seg_steps if is_real_hw else 2)
-                res = ctx.bridge.stream_joint_trajectory(
-                    seg,
-                    gripper_deg=float(st0.gripper_deg),
-                    holder="auto_gravity_sysid",
-                    mode=ControlMode.TRAJ_TRACK,
-                    max_speed_rad_s=v.get("target_speed", min(0.28, max_speed)) if is_real_hw else max_speed,
-                    cbf_enabled=False,
-                    dt_s=seg_dt_s,
-                    dry_run=False,
-                    cancel_event=ctx.cancel_event,
-                    require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-                    arrival_tol_rad=tol_main,
-                    check_gripper_arrival=False,
-                    send_vel_ff=True,
-                    validate_stop_preview=is_real_hw,
-                    expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
-                )
+                tgt_spd = float(v.get("target_speed", min(0.28, max_speed))) if is_real_hw else max_speed
+                res = _replan_or_stream_leg(prev, tq, tgt_spd, seg_steps if is_real_hw else 2, tol_main, allow_via=False)
                 if res.get("ok", False):
                     break
                 err_str = str(res.get("error", "stream_failed"))
-                if err_str in hard_errors or err_str.startswith("right_wall"):
+                if err_str in hard_errors or err_str.startswith("right_wall") or err_str == "unsafe_measured_path_no_detour":
                     break
                 if attempt == 0 and is_real_hw:
                     ctx.log_fn("warn", f"停靠 {idx} 首次未到达 ({err_str})，重试 1 次…")
@@ -781,9 +910,10 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                                         data=_gravity_failure(ctx, idx, res))
                 if is_real_hw and err_str not in hard_errors and not err_str.startswith("right_wall") and skipped_visits < max_skipped_visits:
                     skipped_visits += 1
-                    ctx.log_fn("warn", f"停靠 {idx} 未到达 ({err_str})，已跳过 ({skipped_visits}/{max_skipped_visits})")
+                    ctx.log_fn("warn", f"停靠 {idx} 未到达 ({err_str})，已安全跳过 ({skipped_visits}/{max_skipped_visits})")
                     continue
-                return PluginResult(ok=False, summary=f"停靠 {idx} 未到达", error=err_str,
+                out_err = "unsafe_measured_path" if err_str == "unsafe_measured_path_no_detour" else err_str
+                return PluginResult(ok=False, summary=f"停靠 {idx} 未到达", error=out_err,
                                     data=_gravity_failure(ctx, idx, res))
             prev = _measured(ctx, tq)
 
@@ -801,10 +931,36 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                         if _gravity_epoch(ctx) is not None and ctx.bridge.get_safety_status().safety_fault_epoch != _gravity_epoch(ctx):
                             return PluginResult(ok=False, summary="保护状态已变化，禁止续跑",
                                                 error="safety_aborted", data=_gravity_failure(ctx, idx))
-                        st_chk = ctx.bridge.read_joint_state()
-                        if st_chk is None or st_chk.estop_latched or st_chk.m6_fault_latched:
-                            return PluginResult(ok=False, summary=f"停靠 {idx} 反馈或安全保护异常",
-                                                error="safety_aborted", data=_gravity_failure(ctx, idx))
+                        st_chk = _read_joint_state_retry(ctx.bridge)
+                        if st_chk is None:
+                            sf_chk = ctx.bridge.get_safety_status()
+                            if sf_chk.estop_latched or sf_chk.m6_fault_latched:
+                                return PluginResult(
+                                    ok=False,
+                                    summary=(
+                                        f"安全保护触发（E-Stop={sf_chk.estop_source or '-'}, "
+                                        f"M6={sf_chk.m6_reason or '-'}），已中止停靠 {idx}"
+                                    ),
+                                    error="safety_aborted",
+                                    data=_gravity_failure(ctx, idx),
+                                )
+                            return PluginResult(
+                                ok=False,
+                                summary=f"停靠 {idx} 实时状态读取超时（RT 未触发急停，请检查 SHM/总线）",
+                                error="feedback_unavailable",
+                                data=_gravity_failure(ctx, idx),
+                            )
+                        if st_chk.estop_latched or st_chk.m6_fault_latched:
+                            sf_chk = ctx.bridge.get_safety_status()
+                            return PluginResult(
+                                ok=False,
+                                summary=(
+                                    f"安全保护触发（E-Stop={sf_chk.estop_source or '-'}, "
+                                    f"M6={sf_chk.m6_reason or '-'}），已中止停靠 {idx}"
+                                ),
+                                error="safety_aborted",
+                                data=_gravity_failure(ctx, idx),
+                            )
                         q_now_chk = np.asarray(st_chk.q_act_rad, dtype=np.float64)
                         dq_ok = float(np.max(np.abs(st_chk.dq_act_rad_s))) <= 0.30
                         step_ok = q_prev_chk is not None and float(np.max(np.abs(q_now_chk - q_prev_chk))) <= 0.003
@@ -1028,11 +1184,16 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
             hover_eval_regressors=hover_eval_reg,
             tau_cmd_meas=tau_cmd_diag,
             torque_source=torque_source,
+            arm6_static_regressor_fn=dyn.arm6_static_gravity_regressor,
+            static_regressor_fn=dyn.static_gravity_regressor,
+            payload_regressor_fn=dyn.payload_gravity_regressor,
+            gravity_fn=dyn.gravity,
         )
         if not math.isfinite(prelim_fit.residual_rmse_nm) or prelim_fit.residual_rmse_nm > 1.2:
             return PluginResult(ok=False, summary="初拟合误差过大", error="preliminary_fit_failed")
         if is_real_hw:
             try:
+                pre_sbase = compute_applied_static_base(prelim_fit)
                 pre_rt = ctx.bridge.set_gravity_scale(
                     compute_applied_gravity_scale(prelim_fit, before_scale),
                     gravity_stale=True,
@@ -1040,11 +1201,11 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                     gravity_payload_delta_inertial=compute_applied_payload_delta(prelim_fit),
                     gravity_static_delta=compute_applied_static_delta(prelim_fit)[0],
                     gravity_static_delta_hash=compute_applied_static_delta(prelim_fit)[1],
-                    gravity_model_mode="legacy",
-                    gravity_static_base_cols=[],
-                    gravity_static_base_params=[],
-                    gravity_static_base_offset_nm=[0.0] * 6,
-                    gravity_static_base_hash="",
+                    gravity_model_mode=pre_sbase["gravity_model_mode"],
+                    gravity_static_base_cols=pre_sbase["gravity_static_base_cols"],
+                    gravity_static_base_params=pre_sbase["gravity_static_base_params"],
+                    gravity_static_base_offset_nm=pre_sbase["gravity_static_base_offset_nm"],
+                    gravity_static_base_hash=pre_sbase["gravity_static_base_hash"],
                     expected_safety_epoch=_gravity_epoch(ctx),
                 )
                 if not pre_rt.get("ok"):
@@ -1058,117 +1219,216 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         )
         st_cur = ctx.bridge.read_joint_state()
         prev_p = np.asarray(st_cur.q_act_rad, dtype=np.float64) if st_cur is not None else prev
+        def _replan_or_stream_leg_probe(
+            a_q: np.ndarray,
+            b_q: np.ndarray,
+            speed_lim: float,
+            tol_rad: float,
+            req_settled: bool,
+        ) -> dict[str, Any]:
+            if measured_path_ok(a_q, b_q):
+                return ctx.bridge.stream_joint_trajectory(
+                    _smooth_interp(a_q, b_q, steps=_leg_steps(a_q, b_q, 16 if is_real_hw else 4)),
+                    gripper_deg=float(st0.gripper_deg),
+                    holder="auto_gravity_sysid_probe",
+                    mode=ControlMode.TRAJ_TRACK,
+                    max_speed_rad_s=speed_lim,
+                    cbf_enabled=False,
+                    dt_s=0.02 if is_real_hw else 0.005,
+                    dry_run=False,
+                    cancel_event=ctx.cancel_event,
+                    require_arrival=ctx.bridge.backend_name == "real",
+                    wait_for_arrival=True,
+                    arrival_tol_rad=tol_rad,
+                    require_settled=req_settled,
+                    check_gripper_arrival=False,
+                    send_vel_ff=True,
+                    wait_in_mock=not is_real_hw,
+                    validate_stop_preview=is_real_hw,
+                    expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
+                )
+            if not is_real_hw or live_checker is None:
+                return {"ok": False, "error": "unsafe_measured_path"}
+            try:
+                detour_legs = plan_leg(
+                    wall,
+                    live_checker,
+                    a_q,
+                    b_q,
+                    speed_lim,
+                    allow_via=True,
+                    allow_start_at_limit=True,
+                )
+            except Exception:
+                return {"ok": False, "error": "unsafe_measured_path_no_detour"}
+            cur_det = a_q
+            last_det_res: dict[str, Any] = {"ok": True}
+            for d_idx, dleg in enumerate(detour_legs):
+                dq_to = np.asarray(dleg["q"], dtype=np.float64)
+                if not measured_path_ok(cur_det, dq_to):
+                    return {"ok": False, "error": "unsafe_measured_path_no_detour"}
+                is_final_det = d_idx == len(detour_legs) - 1
+                last_det_res = ctx.bridge.stream_joint_trajectory(
+                    _smooth_interp(cur_det, dq_to, steps=_leg_steps(cur_det, dq_to, 16)),
+                    gripper_deg=float(st0.gripper_deg),
+                    holder="auto_gravity_sysid_probe",
+                    mode=ControlMode.TRAJ_TRACK,
+                    max_speed_rad_s=float(dleg["speed"]),
+                    cbf_enabled=False,
+                    dt_s=0.02,
+                    dry_run=False,
+                    cancel_event=ctx.cancel_event,
+                    require_arrival=True,
+                    wait_for_arrival=True,
+                    arrival_tol_rad=tol_rad if is_final_det else 0.04,
+                    require_settled=req_settled if is_final_det else False,
+                    check_gripper_arrival=False,
+                    send_vel_ff=True,
+                    validate_stop_preview=True,
+                    expected_safety_epoch=_gravity_epoch(ctx),
+                )
+                if not last_det_res.get("ok", False):
+                    return last_det_res
+                cur_det = _measured(ctx, dq_to)
+            return last_det_res
+
         missed_probes = 0
         for p_idx, pr in enumerate(probe_plan, start=1):
             ctx.gravity_visit_index = f"精校 {p_idx}"
             if ctx.cancel_event.is_set():
                 break
             qt_arr = np.asarray(pr["q_rad"], dtype=np.float64)
-            dir_outcomes: dict[int, dict[str, Any]] = {}
-            for sgn in (1, -1):
+            for pose_attempt in range(2 if is_real_hw else 1):
                 if ctx.cancel_event.is_set():
                     break
-                pq_arr = np.asarray(pr["pre_q_plus"] if sgn > 0 else pr["pre_q_minus"], dtype=np.float64)
-                legs = (pr["transit"][str(sgn)] if is_real_hw else
-                        [{"q": pq_arr.tolist(), "speed": min(0.26, max_speed)}])
-                for leg in legs:
-                    prev_p = _measured(ctx, prev_p)
-                    if not measured_path_ok(prev_p, leg["q"]):
-                        return PluginResult(ok=False, summary=f"精校 {p_idx} 实测路径不安全",
-                                            error="unsafe_measured_path", data=_gravity_failure(ctx, f"精校 {p_idx}"))
-                    mv = ctx.bridge.stream_joint_trajectory(
-                        _smooth_interp(_measured(ctx, prev_p), np.asarray(leg["q"], float), steps=16 if is_real_hw else 4),
-                        gripper_deg=float(st0.gripper_deg),
-                        holder="auto_gravity_sysid_probe",
-                        mode=ControlMode.TRAJ_TRACK,
-                        max_speed_rad_s=leg["speed"],
-                        cbf_enabled=False,
-                        dt_s=0.02 if is_real_hw else 0.005,
-                        dry_run=False,
-                        cancel_event=ctx.cancel_event,
-                        require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=True,
-                        arrival_tol_rad=0.06 if is_real_hw else 0.03,
-                        check_gripper_arrival=False,
-                        send_vel_ff=True,
-                        wait_in_mock=not is_real_hw,
-                        validate_stop_preview=is_real_hw,
-                        expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
-                    )
-                    if not mv.get("ok", False):
-                        if is_real_hw or mv.get("error") == "estop_or_m6_latched":
-                            return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 已中止：{mv.get('error')}",
-                                                error=str(mv.get("error", "probe_move_failed")),
-                                                data=_gravity_failure(ctx, p_idx, mv))
-                        missed_probes += 1
+                probe_creep_speed = (0.040 if pose_attempt == 0 else 0.025) if is_real_hw else 0.055
+                dir_outcomes: dict[int, dict[str, Any]] = {}
+                mv: dict[str, Any] = {"ok": True}
+                for sgn in (1, -1):
+                    if ctx.cancel_event.is_set():
                         break
-                    prev_p = _measured(ctx, leg["q"])
-                if not mv.get("ok", False):
-                    break
-                time.sleep(0.12 if is_real_hw else 0.02)
-
-                over = qt_arr.copy()
-                over[1:5] += sgn * .015
-                probe_res: dict[str, Any] = {}
-                for attempt in range(2 if is_real_hw else 1):
-                    if not measured_path_ok(_measured(ctx, prev_p), over):
-                        return PluginResult(ok=False, summary=f"精校 {p_idx} 实测探测路径不安全",
-                                            error="unsafe_measured_path", data=_gravity_failure(ctx, f"精校 {p_idx}"))
-                    st_res = ctx.bridge.start_gravity_trim_probe(
-                        pr["q_rad"],
-                        direction=sgn,
-                        creep_speed_rad_s=0.040 if is_real_hw else 0.055,
-                        settle_timeout_s=1.6 if is_real_hw else 1.2,
-                        capture_s=0.35 if is_real_hw else 0.12,
-                        expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
-                    )
-                    if not st_res.get("ok", False):
-                        if is_real_hw:
-                            if attempt == 0 and str(st_res.get("error", "")) not in ("safety_epoch_changed", "safety_fault_latched", "motors_not_enabled"):
-                                time.sleep(0.25)
-                                continue
-                            return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 启动失败",
-                                                error="safety_aborted", data=_gravity_failure(ctx, p_idx, st_res))
-                        missed_probes += 1
-                        ctx.log_fn("warn", f"精校位姿 #{p_idx} 启动失败，已跳过: {st_res.get('error')}")
-                        probe_res = {}
-                        break
-                    probe_res = {}
-                    try:
-                        t_wait0 = time.monotonic()
-                        while time.monotonic() - t_wait0 < 6.5:
-                            if _gravity_epoch(ctx) is not None and ctx.bridge.get_safety_status().safety_fault_epoch != _gravity_epoch(ctx):
-                                return PluginResult(ok=False, summary="精校期间保护状态已变化，禁止续跑",
-                                                    error="safety_aborted", data=_gravity_failure(ctx, p_idx))
-                            if ctx.cancel_event.is_set():
-                                ctx.bridge.stop_gravity_trim_probe("cancelled")
-                                return PluginResult(ok=False, summary="自动重力/摩擦辨识已被人工取消", error="cancelled")
-                            probe_res = ctx.bridge.get_gravity_trim_probe()
-                            if probe_res.get("done"):
+                    pq_arr = np.asarray(pr["pre_q_plus"] if sgn > 0 else pr["pre_q_minus"], dtype=np.float64)
+                    pre_span = float(np.max(np.abs(qt_arr[1:5] - pq_arr[1:5])))
+                    legs = (pr["transit"][str(sgn)] if is_real_hw else
+                            [{"q": pq_arr.tolist(), "speed": min(0.26, max_speed)}])
+                    for leg_idx, leg in enumerate(legs):
+                        is_final_leg = leg_idx == len(legs) - 1
+                        if is_final_leg:
+                            probe_tol = min(0.020, max(0.008, 0.45 * pre_span)) if is_real_hw else 0.03
+                            req_settled = is_real_hw
+                        else:
+                            probe_tol = 0.04 if is_real_hw else 0.03
+                            req_settled = False
+                        leg_q = np.asarray(leg["q"], dtype=np.float64)
+                        mv = {"ok": False, "error": "stream_failed"}
+                        for mv_attempt in range(2 if is_real_hw else 1):
+                            prev_p = _measured(ctx, prev_p)
+                            mv = _replan_or_stream_leg_probe(
+                                prev_p, leg_q, float(leg["speed"]), probe_tol, req_settled
+                            )
+                            if mv.get("ok", False):
                                 break
-                            time.sleep(0.05 if is_real_hw else 0.015)
-                    finally:
-                        if not probe_res.get("done"):
-                            ctx.bridge.stop_gravity_trim_probe("timeout_or_interrupted")
-                    if probe_res.get("ok") and probe_res.get("done"):
+                            mv_err = str(mv.get("error", "probe_move_failed"))
+                            if (
+                                not is_real_hw
+                                or mv_err in hard_errors
+                                or mv_err == "unsafe_measured_path_no_detour"
+                                or mv_err.startswith("right_wall")
+                            ):
+                                break
+                            can_retry = False
+                            if mv_attempt == 0 and (mv_err == "watchdog_tripped" or mv_err.startswith("trajectory_not_arrived")):
+                                sf_mv = ctx.bridge.get_safety_status()
+                                ep_mv = _gravity_epoch(ctx)
+                                can_retry = bool(
+                                    not sf_mv.estop_latched
+                                    and not sf_mv.m6_fault_latched
+                                    and (ep_mv is None or sf_mv.safety_fault_epoch == ep_mv)
+                                )
+                            if can_retry:
+                                ctx.log_fn("warn", f"精校位姿 #{p_idx} 过渡段首次未到达 ({mv_err})，重试 1 次…")
+                                time.sleep(0.25)
+                            else:
+                                break
+                        if not mv.get("ok", False):
+                            mv_err = str(mv.get("error", "probe_move_failed"))
+                            if is_real_hw or mv_err == "estop_or_m6_latched":
+                                out_err = "unsafe_measured_path" if mv_err == "unsafe_measured_path_no_detour" else mv_err
+                                return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 已中止：{out_err}",
+                                                    error=out_err,
+                                                    data=_gravity_failure(ctx, p_idx, mv))
+                            missed_probes += 1
+                            break
+                        prev_p = _measured(ctx, leg["q"])
+                    if not mv.get("ok", False):
                         break
-                    if is_real_hw:
-                        if ctx.bridge.get_safety_status().estop_latched or ctx.bridge.get_safety_status().m6_fault_latched:
-                            return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 安全保护触发",
-                                                error="safety_aborted", data=_gravity_failure(ctx, p_idx, probe_res))
-                        if attempt == 0:
-                            ctx.log_fn("warn", f"精校位姿 #{p_idx} ({'+' if sgn > 0 else '-'}向) 首次未通过 ({probe_res.get('reason')})，重试 1 次…")
-                            time.sleep(0.25)
-                if probe_res.get("ok") and probe_res.get("done"):
-                    dir_outcomes[sgn] = probe_res
-                    prev_p = _measured(ctx, qt_arr)
-                elif is_real_hw:
-                    missed_probes += 1
-                    ctx.log_fn("warn", f"精校位姿 #{p_idx} ({'+' if sgn > 0 else '-'}向) 采集未通过: {probe_res.get('reason')}")
-                    break
-                elif not st_res.get("ok", False):
+                    time.sleep(0.20 if is_real_hw else 0.02)
+
+                    over = qt_arr.copy()
+                    over[1:5] += sgn * .015
+                    probe_res: dict[str, Any] = {}
+                    for attempt in range(2 if is_real_hw else 1):
+                        if not measured_path_ok(_measured(ctx, prev_p), over):
+                            return PluginResult(ok=False, summary=f"精校 {p_idx} 实测探测路径不安全",
+                                                error="unsafe_measured_path", data=_gravity_failure(ctx, f"精校 {p_idx}"))
+                        st_res = ctx.bridge.start_gravity_trim_probe(
+                            pr["q_rad"],
+                            direction=sgn,
+                            creep_speed_rad_s=probe_creep_speed,
+                            settle_timeout_s=1.6 if is_real_hw else 1.2,
+                            capture_s=0.35 if is_real_hw else 0.12,
+                            expected_safety_epoch=_gravity_epoch(ctx) if is_real_hw else None,
+                        )
+                        if not st_res.get("ok", False):
+                            if is_real_hw:
+                                if attempt == 0 and str(st_res.get("error", "")) not in ("safety_epoch_changed", "safety_fault_latched", "motors_not_enabled"):
+                                    time.sleep(0.25)
+                                    continue
+                                return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 启动失败",
+                                                    error="safety_aborted", data=_gravity_failure(ctx, p_idx, st_res))
+                            missed_probes += 1
+                            ctx.log_fn("warn", f"精校位姿 #{p_idx} 启动失败，已跳过: {st_res.get('error')}")
+                            probe_res = {}
+                            break
+                        probe_res = {}
+                        try:
+                            t_wait0 = time.monotonic()
+                            while time.monotonic() - t_wait0 < 6.5:
+                                if _gravity_epoch(ctx) is not None and ctx.bridge.get_safety_status().safety_fault_epoch != _gravity_epoch(ctx):
+                                    return PluginResult(ok=False, summary="精校期间保护状态已变化，禁止续跑",
+                                                        error="safety_aborted", data=_gravity_failure(ctx, p_idx))
+                                if ctx.cancel_event.is_set():
+                                    ctx.bridge.stop_gravity_trim_probe("cancelled")
+                                    return PluginResult(ok=False, summary="自动重力/摩擦辨识已被人工取消", error="cancelled")
+                                probe_res = ctx.bridge.get_gravity_trim_probe()
+                                if probe_res.get("done"):
+                                    break
+                                time.sleep(0.05 if is_real_hw else 0.015)
+                        finally:
+                            if not probe_res.get("done"):
+                                ctx.bridge.stop_gravity_trim_probe("timeout_or_interrupted")
+                        if probe_res.get("ok") and probe_res.get("done"):
+                            break
+                        if is_real_hw:
+                            if ctx.bridge.get_safety_status().estop_latched or ctx.bridge.get_safety_status().m6_fault_latched:
+                                return PluginResult(ok=False, summary=f"精校位姿 #{p_idx} 安全保护触发",
+                                                    error="safety_aborted", data=_gravity_failure(ctx, p_idx, probe_res))
+                            if attempt == 0:
+                                ctx.log_fn("warn", f"精校位姿 #{p_idx} ({'+' if sgn > 0 else '-'}向) 首次未通过 ({probe_res.get('reason')})，重试 1 次…")
+                                time.sleep(0.25)
+                    if probe_res.get("ok") and probe_res.get("done"):
+                        dir_outcomes[sgn] = probe_res
+                        prev_p = _measured(ctx, qt_arr)
+                    elif is_real_hw:
+                        missed_probes += 1
+                        ctx.log_fn("warn", f"精校位姿 #{p_idx} ({'+' if sgn > 0 else '-'}向) 采集未通过: {probe_res.get('reason')}")
+                        break
+                    elif not st_res.get("ok", False):
+                        break
+
+                if not (1 in dir_outcomes and -1 in dir_outcomes):
                     break
 
-            if 1 in dir_outcomes and -1 in dir_outcomes:
                 rp, rn = dir_outcomes[1], dir_outcomes[-1]
                 ff_p = np.asarray(rp["tau_ff_med_nm"][:6], dtype=np.float64)
                 ff_n = np.asarray(rn["tau_ff_med_nm"][:6], dtype=np.float64)
@@ -1177,7 +1437,14 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                 act_p = np.asarray(rp.get("tau_act_med_nm", [0.0] * 6)[:6], dtype=np.float64)
                 act_n = np.asarray(rn.get("tau_act_med_nm", [0.0] * 6)[:6], dtype=np.float64)
                 kp_err_avg = 0.5 * (kp_p + kp_n)
-                if float(np.max(np.abs(kp_err_avg[1:5]))) <= 0.22:
+                max_kp_err = float(np.max(np.abs(kp_err_avg[1:5])))
+                kp_ok = bool(
+                    abs(float(kp_err_avg[1])) <= 0.32
+                    and abs(float(kp_err_avg[2])) <= 0.32
+                    and abs(float(kp_err_avg[3])) <= 0.18
+                    and abs(float(kp_err_avg[4])) <= 0.18
+                )
+                if kp_ok:
                     q_avg = 0.5 * (
                         np.asarray(rp.get("q_act_med_rad", pr["q_rad"])[:6], dtype=np.float64)
                         + np.asarray(rn.get("q_act_med_rad", pr["q_rad"])[:6], dtype=np.float64)
@@ -1207,10 +1474,21 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
                         f"J2={tau_ff_true[1]:+.2f} (±{abs(fc_est[1]):.2f}, kp残差={kp_err_avg[1]:+.3f}) · "
                         f"J3={tau_ff_true[2]:+.2f} · J4={tau_ff_true[3]:+.2f} · J5={tau_ff_true[4]:+.2f} Nm",
                     )
+                    break
+                axis_str = (
+                    f"J2={kp_err_avg[1]:+.3f}, J3={kp_err_avg[2]:+.3f}, "
+                    f"J4={kp_err_avg[3]:+.3f}, J5={kp_err_avg[4]:+.3f}"
+                )
+                if is_real_hw and pose_attempt == 0:
+                    ctx.log_fn(
+                        "warn",
+                        f"精校位姿 #{p_idx} ({pr['label']}) kp 残差超限 (max={max_kp_err:.3f}; J2/J3<=0.32, J4/J5<=0.18 Nm; {axis_str})，降速重试 1 次…",
+                    )
+                    time.sleep(0.25)
                 else:
                     ctx.log_fn(
                         "warn",
-                        f"精校位姿 #{p_idx} kp 残差超限 ({float(np.max(np.abs(kp_err_avg[1:5]))):.3f} > 0.22 Nm)，该点未采纳",
+                        f"精校位姿 #{p_idx} ({pr['label']}) kp 残差超限 (max={max_kp_err:.3f}; J2/J3<=0.32, J4/J5<=0.18 Nm; {axis_str})，该点未采纳",
                     )
 
         if len(trim_probe_results) >= 3:
@@ -1271,6 +1549,10 @@ def _collect_gravity(ctx: PluginExecutionContext, params: dict[str, Any]) -> Plu
         gravity_jacobians=jg_s1,
         write_snapshot=not is_real_hw,
         defer_snapshot=is_real_hw,
+        arm6_static_regressor_fn=dyn.arm6_static_gravity_regressor,
+        static_regressor_fn=dyn.static_gravity_regressor,
+        payload_regressor_fn=dyn.payload_gravity_regressor,
+        gravity_fn=dyn.gravity,
     )
     if is_real_hw:
         ctx.gravity_fit_artifact = fit
@@ -1457,16 +1739,27 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
     n_val = int(np.clip(int(params.get("n_val_segments", 2)), 1, 4))
     filter_cutoff_hz = float(params.get("filter_cutoff_hz", 2.5))
     trim_edges = int(np.clip(int(params.get("trim_edges", 80)), 0, 200))
-    default_spd = 0.5 if phase == "half_speed_test" else 1.0
-    speed_scale = float(np.clip(float(params.get("speed_scale", default_spd)), 0.2, 1.0))
-    max_vel = float(np.clip(float(params.get("max_vel_rad_s", 1.0)) * speed_scale, 0.25, 1.35))
-    max_acc = float(np.clip(float(params.get("max_acc_rad_s2", 3.5)) * speed_scale, 0.5, 4.5))
+    if not np.isfinite([float(params.get(k, default)) for k, default in (
+            ("max_vel_rad_s", 1.), ("max_acc_rad_s2", 3.5), ("amp_scale", .85), ("seg_period_s", 6.))]).all():
+        return PluginResult(ok=False, error="invalid_trajectory", summary="轨迹参数必须为有限数值", data={"phase": phase})
+    if phase not in {"preflight", "half_speed_test", "full_collect_and_id"}:
+        return PluginResult(ok=False, error="invalid_phase", summary="阶段二动作无效", data={"phase": phase})
+    speed_scale = .5 if phase == "half_speed_test" else 1.
+    if float(params.get("speed_scale", speed_scale)) != speed_scale:
+        return PluginResult(ok=False, error="invalid_speed", summary="半速试跑固定为 0.5x，正式采集固定为 1.0x", data={"phase": phase})
+    base_vel = float(np.clip(float(params.get("max_vel_rad_s", 1.0)), .25, 1.))
+    base_acc = float(np.clip(float(params.get("max_acc_rad_s2", 3.5)), .5, 3.5))
+    max_vel = base_vel * speed_scale
     apply_to_rt = bool(params.get("apply_to_rt", True))
     enable_traj_dyn_ff = bool(params.get("enable_traj_dyn_ff", False))
     fric_assist_scale = float(np.clip(float(params.get("free_teach_fric_assist_scale", robot.mit_v15.free_teach_fric_assist_scale)), 0.0, 0.50))
 
     is_real_hw = ctx.bridge.backend_name == "real"
     if is_real_hw and phase != "preflight":
+        if not max_vel <= float(params.get("max_speed_rad_s", 1.)):
+            return PluginResult(ok=False, error="speed_limit", summary="任务限速低于预检轨迹，请调整轨迹参数后重新预检", data={"phase": phase})
+        if ctx.execution_mode not in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
+            return PluginResult(ok=False, error="invalid_execution_mode", summary="动态辨识需要真机执行模式", data={"phase": phase})
         st0 = _measured_state(ctx)
     else:
         st0 = ctx.bridge.read_joint_state() or ctx.belief.joint_state
@@ -1477,21 +1770,122 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
 
     wall = RightWall.from_robot(robot)
     if is_real_hw and not wall.check_acceptance(robot) and phase != "preflight":
-        return PluginResult(ok=False, summary=wall.acceptance_reason, error="right_wall")
-    bundle = generate_fourier_excitation_trajectories(
-        dyn,
-        wall_margin_m=wall.margin,
-        mjcf_path=mjcf_path,
-        safety_cfg=robot.safety_shield,
-        q_home=q_home,
-        n_train_segments=n_train,
-        n_val_segments=n_val,
-        sample_dt=0.02,
-        max_vel=max_vel,
-        max_acc=max_acc,
-        amp_scale=float(params.get("amp_scale", 0.85)),
+        return PluginResult(ok=False, summary=wall.acceptance_reason, error="right_wall", data={"phase": phase})
+    options = dict(
+        wall_margin_m=wall.margin, wall_delay_s=wall.delay, wall_decel_rad_s2=wall.decel,
+        mjcf_path=mjcf_path, safety_cfg=robot.safety_shield, q_home=q_home,
+        n_train_segments=n_train, n_val_segments=n_val, sample_dt=.02,
+        amp_scale=float(params.get("amp_scale", .85)),
         seg_period_s=float(params.get("seg_period_s", 6.0 if is_real_hw else 4.0)),
+        commissioning=True,
     )
+    epoch = ctx.bridge.get_safety_status().safety_fault_epoch if is_real_hw else None
+    coulomb_v0 = float(params.get("coulomb_v0", .05))
+    if (not np.isfinite([filter_cutoff_hz, coulomb_v0]).all() or min(filter_cutoff_hz, coulomb_v0,
+            options["amp_scale"], options["seg_period_s"]) <= 0):
+        return PluginResult(ok=False, error="invalid_trajectory", summary="激励幅值、周期和辨识参数须为正数", data={"phase": phase})
+
+    def plan_key():
+        runtime = ctx.bridge.get_calibration_runtime() if is_real_hw else None
+        if is_real_hw and (not runtime.get("ok") or runtime.get("dynamic_tracking") != tracking_config(robot)):
+            raise RuntimeError("实时层与阶段二预检的控制版本或参数不一致，禁止执行")
+        return (robot.model_dump_json(), runtime, wall.signature, wall.margin, wall.delay, wall.decel,
+                epoch, n_train, n_val, base_vel, base_acc, filter_cutoff_hz, trim_edges, coulomb_v0, options["amp_scale"], options["seg_period_s"])
+
+    def prepare(scale, *, preferred_seed: int | None = None):
+        fallback: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        base_seeds = (42, 43, 44, 45, 46)
+        if preferred_seed is not None and preferred_seed in base_seeds:
+            seeds = (preferred_seed,) + tuple(s for s in base_seeds if s != preferred_seed)
+        else:
+            seeds = base_seeds
+        for seed in seeds:
+            if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                raise RuntimeError("已取消阶段二预检")
+            try:
+                candidate = generate_fourier_excitation_trajectories(
+                    dyn, **options, max_vel=base_vel * scale, max_acc=base_acc * scale, seed=seed)
+                report = candidate["preflight_report"]
+                if not report["ok"]:
+                    raise ValueError("动态轨迹几何或制动余量不足")
+                headroom_ok = True
+                if is_real_hw:
+                    if scale == 1.:
+                        quality = excitation_quality(dyn, candidate["train"], filter_cutoff_hz, trim_edges, coulomb_v0)
+                        report["excitation"] = quality
+                        if not quality["sufficient"] or quality["issues"]:
+                            raise ValueError(f"正式轨迹激励不足（{quality['grade']}，{quality['issues']}）")
+                        if "min_qdd_rad_s2" in quality and "cond_norm" in quality:
+                            min_qdd = float(quality.get("min_qdd_rad_s2", 0.0))
+                            cond_n = float(quality.get("cond_norm", 1e9))
+                            headroom_ok = bool(min_qdd >= 1.05 and cond_n <= 680.0)
+                        else:
+                            headroom_ok = True
+                        report["headroom_ok"] = headroom_ok
+                        if not headroom_ok:
+                            report["selected_seed"] = seed
+                            if fallback is None:
+                                fallback = candidate
+                            ctx.log_fn(
+                                "info",
+                                f"阶段二候选轨迹 seed={seed} 通过硬门禁，但激励余量偏紧 "
+                                f"(min_qdd={report['excitation'].get('min_qdd_rad_s2')}, cond={report['excitation'].get('cond_norm')})，继续优选…",
+                            )
+                            continue
+                    report["replay"] = {
+                        f"{split}_{jitter}": replay_dynamic(
+                            dyn, robot, wall, candidate[split]["q"], base_vel * scale, jitter=jitter)
+                        for split in ("train", "val") for jitter in (False, True)
+                    }
+                    report["min_stop_clearance_m"] = min(
+                        item["min_stop_m"] for item in report["replay"].values())
+                report["selected_seed"] = seed
+                return candidate
+            except (TrackingAbort, ValueError) as exc:
+                last_exc = exc
+                ctx.log_fn("warning", f"阶段二候选轨迹 {seed} 未通过预检：{exc}")
+        if fallback is not None:
+            report = fallback["preflight_report"]
+            if is_real_hw and "replay" not in report:
+                report["replay"] = {
+                    f"{split}_{jitter}": replay_dynamic(
+                        dyn, robot, wall, fallback[split]["q"], base_vel * scale, jitter=jitter)
+                    for split in ("train", "val") for jitter in (False, True)
+                }
+                report["min_stop_clearance_m"] = min(
+                    item["min_stop_m"] for item in report["replay"].values())
+            return fallback
+        assert last_exc is not None
+        raise last_exc
+
+    key = plan_key()
+    session = getattr(ctx.bridge, "dynamic_preflight", None)
+    if not is_real_hw:
+        bundle = prepare(speed_scale)
+    elif phase == "preflight":
+        ctx.bridge.dynamic_preflight = None
+        bundle = prepare(1.)
+        chosen_seed = bundle["preflight_report"].get("selected_seed")
+        half = prepare(.5, preferred_seed=chosen_seed)
+        bundle["preflight_report"]["half_speed"] = half["preflight_report"]
+        sf = ctx.bridge.get_safety_status()
+        if (wall.accepted and not sf.estop_latched and not sf.m6_fault_latched
+                and sf.safety_fault_epoch == epoch and plan_key() == key
+                and not (ctx.cancel_event and ctx.cancel_event.is_set())):
+            session = dict(key=key, half=half, full=bundle, passed=False)
+        else:
+            session = None
+    elif not session or session["key"] != key:
+        return PluginResult(ok=False, error="preflight_required", summary="请按当前装配、控制参数与安全状态重新执行阶段二预检", data={"phase": phase})
+    elif phase == "half_speed_test":
+        session["passed"] = session["half_complete"] = False
+        bundle = session["half"]
+    elif not session["passed"]:
+        return PluginResult(ok=False, error="half_speed_required", summary="半速试跑尚未成功，禁止正式采集", data={"phase": phase})
+    else:
+        session["passed"] = session["half_complete"] = False
+        bundle = session["full"]
     rep = dict(bundle["preflight_report"])
     train_traj = bundle["train"]
     val_traj = bundle["val"]
@@ -1504,6 +1898,12 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
     preview = [[round(float(v), 5) for v in row] for row in train_traj["q"][::4]]
 
     if phase == "preflight":
+        if is_real_hw:
+            if session is None or (ctx.cancel_event and ctx.cancel_event.is_set()):
+                return PluginResult(ok=False, error="preflight_invalid",
+                                    summary=wall.acceptance_reason or "现场验收、装配或安全状态已变化，请重新预检",
+                                    data={"phase": "preflight"})
+            ctx.bridge.dynamic_preflight = session
         return PluginResult(
             ok=bool(rep["ok"]),
             summary=(
@@ -1521,9 +1921,19 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         )
 
     if not rep["ok"]:
+        stop_v = int(rep.get("stop_margin_violations", 0) or 0)
+        col_v = int(rep.get("self_collision_violations", 0) or 0)
+        parts = []
+        if col_v:
+            parts.append(f"自碰撞 {col_v} 处")
+        if stop_v:
+            min_clr = rep.get("min_stop_clearance_m")
+            clr_txt = f"（最小制动余量 {min_clr * 1000:.1f} mm）" if min_clr is not None else ""
+            parts.append(f"右墙动态制动余量违规 {stop_v} 处{clr_txt}")
+        detail_txt = "，".join(parts) if parts else f"自碰撞 {col_v} 处"
         return PluginResult(
             ok=False,
-            summary=f"阶段二动态激励离线预检未通过（自碰撞 {rep['self_collision_violations']} 处），已禁止上机执行",
+            summary=f"阶段二动态激励离线预检未通过（{detail_txt}），已禁止上机执行",
             data={"phase": phase, "preflight_report": rep},
             error="preflight_collision",
         )
@@ -1533,9 +1943,9 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         return blocked
 
     def _stream_and_record(traj: dict[str, Any], label: str) -> dict[str, Any] | PluginResult:
-        q_seq = [[round(float(v), 5) for v in row] for row in traj["q"]]
+        q_seq = np.asarray(traj["q"], float).tolist()
         if not q_seq:
-            return PluginResult(ok=False, summary=f"{label} 轨迹为空", error="empty_traj")
+            return PluginResult(ok=False, summary=f"{label} 轨迹为空", error="empty_traj", data={"phase": phase})
         st_cur = _measured_state(ctx) if is_real_hw else (ctx.bridge.read_joint_state() or st0)
         q_cur = np.asarray(st_cur.q_act_rad, dtype=np.float64)
         q_entry = np.asarray(q_seq[0], dtype=np.float64)
@@ -1548,74 +1958,146 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         q_leg_prev = q_cur
         for leg in entry_legs:
             q_leg_to = np.asarray(leg["q"], dtype=np.float64)
+            if is_real_hw and (not wall.check_acceptance(robot) or plan_key() != key):
+                return PluginResult(ok=False, error="preflight_required", summary="验收或控制参数已变化", data={"phase": phase})
+            span = float(np.max(np.abs(q_leg_to - q_leg_prev)))
+            for cap in (.14, .10, .07, .05):
+                speed = min(cap, float(leg["speed"]), max_vel)
+                duration = max(.4, 1.875 * span / speed, math.sqrt(5.774 * span / 1.75))
+                u = np.linspace(0., 1., math.ceil(duration / .02) + 1)[:, None]
+                entry = q_leg_prev + (10*u**3 - 15*u**4 + 6*u**5) * (q_leg_to - q_leg_prev)
+                try:
+                    if is_real_hw:
+                        for jitter in (False, True):
+                            replay_dynamic(dyn, robot, wall, entry, speed, jitter=jitter)
+                    break
+                except TrackingAbort as exc:
+                    if cap == .05:
+                        return PluginResult(ok=False, error="entry_unsafe", summary=f"起点过渡预检失败（{exc}）", data={"phase": phase})
             mv0 = ctx.bridge.stream_joint_trajectory(
-                _smooth_interp(q_leg_prev, q_leg_to, steps=20 if is_real_hw else 4),
-                gripper_deg=float(st0.gripper_deg),
-                holder="dynamic_sdp_sysid",
-                mode=ControlMode.TRAJ_TRACK,
-                max_speed_rad_s=float(leg["speed"]),
-                cbf_enabled=False,
-                dt_s=0.02 if is_real_hw else 0.004,
-                dry_run=False,
-                cancel_event=ctx.cancel_event,
-                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-                arrival_tol_rad=0.06,
-                check_gripper_arrival=False,
-                send_vel_ff=True,
+                entry.tolist(), gripper_deg=float(st0.gripper_deg),
+                holder="dynamic_sdp_sysid", mode=ControlMode.TRAJ_TRACK,
+                max_speed_rad_s=speed, cbf_enabled=False, dt_s=.02,
+                dry_run=False, cancel_event=ctx.cancel_event,
+                require_arrival=True, wait_for_arrival=True, arrival_tol_rad=.04,
+                check_gripper_arrival=False, send_vel_ff=True, expected_safety_epoch=epoch,
             )
             if not mv0.get("ok", False):
-                return PluginResult(ok=False, summary=f"过渡至 {label} 起点失败 ({mv0.get('error')})", error=str(mv0.get("error", "entry_failed")))
-            st_after = ctx.bridge.read_joint_state() if is_real_hw else None
-            q_leg_prev = np.asarray(st_after.q_act_rad, dtype=np.float64) if st_after is not None else q_leg_to
+                return PluginResult(
+                    ok=False,
+                    summary=f"过渡至 {label} 起点失败 ({mv0.get('error')})",
+                    error=str(mv0.get("error", "entry_failed")),
+                    data={"phase": phase, "safety": mv0.get("safety")},
+                )
+            q_leg_prev = np.asarray(_measured_state(ctx).q_act_rad) if is_real_hw else q_leg_to
 
+        if is_real_hw and (not wall.check_acceptance(robot) or plan_key() != key):
+            return PluginResult(ok=False, error="preflight_required", summary="进入轨迹前控制参数变化，请重新预检", data={"phase": phase})
         rec_t: list[float] = []
         rec_q: list[list[float]] = []
         rec_dq: list[list[float]] = []
         rec_tau: list[list[float]] = []
+        record_out: dict[str, Any] = {}
         rec_stop = threading.Event()
-        dt_stream = 0.02 if is_real_hw else 0.002
+        # The mock plant also runs in wall time. Compressing this 50 Hz trajectory
+        # by 10x multiplies feedforward velocity and trips the right-wall predictor.
+        dt_stream = 0.02
+        will_use_isolated = (
+            getattr(ctx.bridge, "rt_daemon", None) is None
+            and getattr(ctx.bridge, "_shm_cmd", None) is not None
+            and getattr(ctx.bridge, "_shm_state", None) is not None
+        )
 
         def _rec() -> None:
-            t0_r = time.monotonic()
+            t0_r: float | None = None
             last_stamp = 0
-            while not rec_stop.is_set() and not ctx.cancel_event.is_set():
+            while not rec_stop.is_set() and not (ctx.cancel_event and ctx.cancel_event.is_set()):
                 st = ctx.bridge.read_joint_state()
-                if st is not None and (not is_real_hw or (st.monotonic_ns > last_stamp and st.motors_enabled
+                if st is not None and (not is_real_hw or (
+                        st.active_mode == ControlMode.TRAJ_TRACK
+                        and st.monotonic_ns > last_stamp and st.motors_enabled
                         and not st.estop_latched and not st.m6_fault_latched
-                        and 0 <= time.monotonic_ns()-st.monotonic_ns <= 100_000_000)):
+                        and 0 <= time.monotonic_ns() - st.monotonic_ns <= 100_000_000)):
                     last_stamp = st.monotonic_ns
-                    rec_t.append((last_stamp * 1e-9 if is_real_hw else time.monotonic()) - t0_r)
+                    t_cur = (last_stamp * 1e-9 if is_real_hw else time.monotonic())
+                    if t0_r is None:
+                        t0_r = t_cur
+                    rec_t.append(t_cur - t0_r)
                     rec_q.append(list(st.q_act_rad))
                     rec_dq.append(list(st.dq_act_rad_s))
                     rec_tau.append(list(st.tau_act_nm))
                 time.sleep(0.015 if is_real_hw else 0.002)
 
-        th = threading.Thread(target=_rec, name=f"dyn-sdp-rec-{label}", daemon=True)
-        th.start()
+        th: threading.Thread | None = None
+        if not will_use_isolated:
+            th = threading.Thread(target=_rec, name=f"dyn-sdp-rec-{label}", daemon=True)
+            th.start()
         try:
             res_s = ctx.bridge.stream_joint_trajectory(
                 q_seq,
                 gripper_deg=float(st0.gripper_deg),
                 holder="dynamic_sdp_sysid",
                 mode=ControlMode.TRAJ_TRACK,
-                max_speed_rad_s=max(0.35, max_vel + 0.15),
+                max_speed_rad_s=max_vel, expected_safety_epoch=epoch,
                 cbf_enabled=False,
                 dt_s=dt_stream,
                 dry_run=False,
                 cancel_event=ctx.cancel_event,
-                require_arrival=ctx.bridge.backend_name == "real", wait_for_arrival=is_real_hw,
-                arrival_tol_rad=0.08,
+                require_arrival=True, wait_for_arrival=True,
+                arrival_tol_rad=0.04,
                 check_gripper_arrival=False,
                 send_vel_ff=True,
+                record_out=record_out,
             )
         finally:
             rec_stop.set()
-            th.join(timeout=1.0)
+            if th is not None:
+                th.join(timeout=1.0)
+
+        if record_out.get("send_gap_max_ms") is not None:
+            ctx.log_fn(
+                "info",
+                f"阶段二 {label} 独立 50Hz 推流抖动：p99={record_out.get('send_gap_p99_ms', 0):.2f} ms · "
+                f"max={record_out.get('send_gap_max_ms', 0):.2f} ms · 采样={record_out.get('recorded_samples', 0)} 帧",
+            )
 
         if not res_s.get("ok", False):
-            return PluginResult(ok=False, summary=f"动态轨迹 {label} 执行中止 ({res_s.get('error')})", error=str(res_s.get("error", "stream_aborted")))
+            err = str(res_s.get("error", "stream_aborted"))
+            if err == "watchdog_tripped":
+                summary_err = f"动态轨迹 {label} 触发 L0 通信看门狗超时，已自动切换安全保位 (watchdog_tripped)"
+            elif err == "estop_or_m6_latched":
+                reason = str((res_s.get("safety") or {}).get("reason") or err)
+                summary_err = f"动态轨迹 {label} 触发安全保护中止 ({reason})"
+            else:
+                summary_err = f"动态轨迹 {label} 执行中止 ({err})"
+            return PluginResult(
+                ok=False,
+                summary=summary_err,
+                error=err,
+                data={
+                    "phase": phase,
+                    "steps": int(res_s.get("steps") or 0),
+                    "safety": res_s.get("safety"),
+                    "send_gap_max_ms": res_s.get("send_gap_max_ms"),
+                    "send_gap_p99_ms": res_s.get("send_gap_p99_ms"),
+                },
+            )
 
-        if ctx.bridge.backend_name == "mock" or (not is_real_hw and float(np.std(rec_tau)) < 1e-4):
+        if record_out.get("source") == "isolated_shm_streamer" and "time" in record_out:
+            t_arr = np.asarray(record_out["time"], dtype=np.float64)
+            q_arr = np.asarray(record_out["q"], dtype=np.float64)
+            dq_arr = np.asarray(record_out["dq"], dtype=np.float64)
+            tau_arr = np.asarray(record_out["tau"], dtype=np.float64)
+        else:
+            t_arr = np.asarray(rec_t, dtype=np.float64)
+            q_arr = np.asarray(rec_q, dtype=np.float64)
+            dq_arr = np.asarray(rec_dq, dtype=np.float64)
+            tau_arr = np.asarray(rec_tau, dtype=np.float64)
+
+        if is_real_hw and (not res_s.get("arrived") or res_s.get("steps") != len(q_seq)
+                           or len(t_arr) < 2 or t_arr[-1] - t_arr[0] < .95 * float(traj["time"][-1])):
+            return PluginResult(ok=False, error="incomplete_recording", summary=f"{label} 未确认完整轨迹、到位或采样时长", data={"phase": phase})
+        if ctx.bridge.backend_name == "mock" or (not is_real_hw and len(tau_arr) > 0 and float(np.std(tau_arr)) < 1e-4):
             # Synthesize physically consistent dynamic train/val records on headless mock backend
             t_syn = np.asarray(traj["time"], dtype=np.float64)
             q_syn = np.asarray(traj["q"], dtype=np.float64)
@@ -1638,10 +2120,10 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
             return {"time": t_syn, "q": q_syn, "dq": qd_syn, "tau": tau_syn, "data_source": "sim_mock_rnea"}
 
         return {
-            "time": np.asarray(rec_t, dtype=np.float64),
-            "q": np.asarray(rec_q, dtype=np.float64),
-            "dq": np.asarray(rec_dq, dtype=np.float64),
-            "tau": np.asarray(rec_tau, dtype=np.float64),
+            "time": t_arr,
+            "q": q_arr,
+            "dq": dq_arr,
+            "tau": tau_arr,
             "data_source": "real_dynamic_stream" if is_real_hw else "mujoco_dynamic_stream",
         }
 
@@ -1650,6 +2132,33 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         half_out = _stream_and_record(train_traj, "half_speed")
         if isinstance(half_out, PluginResult):
             return half_out
+        if is_real_hw:
+            sf = ctx.bridge.get_safety_status()
+            reasons: list[str] = []
+            if sf.estop_latched:
+                reasons.append(f"estop={sf.estop_source or 'unknown'}")
+            if sf.m6_fault_latched:
+                reasons.append(f"m6={sf.m6_reason or 'unknown'}")
+            if sf.safety_fault_epoch != epoch:
+                reasons.append("epoch_changed")
+            if ctx.bridge.dynamic_preflight is not session:
+                reasons.append("session_cleared")
+            if ctx.cancel_event and ctx.cancel_event.is_set():
+                reasons.append("cancelled")
+            if not len(half_out["time"]):
+                reasons.append("empty_recording")
+            if not reasons and plan_key() != key:
+                reasons.append("plan_changed")
+            if reasons:
+                detail = ", ".join(reasons)
+                return PluginResult(
+                    ok=False,
+                    error="half_speed_invalid",
+                    summary=f"半速试跑状态已失效（{detail}）",
+                    data={"phase": phase, "safety": sf.model_dump(mode="json")},
+                )
+            # The graph engine commits this only after a successful terminal state.
+            session["half_complete"] = True
         return PluginResult(
             ok=True,
             summary=f"阶段二 {speed_scale:.2f}x 半速安全试跑通过（采集 {len(half_out['time'])} 帧 · 无碰撞/故障 · 未修改辨识参数）",
@@ -1673,7 +2182,7 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         return val_ds
 
     arm6_model = dyn.arm6_model_copy()
-    # Lock Stage-1 static gravity model if available & hash-valid; otherwise lock Stage-1 on canonical static base
+    # Lock Stage-1 calibrated static gravity (static_base_v2 OR legacy base_delta_v1/scale/bias) if active
     static_gravity_ctx: dict[str, Any] | None = None
     if (
         robot.mit_v15.gravity_model_mode == "static_base_v2"
@@ -1683,12 +2192,23 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         and train_ds.get("data_source") != "sim_mock_rnea"
     ):
         static_gravity_ctx = {
+            "mode": "static_base_v2",
             "idx_g": list(robot.mit_v15.gravity_static_base_cols),
             "pi_g": list(robot.mit_v15.gravity_static_base_params),
             "offset": list(robot.mit_v15.gravity_static_base_offset_nm[:6]),
         }
+    elif (
+        train_ds.get("data_source") != "sim_mock_rnea"
+        and hasattr(dyn, "eval_calibrated_static_gravity")
+        and dyn.eval_calibrated_static_gravity(q_home, robot.mit_v15) is not None
+    ):
+        ctx.log_fn("info", "阶段二已锁定阶段一实测重力补偿模型 (base_delta_v1 / legacy_calibrated)")
+        static_gravity_ctx = {
+            "mode": "legacy_calibrated",
+            "eval_fn": lambda qr: dyn.eval_calibrated_static_gravity(qr, robot.mit_v15),
+        }
     else:
-        # Build matched nominal 10-dim gravity lock if Stage-1 v2 was not yet run (or mock RNEA truth model)
+        # Build matched nominal 10-dim gravity lock if Stage-1 was not yet run (or mock RNEA truth model)
         q_nom_probe = np.asarray(train_ds["q"][::max(1, len(train_ds["q"]) // 40)], dtype=np.float64)
         Yg_nom = np.vstack([dyn.arm6_static_gravity_regressor(qr)[1:6, :] for qr in q_nom_probe])
         idx_g_nom, _, _ = cpqr_select_base_columns(Yg_nom)
@@ -1717,7 +2237,9 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
     val_overall = dyn_res["val_metrics"]["overall"]
     val_r2 = float(val_overall["r2"])
     all_spd = bool(spd_info.get("all_spd", False))
-    accepted = bool(all_spd and suff.get("rank", 0) >= suff.get("n_params", 1) and val_r2 >= (0.80 if is_real_hw else 0.90))
+    accepted = bool(all_spd and suff.get("rank", 0) >= suff.get("n_params", 1)
+                    and (not is_real_hw or (suff.get("sufficient") and not suff.get("issues")))
+                    and val_r2 >= (0.80 if is_real_hw else 0.90))
 
     fc_clamped = [
         round(float(np.clip(dyn_res["fc"][i], 0.0, HARD_MAX_FRICTION_COULOMB_NM[i])), 4)
@@ -1734,10 +2256,13 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
     yaml_path_str = ""
     npz_path_str = ""
     if ctx.cancel_event.is_set():
-        return PluginResult(ok=False, summary="已中止动力学拟合", error="cancelled")
+        return PluginResult(ok=False, summary="已中止动力学拟合", error="cancelled", data={"phase": phase})
     if accepted:
         if is_real_hw:
             _measured(ctx, None)
+            if (ctx.bridge.get_safety_status().safety_fault_epoch != epoch or not wall.check_acceptance(robot)
+                    or plan_key() != key):
+                return PluginResult(ok=False, error="safety_epoch_changed", summary="采集后装配或安全状态变化，未保存候选参数", data={"phase": phase})
         save_dir = (
             (get_assets_root() / "calibrations" / f"{robot.robot_id}_mock")
             if ctx.bridge.backend_name == "mock"
@@ -1745,11 +2270,25 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         )
         save_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        exp = export_param_id_npz(
+            save_dir,
+            robot_id=robot.robot_id,
+            compiled_hash=asset_hash,
+            urdf_path=str(robot.assets.urdf),
+            static_result=static_gravity_ctx,
+            dynamic_result=dyn_res,
+        )
+        npz_path_str = str(exp.get("dynamic_npz_path", ""))
         sdp_payload = {
             "robot_id": robot.robot_id,
             "timestamp_utc": ts,
+            "accepted": True,
             "two_stage": bool(dyn_res["two_stage"]),
+            "gravity_lock_mode": str((static_gravity_ctx or {}).get("mode") or ("joint" if not dyn_res["two_stage"] else "static_base_v2")),
             "compiled_hash": asset_hash,
+            "coulomb_v0": float(params.get("coulomb_v0", 0.05)),
+            "free_teach_fric_assist_scale": fric_assist_scale,
+            "dynamic_npz_path": npz_path_str,
             "data_sufficiency": suff,
             "spd_info": spd_info,
             "train_metrics": dyn_res["train_metrics"],
@@ -1762,22 +2301,35 @@ def _run_dynamic_sdp_sysid_plugin(ctx: PluginExecutionContext, params: dict[str,
         yaml_p = save_dir / "dynamics_sdp_latest.yaml"
         yaml_p.write_text(yaml.safe_dump(sdp_payload, sort_keys=False), encoding="utf-8")
         yaml_path_str = str(yaml_p)
-        exp = export_param_id_npz(
-            save_dir,
-            robot_id=robot.robot_id,
-            compiled_hash=asset_hash,
-            urdf_path=str(robot.assets.urdf),
-            static_result=static_gravity_ctx,
-            dynamic_result=dyn_res,
-        )
-        npz_path_str = str(exp.get("dynamic_npz_path", ""))
 
         if is_real_hw:
-            return PluginResult(ok=True, summary="动态模型通过离线验证，已暂存候选参数，尚未加载至真机",
-                                data=dict(phase=phase, accepted=True, applied_to_rt=False,
-                                          profile_persisted=False, requires_hover_validation=True,
-                                          val_metrics=dyn_res["val_metrics"], yaml_path=yaml_path_str,
-                                          dynamic_npz_path=npz_path_str))
+            return PluginResult(
+                ok=True,
+                summary=(
+                    f"阶段二物理可行性 SDP 全动力学辨识通过并已暂存候选模型"
+                    f"（cond={suff['cond_norm']} · 验证 RMSE={val_overall['rmse_nm']:.4f} Nm · R²={val_r2:.4f} · "
+                    f"M(q)正定={spd_info['n_spd']}/{spd_info['n_poses']}，请点击「④ 验证并应用候选模型」生效）"
+                ),
+                data={
+                    "phase": "full_collect_and_id",
+                    "accepted": True,
+                    "two_stage": bool(dyn_res["two_stage"]),
+                    "applied_to_rt": False,
+                    "profile_persisted": False,
+                    "requires_hover_validation": True,
+                    "candidate_ready": True,
+                    "data_sufficiency": suff,
+                    "spd_info": spd_info,
+                    "train_metrics": dyn_res["train_metrics"],
+                    "val_metrics": dyn_res["val_metrics"],
+                    "val_cad_metrics": dyn_res["val_cad_metrics"],
+                    "fv_nms_rad": fv_clamped,
+                    "fc_nm": fc_clamped,
+                    "pi_phys_len": len(pi_phys_list),
+                    "yaml_path": yaml_path_str,
+                    "dynamic_npz_path": npz_path_str,
+                },
+            )
         robot.mit_v15.dynamics_identified_enable = True
         robot.mit_v15.dynamics_pi_phys = pi_phys_list
         robot.mit_v15.dynamics_pi_phys_hash = asset_hash
@@ -1988,7 +2540,7 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
                 mode=ControlMode.TRAJ_TRACK, max_speed_rad_s=leg["speed"], cbf_enabled=False,
                 dt_s=0.02, dry_run=False, cancel_event=ctx.cancel_event,
                 require_arrival=is_real_hw, wait_for_arrival=True,
-                arrival_tol_rad=0.04 if is_real_hw else 0.05, wait_in_mock=True,
+                arrival_tol_rad=0.032 if is_real_hw else 0.05, wait_in_mock=True,
                 check_gripper_arrival=False,
                 send_vel_ff=is_real_hw,
                 validate_stop_preview=is_real_hw,
@@ -2031,7 +2583,7 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
 
         st_ref = ctx.bridge.read_joint_state() or ctx.belief.joint_state
         q_ref = np.asarray(st_ref.q_act_rad[:6], dtype=np.float64)
-        if is_real_hw and np.max(np.abs(_measured(ctx, None)-q_test)) > .04:
+        if is_real_hw and np.max(np.abs(_measured(ctx, None)-q_test)) > .055:
             return PluginResult(ok=False, summary="悬停起点实测偏差过大", error="position_error")
         tcp_ref_z = float(st_ref.tcp_pos_m[2])
 
@@ -2040,7 +2592,9 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
         hold_tau_act_samples: list[np.ndarray] = []
         hold_tau_ff_samples: list[np.ndarray] = []
         n_hold_samples = 10 if is_real_hw else 3
-        for hs_i in range(n_hold_samples):
+        max_hold_polls = 16 if is_real_hw else 3
+        min_hold_samples = 8 if is_real_hw else 1
+        for hs_i in range(max_hold_polls):
             st_h = ctx.bridge.read_joint_state()
             if st_h is not None:
                 if len(getattr(st_h, "tau_cmd_nm", [])) >= 6:
@@ -2049,7 +2603,9 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
                     hold_tau_act_samples.append(np.asarray(st_h.tau_act_nm[:6], dtype=np.float64))
                 if len(getattr(st_h, "tau_ff_nm", [])) >= 6:
                     hold_tau_ff_samples.append(np.asarray(st_h.tau_ff_nm[:6], dtype=np.float64))
-            if hs_i + 1 < n_hold_samples:
+            if len(hold_tau_act_samples) >= n_hold_samples:
+                break
+            if hs_i + 1 < max_hold_polls:
                 time.sleep(0.04 if is_real_hw else 0.004)
         tau_cmd_med = (
             np.median(np.asarray(hold_tau_cmd_samples, dtype=np.float64), axis=0)
@@ -2115,10 +2671,24 @@ def _run_gravity_comp_test_plugin(ctx: PluginExecutionContext, params: dict[str,
                 f"vs 前馈 {tau_ff_exp[worst_pitch_idx]:+.2f} Nm（偏差 {hold_err_vec[worst_pitch_idx]:+.2f} Nm，预计{dir_zh}）",
             )
 
-        if is_real_hw and (len(hold_tau_act_samples) != n_hold_samples
-                           or np.max(np.abs(hold_err_vec[1:5])) > 1.25
-                           or np.max(np.abs(_measured(ctx, q_test) - q_test)) > .04):
-            return PluginResult(ok=False, summary="悬停前位置或保位力矩偏差过大，禁止释放", error="hover_precheck")
+        if is_real_hw:
+            pre_pos_err = float(np.max(np.abs(_measured(ctx, q_test) - q_test)))
+            pre_tau_err = float(np.max(np.abs(hold_err_vec[1:5])))
+            pre_fail_reasons: list[str] = []
+            if len(hold_tau_act_samples) < min_hold_samples:
+                pre_fail_reasons.append(f"samples={len(hold_tau_act_samples)}<{min_hold_samples}")
+            if pre_tau_err > 1.35:
+                pre_fail_reasons.append(f"hold_err={pre_tau_err:.2f}Nm>1.35Nm")
+            if pre_pos_err > 0.055:
+                pre_fail_reasons.append(f"pos_err={pre_pos_err:.3f}rad>0.055rad")
+            if pre_fail_reasons:
+                reason_str = ", ".join(pre_fail_reasons)
+                ctx.log_fn("warn", f"[悬停预检拦截 · {pose_label}] {reason_str}")
+                return PluginResult(
+                    ok=False,
+                    summary=f"悬停前位置或保位力矩偏差过大，禁止释放 ({reason_str})",
+                    error="hover_precheck",
+                )
         ctx.log_fn(
             "info",
             f"切换至零刚度重力补偿悬停 [{p_idx}/{len(test_poses)} · {pose_label}]（{hover_duration_s:.1f}s），请勿触碰机械臂…",

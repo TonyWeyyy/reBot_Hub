@@ -151,7 +151,7 @@ def compile_mjcf_from_urdf(
     for comp in assembled.attached_components:
         parent_body = spec.body(comp.parent_link)
         if parent_body is None:
-            parent_body = spec.body("link6")
+            raise ValueError(f"找不到父连杆 {comp.parent_link}")
         child = parent_body.add_body(
             name=f"attach_{comp.component_id}",
             pos=list(comp.mount_xyz_m),
@@ -171,7 +171,12 @@ def compile_mjcf_from_urdf(
             child.inertia, child.iquat = vals.tolist(), quat.tolist()
             for collision in (False, True):
                 mesh = comp.mesh_name + ("_hull" if collision else "")
-                spec.add_mesh(name=mesh, file=str(CAD/(mesh+".stl")))
+                source = CAD / (mesh + ".stl")
+                if comp.category == "custom":
+                    mesh = "custom_" + mesh
+                    suffix = "_collision_hull.stl" if collision else "_visual.stl"
+                    source = assembled.output_dir / "custom_meshes" / (comp.component_id + suffix)
+                spec.add_mesh(name=mesh, file=str(source.resolve()))
                 child.add_geom(name=f"geom_{comp.component_id}_" + ("collision" if collision else "visual"),
                                type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh,
                                rgba=[0,0,0,0] if collision else list(comp.rgba), group=3 if collision else 2,

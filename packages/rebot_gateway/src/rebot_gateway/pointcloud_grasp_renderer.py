@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 from typing import Any
@@ -454,40 +455,44 @@ class PointCloudGraspRenderer:
         selected_idx = int(scene_in["selected_idx"])
         in_base = bool(scene_in["in_base_frame"])
         meshes_out: list[tuple[np.ndarray, np.ndarray, bool, int]] = []
-        try:
-            from graspnetAPI import GraspGroup  # noqa: PLC0415
+        if "graspnetAPI" in sys.modules:
+            try:
+                from graspnetAPI import GraspGroup  # noqa: PLC0415
 
-            gg = GraspGroup(grasp_arr)
-            if scene_in["use_snap"]:
-                T_c2b = scene_in["t_cam2base"]
-                if in_base and _is_valid_transform(T_c2b):
-                    gg.transform(T_c2b)
-                else:
-                    gg.transform(DISPLAY_FLIP_X)
-            o3d_meshes = gg[:12].to_open3d_geometry_list()
-            for gi, gm in enumerate(o3d_meshes):
-                verts = np.asarray(gm.vertices, dtype=np.float64)
-                tris = np.asarray(gm.triangles, dtype=np.int32)
-                is_best = gi == selected_idx or (selected_idx < 0 and gi == 0)
-                meshes_out.append((verts, tris, is_best, gi))
-            return meshes_out
-        except Exception:
-            # Pure-NumPy 3D gripper fallback when graspnetAPI is unavailable
-            T_c2b = scene_in["t_cam2base"]
-            T_use = (
-                T_c2b
-                if (scene_in["use_snap"] and in_base and _is_valid_transform(T_c2b))
-                else (DISPLAY_FLIP_X if scene_in["use_snap"] else np.eye(4, dtype=np.float64))
-            )
-            for gi, row in enumerate(grasp_arr[:12]):
-                R_g = row[4:13].reshape(3, 3)
-                t_g = row[13:16]
-                R_w = T_use[:3, :3] @ R_g
-                t_w = T_use[:3, :3] @ t_g + T_use[:3, 3]
-                verts, tris = _build_numpy_gripper_verts_tris(R_w, t_w, float(row[1]), float(row[3]))
-                is_best = gi == selected_idx or (selected_idx < 0 and gi == 0)
-                meshes_out.append((verts, tris, is_best, gi))
-            return meshes_out
+                gg = GraspGroup(grasp_arr)
+                if scene_in["use_snap"]:
+                    T_c2b = scene_in["t_cam2base"]
+                    if in_base and _is_valid_transform(T_c2b):
+                        gg.transform(T_c2b)
+                    else:
+                        gg.transform(DISPLAY_FLIP_X)
+                o3d_meshes = gg[:12].to_open3d_geometry_list()
+                for gi, gm in enumerate(o3d_meshes):
+                    verts = np.asarray(gm.vertices, dtype=np.float64)
+                    tris = np.asarray(gm.triangles, dtype=np.int32)
+                    is_best = gi == selected_idx or (selected_idx < 0 and gi == 0)
+                    meshes_out.append((verts, tris, is_best, gi))
+                return meshes_out
+            except Exception:
+                pass
+
+        # Fast pure-NumPy 3D gripper path when graspnetAPI is not already imported
+        # (avoids >230ms cold import lock / GIL stalls during RT motion streaming).
+        T_c2b = scene_in["t_cam2base"]
+        T_use = (
+            T_c2b
+            if (scene_in["use_snap"] and in_base and _is_valid_transform(T_c2b))
+            else (DISPLAY_FLIP_X if scene_in["use_snap"] else np.eye(4, dtype=np.float64))
+        )
+        for gi, row in enumerate(grasp_arr[:12]):
+            R_g = row[4:13].reshape(3, 3)
+            t_g = row[13:16]
+            R_w = T_use[:3, :3] @ R_g
+            t_w = T_use[:3, :3] @ t_g + T_use[:3, 3]
+            verts, tris = _build_numpy_gripper_verts_tris(R_w, t_w, float(row[1]), float(row[3]))
+            is_best = gi == selected_idx or (selected_idx < 0 and gi == 0)
+            meshes_out.append((verts, tris, is_best, gi))
+        return meshes_out
 
     def _render_cpu_3d(self, scene_in: dict[str, Any], yaw_deg: float, pitch_deg: float) -> np.ndarray:
         w, h = self.width, self.height

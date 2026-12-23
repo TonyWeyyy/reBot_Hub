@@ -50,7 +50,7 @@ def visual_grasp_scope():
 
 def graph_scope(plugins):
     ids = set(plugins)
-    if any((s or "").startswith("grasp.") for s in ids):
+    if any((s or "").startswith(("grasp.", "sorting.")) for s in ids):
         return MotionSafetyScope.GRASP
     if ids.intersection({"calibration.auto_gravity_friction", "calibration.dynamic_sdp_sysid",
                          "calibration.gravity_comp_test"}):

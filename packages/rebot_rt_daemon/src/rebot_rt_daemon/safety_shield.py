@@ -123,6 +123,23 @@ class SafetyShield:
         dy = float(tcp_pos[1]) - float(exempt_center[1])
         return math.hypot(dx, dy) <= self.cfg.exempt_radius_m
 
+    def _effective_max_radius(
+        self, tcp_pos: np.ndarray, exempt_center: tuple[float, float, float] | None
+    ) -> float:
+        base_r = float(self.cfg.workspace_max_radius_m)
+        if exempt_center is None or not self._in_grasp_exempt_cylinder(tcp_pos, exempt_center):
+            return base_r
+        r_ex = math.hypot(float(exempt_center[0]), float(exempt_center[1]))
+        return max(base_r, min(0.64, r_ex + 0.02))
+
+    def _effective_ws_max(
+        self, tcp_pos: np.ndarray, exempt_center: tuple[float, float, float] | None
+    ) -> np.ndarray:
+        ws_hi = self.ws_max.copy()
+        if exempt_center is not None and self._in_grasp_exempt_cylinder(tcp_pos, exempt_center):
+            ws_hi[0] = max(float(ws_hi[0]), min(0.64, float(exempt_center[0]) + 0.02))
+        return ws_hi
+
     def check_hard_workspace_breach(
         self, tcp_pos: np.ndarray, exempt_center: tuple[float, float, float] | None = None
     ) -> bool:
@@ -131,10 +148,10 @@ class SafetyShield:
         m = self.cfg.hard_wall_margin_m
         z_floor = self.cfg.table_z_m if self._in_grasp_exempt_cylinder(tcp_pos, exempt_center) else self.ws_min[2]
         lo = np.array([self.ws_min[0] - m, self.ws_min[1] - m, z_floor - m])
-        hi = self.ws_max + m
+        hi = self._effective_ws_max(tcp_pos, exempt_center) + m
         if np.any(tcp_pos < lo) or np.any(tcp_pos > hi):
             return True
-        if math.hypot(float(tcp_pos[0]), float(tcp_pos[1])) > self.cfg.workspace_max_radius_m + m:
+        if math.hypot(float(tcp_pos[0]), float(tcp_pos[1])) > self._effective_max_radius(tcp_pos, exempt_center) + m:
             return True
         return False
 
@@ -226,15 +243,17 @@ class SafetyShield:
             self.cfg.table_z_m + 0.002 if in_exempt else max(self.ws_min[2], self.cfg.table_z_m + self.cfg.table_clearance_m)
         )
         ws_lo_eff = np.array([self.ws_min[0], self.ws_min[1], z_soft_min])
+        ws_hi_eff = self._effective_ws_max(tcp_p, cmd.exempt_grasp_center_m)
+        eff_max_r = self._effective_max_radius(tcp_p, cmd.exempt_grasp_center_m)
         for axis in range(3):
             if tcp_p[axis] <= ws_lo_eff[axis] and v_tcp[axis] < 0.0:
                 v_tcp[axis] = 0.0
                 soft_wall_active = True
-            elif tcp_p[axis] >= self.ws_max[axis] and v_tcp[axis] > 0.0:
+            elif tcp_p[axis] >= ws_hi_eff[axis] and v_tcp[axis] > 0.0:
                 v_tcp[axis] = 0.0
                 soft_wall_active = True
 
-        v_tcp, rad_clipped = horizontal_radial_soft_wall(tcp_p, v_tcp, self.cfg.workspace_max_radius_m)
+        v_tcp, rad_clipped = horizontal_radial_soft_wall(tcp_p, v_tcp, eff_max_r)
         if rad_clipped:
             soft_wall_active = True
         if soft_wall_active:
@@ -304,9 +323,9 @@ class SafetyShield:
         for axis in range(3):
             if tcp_p[axis] <= ws_lo_eff[axis] and v_pred[axis] < -0.005:
                 wall_leak = True
-            elif tcp_p[axis] >= self.ws_max[axis] and v_pred[axis] > 0.005:
+            elif tcp_p[axis] >= ws_hi_eff[axis] and v_pred[axis] > 0.005:
                 wall_leak = True
-        if reach_r >= self.cfg.workspace_max_radius_m and reach_r > 1e-6:
+        if reach_r >= eff_max_r and reach_r > 1e-6:
             if (tcp_p[0] * v_pred[0] + tcp_p[1] * v_pred[1]) / reach_r > 0.005:
                 wall_leak = True
         if wall_leak:

@@ -331,26 +331,41 @@ def teleop_gripper_set(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
             ctx.bridge.gripper_force_release()
         except Exception:
             pass
+    cur_deg = float(st.gripper_deg) if st is not None else deg
+    is_closing = deg < cur_deg - 0.5
+    tier = str(params.get("tactile_force_tier") or "L4_standard")
+    is_fast_mock = ctx.bridge.backend_name == "mock"
+    steps = 5 if is_fast_mock else max(5, int(math.ceil(abs(deg - cur_deg) / (360.0 * 0.02))))
     res = ctx.bridge.stream_joint_trajectory(
-        [list(st.q_act_rad)] * 5,
+        [list(st.q_act_rad)] * steps,
         gripper_deg=deg,
         holder="teleop_gripper",
         mode=ControlMode.TRAJ_TRACK,
         dt_s=0.015,
         dry_run=dry_run,
         cancel_event=ctx.cancel_event,
+        tactile_guard_enabled=is_closing,
+        tactile_force_tier=tier,
+        wait_for_arrival=not dry_run,
+        check_gripper_arrival=True,
+        require_arrival=False,
     )
     ok = bool(res.get("ok", False))
     err = str(res.get("error", ""))
     if ok and action == "open" and not dry_run:
         ctx.belief.set_held_object(None)
+    summary = (
+        f"Gripper target {deg:.1f} deg {'previewed' if dry_run else 'applied'}"
+        if ok
+        else (
+            f"右侧 340 mm 安全边界拦截（{err}）"
+            if err.startswith("right_wall:")
+            else f"夹爪控制失败: {err or 'trajectory_rejected'}"
+        )
+    )
     return PluginResult(
         ok=ok,
-        summary=(
-            f"Gripper target {deg:.1f} deg {'previewed' if dry_run else 'applied'}"
-            if ok
-            else f"夹爪控制失败: {err or 'trajectory_rejected'}"
-        ),
+        summary=summary,
         data={"gripper_deg": deg, **res},
         error=err,
     )

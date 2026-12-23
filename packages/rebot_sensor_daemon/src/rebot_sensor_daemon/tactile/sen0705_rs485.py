@@ -276,6 +276,8 @@ class SEN0705TactileDriver(BaseTactileDriver):
         self._max_consecutive_failures = 8
         self._has_ever_read = False
         self.last_pair_complete = False
+        self.last_error_detail: str = ""
+        self._last_io_error: str = ""
 
     def _any_serial_open(self) -> bool:
         for s in (self._ser_left, self._ser_right, self._ser):
@@ -301,6 +303,8 @@ class SEN0705TactileDriver(BaseTactileDriver):
 
     def _read_input_regs(self, ser: Any, slave_id: int, start_reg: int, count: int) -> list[int] | None:
         if ser is None or not bool(getattr(ser, "is_open", True)):
+            self._last_io_error = f"slave={slave_id}:serial_not_open"
+            self.last_error_detail = self._last_io_error
             return None
         req = struct.pack(">BBHH", slave_id, FC_READ_INPUT_REGISTERS, start_reg, count)
         frame = req + struct.pack("<H", _crc16_modbus(req))
@@ -311,24 +315,43 @@ class SEN0705TactileDriver(BaseTactileDriver):
                 ser.flush()
             hdr = self._read_exact(ser, 3)
             if len(hdr) != 3:
+                self._last_io_error = f"slave={slave_id}:short_header(len={len(hdr)})"
+                self.last_error_detail = self._last_io_error
                 return None
             if hdr[0] != slave_id:
+                self._last_io_error = f"slave={slave_id}:bad_addr(got={hdr[0]})"
+                self.last_error_detail = self._last_io_error
                 return None
             # Handle 5-byte Modbus RTU exception response cleanly (0x84 or legacy 0x83)
             if hdr[1] in (FC_READ_INPUT_REGISTERS | 0x80, 0x03 | 0x80):
                 self._read_exact(ser, 2)
+                self._last_io_error = f"slave={slave_id}:modbus_exc(fc=0x{hdr[1]:02x})"
+                self.last_error_detail = self._last_io_error
                 return None
             expected_bytes = count * 2
             if hdr[1] != FC_READ_INPUT_REGISTERS or hdr[2] != expected_bytes:
+                self._last_io_error = f"slave={slave_id}:bad_header(fc=0x{hdr[1]:02x},len={hdr[2]})"
+                self.last_error_detail = self._last_io_error
                 return None
             body = self._read_exact(ser, expected_bytes + 2)
             if len(body) != expected_bytes + 2:
+                self._last_io_error = f"slave={slave_id}:short_body(len={len(body)}/{expected_bytes + 2})"
+                self.last_error_detail = self._last_io_error
                 return None
             resp = hdr + body
             if struct.unpack("<H", resp[-2:])[0] != _crc16_modbus(resp[:-2]):
+                self._last_io_error = f"slave={slave_id}:crc_mismatch"
+                self.last_error_detail = self._last_io_error
                 return None
             return list(struct.unpack(f">{count}H", resp[3 : 3 + expected_bytes]))
-        except (serial.SerialException, OSError):
+        except (serial.SerialException, OSError) as exc:
+            self._last_io_error = f"slave={slave_id}:serial_error({exc})"
+            self.last_error_detail = self._last_io_error
+            try:
+                if hasattr(ser, "reset_output_buffer"):
+                    ser.reset_output_buffer()
+            except Exception:
+                pass
             try:
                 ser.close()
             except Exception:
@@ -422,6 +445,7 @@ class SEN0705TactileDriver(BaseTactileDriver):
         return (self.port, None, False)
 
     def _open_serial(self, path: str) -> Any:
+        eff_write_timeout = max(0.15, float(self.timeout_s) * 3.0)
         try:
             return serial.Serial(
                 path,
@@ -430,7 +454,7 @@ class SEN0705TactileDriver(BaseTactileDriver):
                 parity="N",
                 stopbits=1,
                 timeout=self.timeout_s,
-                write_timeout=self.timeout_s,
+                write_timeout=eff_write_timeout,
                 exclusive=True,
             )
         except TypeError:
@@ -441,7 +465,7 @@ class SEN0705TactileDriver(BaseTactileDriver):
                 parity="N",
                 stopbits=1,
                 timeout=self.timeout_s,
-                write_timeout=self.timeout_s,
+                write_timeout=eff_write_timeout,
             )
 
     def open(self) -> None:
@@ -575,6 +599,13 @@ class SEN0705TactileDriver(BaseTactileDriver):
         l_arr, r_arr = self._read_pair_raw()
         self.last_pair_complete = l_arr is not None and r_arr is not None
         if (l_arr is None and r_arr is None) or (getattr(self, "require_v13", False) and not self.last_pair_complete):
+            base_err = self._last_io_error or "no_response"
+            if l_arr is None and r_arr is not None:
+                self.last_error_detail = f"left_missing({base_err})"
+            elif r_arr is None and l_arr is not None:
+                self.last_error_detail = f"right_missing({base_err})"
+            elif l_arr is None and r_arr is None:
+                self.last_error_detail = f"both_missing({base_err})"
             self._consecutive_failures += 1
             if self._consecutive_failures >= self._max_consecutive_failures:
                 # Never freeze stale contact force across a lost serial connection

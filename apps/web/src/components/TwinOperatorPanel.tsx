@@ -1,11 +1,18 @@
-import React, {useEffect, useRef, useState} from "react";
-import type {DigitalTwinTeleopV15Status, HubStateSnapshot, ReBotClient} from "@rebot/protocol-sdk";
+import React, { useEffect, useRef, useState } from "react";
+import { BookmarkCheck, Minus, Play, RefreshCw, Square } from "lucide-react";
+import { Plus } from "lucide-react";
+import type { DigitalTwinTeleopV15Status, HubStateSnapshot, ReBotClient } from "@rebot/protocol-sdk";
 
 type Edit = Parameters<ReBotClient["sendTwinTeleopCommand"]>[0];
+type HoldSource = "button" | "shift" | "run" | null;
 
-export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, onTwinState}: {
-  client: ReBotClient; twin: DigitalTwinTeleopV15Status; safety: HubStateSnapshot["safety"];
-  allowMotion: boolean; onSave?: (q: number[]) => void; onTwinState?: (state: DigitalTwinTeleopV15Status) => void;
+export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, onTwinState }: {
+  client: ReBotClient;
+  twin: DigitalTwinTeleopV15Status;
+  safety: HubStateSnapshot["safety"];
+  allowMotion: boolean;
+  onSave?: (q: number[]) => void;
+  onTwinState?: (state: DigitalTwinTeleopV15Status) => void;
 }) {
   const [live, setLive] = useState(false);
   const [error, setError] = useState("");
@@ -13,17 +20,20 @@ export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, on
   const [, setOwnerTick] = useState(0);
   const pending = inFlight > 0;
   const held = useRef(false);
+  const holdSource = useRef<HoldSource>(null);
   const timer = useRef<number | undefined>(undefined);
   const generation = useRef(0);
   const previewTimer = useRef<number | undefined>(undefined);
   const pendingPreviewPayload = useRef<Edit | null>(null);
   const syncedEver = useRef(false);
+  const autoSyncedRef = useRef(false);
   const canRun = allowMotion && client.twinOwner && twin.operator_synced && safety?.motors_enabled &&
     !safety.gravity_stale && safety.can_feedback_fresh && !safety.estop_latched && !safety.m6_fault_latched &&
     !safety.can_error && !safety.bus_released && twin.mode !== "MONITOR";
   const [draft, setDraft] = useState(twin);
   const editing = useRef(false);
   const lastSyncKey = useRef("");
+
   useEffect(() => {
     const syncKey = `${twin.mode}:${twin.cmd_seq}:${twin.operator_synced}:${twin.armed}`;
     if (!editing.current && syncKey !== lastSyncKey.current) {
@@ -31,7 +41,9 @@ export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, on
       setDraft(twin);
     }
   }, [twin]);
+
   useEffect(() => client.onTwinOwnerChange(() => setOwnerTick((t) => t + 1)), [client]);
+
   useEffect(() => {
     if (client.twinOwner && twin.operator_synced) syncedEver.current = true;
     else if (syncedEver.current && !twin.operator_synced && client.twinOwner) {
@@ -39,55 +51,98 @@ export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, on
       client.clearTwinSession();
     }
   }, [client, twin.operator_synced]);
+
   const report = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
-  function release(overrideError?: unknown) {
-    if (overrideError !== undefined) report(overrideError);
-    if (!held.current) return;
+
+  function stopHeartbeat() {
     held.current = false;
+    holdSource.current = null;
     ++generation.current;
     window.clearInterval(timer.current);
     timer.current = undefined;
+  }
+
+  function release(overrideError?: unknown) {
+    if (overrideError !== undefined) report(overrideError);
+    if (!held.current) return;
+    stopHeartbeat();
     void client.twinOperator("release").catch((err) => {
       if (overrideError === undefined) report(err);
     });
   }
-  function press() {
-    if (held.current || !canRun || pending || (!live && !twin.preview_valid) || !document.hasFocus()) return;
+
+  // Stop heartbeat cleanly when backend auto-completes run_to_target (e.g. REACHED).
+  useEffect(() => {
+    if (held.current && holdSource.current === "run" && !twin.armed) {
+      stopHeartbeat();
+    }
+  }, [twin.armed]);
+
+  function startMotion(mode: "button" | "shift" | "run") {
+    const isLive = mode === "shift";
+    const action = mode === "run" ? "run" : "start";
+    if (held.current || !canRun || pending || (!isLive && !twin.preview_valid) || !document.hasFocus()) return;
     setError("");
     held.current = true;
+    holdSource.current = mode;
     const id = ++generation.current;
     const fail = (e: unknown) => {
       if (id !== generation.current) return;
       release(e);
     };
-    void client.twinOperator("start", {}, live).then((res) => {
+    void client.twinOperator(action, {}, isLive).then((res) => {
       if (res.twin_teleop && onTwinState) onTwinState(res.twin_teleop);
       if (id !== generation.current) return;
       timer.current = window.setInterval(() => {
         if (!document.hasFocus() || document.hidden) return release();
         void client.twinOperator("pulse").catch(fail);
-      }, 50);
+      }, 90);
     }).catch(fail);
   }
-  const startRef = useRef(press);
-  startRef.current = press;
+
+  const startRef = useRef(startMotion);
+  startRef.current = startMotion;
   const releaseRef = useRef(release);
   releaseRef.current = release;
+
   useEffect(() => client.onTwinForceRelease((err) => releaseRef.current(err)), [client]);
+
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.code === "Escape") {
+      if (e.code === "Escape" || (e.code === "Space" && held.current)) {
+        e.preventDefault();
         releaseRef.current();
         return;
       }
-      if (e.code === "ShiftLeft" && live && !e.repeat && !e.ctrlKey && !e.altKey &&
-          !(e.target instanceof HTMLTextAreaElement) &&
-          !(e.target instanceof HTMLInputElement && e.target.type !== "range")) startRef.current();
+      if (
+        e.code === "ShiftLeft" &&
+        live &&
+        !e.repeat &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !(e.target instanceof HTMLTextAreaElement) &&
+        !(e.target instanceof HTMLInputElement && e.target.type !== "range")
+      ) {
+        startRef.current("shift");
+      }
     };
     const up = (e: KeyboardEvent) => {
-      if (e.code === "ShiftLeft" || e.code === "Escape") releaseRef.current();
+      if (e.code === "ShiftLeft" && holdSource.current === "shift") {
+        releaseRef.current();
+      } else if (e.code === "Escape") {
+        releaseRef.current();
+      }
     };
-    const end = () => { editing.current = false; releaseRef.current(); };
+    const onPointerUp = () => {
+      editing.current = false;
+      if (holdSource.current === "button") {
+        releaseRef.current();
+      }
+    };
+    const onBlurOrHidden = () => {
+      editing.current = false;
+      releaseRef.current();
+    };
     const onPageHide = () => {
       editing.current = false;
       releaseRef.current();
@@ -95,24 +150,30 @@ export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, on
     };
     window.addEventListener("keydown", down, true);
     window.addEventListener("keyup", up);
-    const events = ["blur", "pointerup", "pointercancel"] as const;
-    events.forEach(name => window.addEventListener(name, end));
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("blur", onBlurOrHidden);
     window.addEventListener("pagehide", onPageHide);
-    document.addEventListener("visibilitychange", end);
+    document.addEventListener("visibilitychange", onBlurOrHidden);
     return () => {
-      end();
+      onBlurOrHidden();
       window.clearTimeout(previewTimer.current);
       window.removeEventListener("keydown", down, true);
       window.removeEventListener("keyup", up);
-      events.forEach(name => window.removeEventListener(name, end));
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("blur", onBlurOrHidden);
       window.removeEventListener("pagehide", onPageHide);
-      document.removeEventListener("visibilitychange", end);
+      document.removeEventListener("visibilitychange", onBlurOrHidden);
     };
   }, [client, live]);
+
   useEffect(() => () => {
     if (client.twinOwner && twin.active) void client.twinOperator("leave").catch(() => undefined);
   }, [client]);
+
   useEffect(() => { if (!canRun) release(); }, [canRun]);
+
   async function act(action: "sync" | "home" | "preview" | "leave", payload: Edit = {}) {
     if (action !== "preview") release();
     if (action === "sync") syncedEver.current = false;
@@ -128,6 +189,24 @@ export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, on
       setInFlight((c) => Math.max(0, c - 1));
     }
   }
+
+  useEffect(() => {
+    const canAutoSync =
+      twin.active &&
+      !client.twinOwner &&
+      !twin.armed &&
+      !autoSyncedRef.current &&
+      Boolean(safety?.can_feedback_fresh) &&
+      !safety?.estop_latched &&
+      !safety?.m6_fault_latched &&
+      !safety?.can_error &&
+      !safety?.bus_released;
+    if (canAutoSync) {
+      autoSyncedRef.current = true;
+      void act("sync");
+    }
+  }, [twin.active, client.twinOwner, twin.armed, safety?.can_feedback_fresh, safety?.estop_latched, safety?.m6_fault_latched, safety?.can_error, safety?.bus_released]);
+
   function schedulePreview(payload: Edit) {
     pendingPreviewPayload.current = payload;
     if (previewTimer.current !== undefined) return;
@@ -138,19 +217,61 @@ export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, on
       if (p) void act("preview", p);
     }, 35);
   }
+
   const DEFAULT_LIMITS: [number, number][] = [[-2.9, 2.9], [0, 3.1], [0, 3.1], [-1.7, 1.7], [-1.7, 1.7], [-3.1, 3.1]];
-  const slider = (label: string, value: number, min: number, max: number, step: number,
-                  change: (v: number) => Edit, throttled = false) =>
-    <label key={label} style={{display:"grid",gridTemplateColumns:"78px 1fr 64px",gap:6,alignItems:"center"}}>
-      {label}<input type="range" min={min} max={max} value={value} step={step}
-        onPointerDown={() => {editing.current=true;}}
-        onChange={e => {
+  const slider = (
+    label: string,
+    value: number,
+    min: number,
+    max: number,
+    step: number,
+    nudgeStep: number,
+    change: (v: number) => Edit,
+    throttled = false
+  ) => (
+    <label key={label} className="rb-twin-slider-row">
+      <span className="rb-muted" style={{ fontSize: 11.5 }}>{label}</span>
+      <button
+        type="button"
+        className="rb-twin-nudge-btn"
+        aria-label={`${label} 减少`}
+        onClick={() => {
+          const nv = Math.max(min, Math.min(max, value - nudgeStep));
+          void act("preview", change(nv));
+        }}
+      >
+        <Minus size={11} />
+      </button>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        value={value}
+        step={step}
+        onPointerDown={() => { editing.current = true; }}
+        onChange={(e) => {
           const p = change(+e.target.value);
           if (throttled) schedulePreview(p);
           else void act("preview", p);
-        }}/>
-      <span className="rb-mono">{value.toFixed(step < 1 ? 1 : 0)}</span>
-    </label>;
+        }}
+      />
+      <button
+        type="button"
+        className="rb-twin-nudge-btn"
+        aria-label={`${label} 增加`}
+        onClick={() => {
+          const nv = Math.max(min, Math.min(max, value + nudgeStep));
+          void act("preview", change(nv));
+        }}
+      >
+        <Plus size={11} />
+      </button>
+      <span className="rb-mono" style={{ fontSize: 11.5, textAlign: "right" }}>
+        {value.toFixed(step < 1 ? 1 : 0)}
+      </span>
+    </label>
+  );
+
   const clampIkXyz = (xyz: [number, number, number]): [number, number, number] => {
     const r = Math.hypot(xyz[0], xyz[1]);
     if (r > 0.415) {
@@ -159,79 +280,241 @@ export function TwinOperatorPanel({client, twin, safety, allowMotion, onSave, on
     }
     return xyz;
   };
-  return <section className="rb-card rb-stack" style={{padding:12,gap:10}}>
-    <div className="rb-row" style={{flexWrap:"wrap",gap:8}}>
-      <strong>V15 · 真机遥控</strong>
-      <span className={twin.armed ? "rb-pill rb-pill-danger":"rb-pill"}>
-        {twin.armed ? "正在执行" : client.twinOwner && twin.operator_synced ? "已同步 · 待命" : "等待同步"}
-      </span>
-      <span>目标角差 {twin.align_err_deg.toFixed(1)}°</span>
-      <span>{safety?.can_feedback_fresh ? "七轴反馈正常" : "等待 CAN 反馈"}</span>
-      <button className="rb-btn rb-btn-danger" onClick={() => {
-        release(); void client.robotCommand("estop").catch(report);
-      }}>紧急停止</button>
-    </div>
-    <div className="rb-row" style={{flexWrap:"wrap",gap:6}}>
-      <button className="rb-btn" disabled={pending || twin.armed} onClick={() => void act("sync")}>同步真机</button>
-      {[false,true].map(v => <button key={String(v)} disabled={twin.armed}
-        className={live===v?"rb-btn rb-btn-primary":"rb-btn"} onClick={()=>{release();setLive(v);}}>
-        {v?"实时跟随":"预演执行"}</button>)}
-      <button className="rb-btn" disabled={!client.twinOwner || !twin.operator_synced || twin.armed || live} onClick={()=>void act("home")}>预演 Home</button>
-      <button className="rb-btn" disabled={!client.twinOwner || !twin.operator_synced || twin.armed || live} onClick={()=>void act("preview")}>重新检查路径</button>
-      <button className="rb-btn" disabled={!client.twinOwner} onClick={()=>void act("leave")}>解除联动</button>
-      <button className="rb-btn" onClick={()=>{release();void client.closeTwinTeleopV15().catch(report);}}>退出控制</button>
-    </div>
-    <div>{!allowMotion ? "当前为预演模式。真机执行需切换至真机单步或自动模式。" :
-      safety?.estop_latched || safety?.m6_fault_latched ? "安全故障已锁存，请先核查现场并手动解除。" :
-      safety?.bus_released || safety?.can_error || !safety?.can_feedback_fresh ? "CAN 反馈异常或总线维护中，当前为监视模式。" :
-      twin.mode === "MONITOR" ? "当前为监视模式，请检查反馈后重新同步。" :
-      safety?.gravity_stale ? "当前装配重力参数待验证，仅允许虚拟预演。" :
-      !safety?.motors_enabled ? "请先手动使能并确认现场安全。" :
-      live ? "先同步，按住左 Shift 拖动目标。松开鼠标或按键后停止。" :
-      "先同步并调整蓝色虚影，检查路径后按住执行，松开保位。"}</div>
-    <button className="rb-btn rb-btn-primary" style={{minHeight:44,touchAction:"none",userSelect:"none"}}
-      disabled={!canRun || (!live && !twin.preview_valid)}
-      onPointerDown={e => {if (e.button===0) {e.currentTarget.setPointerCapture(e.pointerId);press();}}}
-      onPointerUp={() => release()} onPointerCancel={() => release()} onLostPointerCapture={() => release()}
-      onContextMenu={e=>e.preventDefault()}>
-      {twin.armed ? "松开即停止" : live ? "按住跟随 · 左 Shift" : "按住执行"}
-    </button>
-    <div role="status" className={error || twin.last_error ? "rb-text-danger":"rb-muted"}>
-      {error || twin.last_error || (twin.preview_valid ? "路径预检通过" : twin.arm_reason)}
-    </div>
-    <fieldset disabled={!client.twinOwner || !twin.operator_synced || twin.mode === "MONITOR" || Boolean(safety?.estop_latched || safety?.m6_fault_latched || safety?.can_error || safety?.bus_released || !safety?.can_feedback_fresh) || (twin.armed && !live)}
-      style={{border:0,padding:0,margin:0,minWidth:0}}>
-      <div className="rb-row" style={{gap:6,flexWrap:"wrap"}}>
-        {(["JOINT","IK_3D","TCP_PIVOT"] as const).map((mode,i)=>
-          <button key={mode} className={mode===twin.mode?"rb-btn rb-btn-primary":"rb-btn"} disabled={twin.armed}
-            onClick={()=>void act("preview",{mode})}>{["关节","XYZ 平移","定点旋转"][i]}</button>)}
-        {onSave && <button disabled={!twin.preview_valid || twin.armed} className="rb-btn"
-          onClick={()=>onSave(twin.q_des_rad)}>存为抓取观测位姿</button>}
+
+  const blockerText = !allowMotion ? "当前为预演模式，切换顶部「单步/自动」后可同步真机。" :
+    safety?.estop_latched || safety?.m6_fault_latched ? "安全故障已锁存，请先核查现场并手动解除。" :
+    safety?.bus_released || safety?.can_error || !safety?.can_feedback_fresh ? "CAN 反馈异常或维护中，仅允许只读监视。" :
+    twin.mode === "MONITOR" ? "当前为只读监视，请先点击「对齐实机位姿」。" :
+    safety?.gravity_stale ? "当前装配重力参数待验证，仅允许虚拟预演。" :
+    !safety?.motors_enabled ? "实机电机未使能，可先安全调整蓝色虚拟臂，使能后再执行。" :
+    "";
+
+  return (
+    <section className="rb-ctrl-panel is-cyan" style={{ "--ctrl-accent": "var(--accent)" } as React.CSSProperties}>
+      <header className="rb-ctrl-head" style={{ padding: "10px 12px" }}>
+        <div className="rb-ctrl-head-left">
+          <strong className="rb-ctrl-title" style={{ fontSize: 12.5 }}>双向数字孪生 (v15)</strong>
+          <span className={twin.armed ? "rb-pill rb-pill-danger" : client.twinOwner && twin.operator_synced ? "rb-pill rb-pill-ok" : "rb-pill"}>
+            {twin.armed ? (twin.arm_reason === "RUNNING" ? "真机执行中" : "实时联动中") : client.twinOwner && twin.operator_synced ? "虚拟预演中" : "等待同步"}
+          </span>
+          <span className="rb-pill rb-mono" style={{ fontSize: 10.5 }}>角差 {twin.align_err_deg.toFixed(1)}°</span>
+        </div>
+        <button className="rb-btn rb-btn-danger" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={() => {
+          release();
+          void client.robotCommand("estop").catch(report);
+        }}>急停</button>
+      </header>
+
+      <div className="rb-ctrl-body" style={{ padding: "10px 12px 12px", gap: 10 }}>
+        {/* Step 1: Virtual Simulation Control */}
+        <div className="rb-twin-step-box">
+          <div className="rb-twin-step-head" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span className="rb-twin-step-num">1</span>
+              仿真虚拟调姿（仅动蓝色虚影，不动真机）
+            </span>
+            <button
+              type="button"
+              className="rb-mini-btn"
+              disabled={pending || twin.armed}
+              onClick={() => void act("sync")}
+              title="将蓝色虚拟臂对齐到当前真机位置"
+            >
+              <RefreshCw size={11} />
+              对齐实机位姿
+            </button>
+          </div>
+
+          <div className="rb-ctrl-seg" role="group" aria-label="仿真调姿方式" style={{ width: "100%" }}>
+            {(
+              [
+                { id: "IK_3D", label: "3D 拖动 XYZ" },
+                { id: "TCP_PIVOT", label: "定点旋转 RPY" },
+                { id: "JOINT", label: "6 轴关节" },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                style={{ flex: 1 }}
+                disabled={!client.twinOwner || !twin.operator_synced || twin.armed}
+                className={item.id === twin.mode ? "active" : ""}
+                onClick={() => void act("preview", { mode: item.id })}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <fieldset
+            disabled={
+              !client.twinOwner ||
+              !twin.operator_synced ||
+              twin.mode === "MONITOR" ||
+              Boolean(safety?.estop_latched || safety?.m6_fault_latched || safety?.can_error || safety?.bus_released || !safety?.can_feedback_fresh) ||
+              (twin.armed && !live)
+            }
+            style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}
+          >
+            {twin.mode === "IK_3D" && draft.ik_target_xyz.map((x, i) =>
+              slider("XYZ"[i] + " mm", x * 1000, [80, -380, 50][i], [415, 380, 620][i], 1, 5, (v) => {
+                const raw: [number, number, number] = [...draft.ik_target_xyz];
+                raw[i] = v / 1000;
+                const xyz = clampIkXyz(raw);
+                setDraft({ ...draft, ik_target_xyz: xyz });
+                return { ik_target_xyz: xyz };
+              }, true)
+            )}
+
+            {twin.mode === "TCP_PIVOT" && draft.pivot_rpy_deg?.map((x, i) =>
+              slider(["滚转 °", "俯仰 °", "偏航 °"][i], x, i ? -50 : -120, i ? 50 : 120, 0.5, 2, (v) => {
+                const rpy: [number, number, number] = [...draft.pivot_rpy_deg!];
+                rpy[i] = v;
+                setDraft({ ...draft, pivot_rpy_deg: rpy });
+                return { pivot_rpy_deg: rpy };
+              }, true)
+            )}
+
+            {twin.mode === "JOINT" && draft.q_des_rad.map((q, i) => {
+              const [lo, hi] = twin.joint_limits?.[i] ?? DEFAULT_LIMITS[i] ?? [-3.1, 3.1];
+              return slider("J" + (i + 1) + " °", q * 180 / Math.PI, lo * 180 / Math.PI, hi * 180 / Math.PI, 0.1, 1, (v) => {
+                const next = [...draft.q_des_rad];
+                next[i] = v * Math.PI / 180;
+                setDraft({ ...draft, q_des_rad: next });
+                return { q_des_rad: next };
+              }, true);
+            })}
+
+            {slider("夹爪 °", draft.gripper_des_deg, twin.gripper_closed_deg ?? 0, twin.gripper_open_deg ?? 285, 1, 10, (v) => {
+              setDraft({ ...draft, gripper_des_deg: v });
+              return { gripper_deg: v };
+            }, true)}
+
+            {slider("限速 °/s", draft.max_speed_deg_s, 5, 60, 1, 5, (v) => {
+              setDraft({ ...draft, max_speed_deg_s: v });
+              return { max_speed_deg_s: v };
+            }, true)}
+
+            <div className="rb-row" style={{ gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+              <button
+                type="button"
+                className="rb-mini-btn"
+                disabled={!client.twinOwner || !twin.operator_synced || twin.armed || live}
+                onClick={() => void act("home")}
+              >
+                虚拟回 HOME
+              </button>
+              {onSave && (
+                <button
+                  type="button"
+                  className="rb-mini-btn"
+                  disabled={!twin.preview_valid || twin.armed}
+                  onClick={() => onSave(twin.q_des_rad)}
+                >
+                  <BookmarkCheck size={11} />
+                  存为观测位姿
+                </button>
+              )}
+            </div>
+          </fieldset>
+        </div>
+
+        {/* Step 2: Sync to Real Robot */}
+        <div className="rb-twin-step-box">
+          <div className="rb-twin-step-head" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span className={`rb-twin-step-num ${twin.armed ? "is-live" : ""}`}>2</span>
+              同步到真机执行（48V 实机动作）
+            </span>
+            <div className="rb-ctrl-seg" role="group" aria-label="同步方式">
+              <button type="button" disabled={twin.armed} className={!live ? "active" : ""} onClick={() => { release(); setLive(false); }}>
+                预演执行
+              </button>
+              <button type="button" disabled={twin.armed} className={live ? "active" : ""} onClick={() => { release(); setLive(true); }}>
+                实时跟随
+              </button>
+            </div>
+          </div>
+
+          {!live ? (
+            <div className="rb-row" style={{ gap: 6 }}>
+              {twin.armed ? (
+                <button
+                  type="button"
+                  className="rb-btn rb-btn-danger"
+                  style={{ flex: 1, minHeight: 38, justifyContent: "center" }}
+                  onClick={() => release()}
+                >
+                  <Square size={12} />
+                  立即停止 (Space / Esc)
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="rb-btn rb-btn-primary"
+                    style={{ flex: 1, minHeight: 38, justifyContent: "center" }}
+                    disabled={!canRun || !twin.preview_valid || pending}
+                    onClick={() => startMotion("run")}
+                  >
+                    <Play size={12} />
+                    让真机执行到虚拟臂位置
+                  </button>
+                  <button
+                    type="button"
+                    className="rb-btn"
+                    style={{ minHeight: 38, touchAction: "none", userSelect: "none" }}
+                    disabled={!canRun || !twin.preview_valid || pending}
+                    onPointerDown={(e) => {
+                      if (e.button === 0) {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        startMotion("button");
+                      }
+                    }}
+                    onPointerUp={() => { if (holdSource.current === "button") release(); }}
+                    onPointerCancel={() => { if (holdSource.current === "button") release(); }}
+                    onLostPointerCapture={() => { if (holdSource.current === "button") release(); }}
+                    onContextMenu={(e) => e.preventDefault()}
+                  >
+                    按住点动
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={`rb-btn ${twin.armed ? "rb-btn-danger" : "rb-btn-primary"}`}
+              style={{ minHeight: 38, touchAction: "none", userSelect: "none", justifyContent: "center" }}
+              disabled={!canRun && !twin.armed}
+              onPointerDown={(e) => {
+                if (twin.armed) {
+                  release();
+                  return;
+                }
+                if (e.button === 0) {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  startMotion("button");
+                }
+              }}
+              onPointerUp={() => { if (holdSource.current === "button") release(); }}
+              onPointerCancel={() => { if (holdSource.current === "button") release(); }}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              {twin.armed ? "停止跟随 (松开左 Shift / Esc)" : "按住左 Shift 或此按钮实时跟随"}
+            </button>
+          )}
+
+          <div role="status" className={error || twin.last_error ? "rb-text-danger" : "rb-muted"} style={{ fontSize: 11.5, lineHeight: 1.45 }}>
+            {error || twin.last_error || blockerText || (twin.arm_reason === "REACHED" ? "已到达目标位姿（可继续拖动下一目标）" : twin.preview_valid ? "蓝色虚拟路径预检通过，可安全执行" : twin.arm_reason)}
+          </div>
+        </div>
+
+        <div className="rb-row" style={{ justifyContent: "space-between", gap: 8 }}>
+          <button className="rb-mini-btn" disabled={!client.twinOwner} onClick={() => void act("leave")}>解除控制权</button>
+          <button className="rb-mini-btn" onClick={() => { release(); void client.closeTwinTeleopV15().catch(report); }}>退出孪生控制</button>
+        </div>
       </div>
-      {slider("速度 °/s",draft.max_speed_deg_s,5,60,1,v=>{
-        setDraft({...draft,max_speed_deg_s:v});return {max_speed_deg_s:v};
-      }, true)}
-      {twin.mode==="JOINT" && draft.q_des_rad.map((q,i)=>{
-        const [lo,hi]=twin.joint_limits?.[i] ?? DEFAULT_LIMITS[i] ?? [-3.1, 3.1];
-        return slider("J"+(i+1)+" °",q*180/Math.PI,lo*180/Math.PI,hi*180/Math.PI,.1,v=>{
-          const next=[...draft.q_des_rad];next[i]=v*Math.PI/180;
-          setDraft({...draft,q_des_rad:next});return {q_des_rad:next};
-        }, true);
-      })}
-      {twin.mode==="IK_3D" && draft.ik_target_xyz.map((x,i)=>
-        slider("XYZ"[i]+" mm",x*1000,[80,-380,50][i],[415,380,620][i],1,v=>{
-          const raw:[number,number,number]=[...draft.ik_target_xyz];raw[i]=v/1000;
-          const xyz = clampIkXyz(raw);
-          setDraft({...draft,ik_target_xyz:xyz});return {ik_target_xyz:xyz};
-        }, true))}
-      {twin.mode==="TCP_PIVOT" && draft.pivot_rpy_deg?.map((x,i)=>
-        slider(["滚转 °","俯仰 °","偏航 °"][i],x,i?-50:-120,i?50:120,.5,v=>{
-          const rpy:[number,number,number]=[...draft.pivot_rpy_deg!];rpy[i]=v;
-          setDraft({...draft,pivot_rpy_deg:rpy});return {pivot_rpy_deg:rpy};
-        }, true))}
-      {slider("夹爪 °",draft.gripper_des_deg,twin.gripper_closed_deg??0,twin.gripper_open_deg??285,1,v=>{
-        setDraft({...draft,gripper_des_deg:v});return {gripper_deg:v};
-      }, true)}
-    </fieldset>
-  </section>;
+    </section>
+  );
 }

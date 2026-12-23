@@ -124,7 +124,8 @@ export class ReBotClient {
     profiles: Array<{
       profile_id: string;
       description: string;
-      assembly: Record<string, string>;
+      kind: "user"|"workstation"|"preset";
+      assembly: Awaited<ReturnType<ReBotClient["getUrdfComponents"]>>["assembly"];
       wrist: WristSummary | null;
       cameras: Array<{ cam_id: string; driver: string; role: string }>;
       calibration_status: Record<string, boolean>;
@@ -132,6 +133,15 @@ export class ReBotClient {
     }>;
   }> {
     return this.req("/api/profiles");
+  }
+
+  manageProfile(action: "create"|"copy"|"save"|"rename"|"delete", name="", profile_id="") {
+    return this.req<{profile_id?:string}>("/api/profiles/manage?" + new URLSearchParams({action,name,profile_id}), {method:"POST"});
+  }
+
+  previewHardware(payload: Parameters<ReBotClient["assembleUrdf"]>[0], profileId="") {
+    return this.req<import("./types").HardwarePreview>("/api/urdf/preview?profile_id="+encodeURIComponent(profileId),
+      {method:"POST",body:JSON.stringify(payload)});
   }
 
   switchProfile(profile_id: string): Promise<{ ok: boolean; profile_id: string }> {
@@ -157,18 +167,31 @@ export class ReBotClient {
     return this.req("/api/urdf/build", { method: "POST" });
   }
 
-  async importMesh(file: File, componentId: string, massKg: number): Promise<MeshImportResult> {
+  async importMesh(file: File, componentId: string, massKg: number, unit = "auto", displayName = ""): Promise<MeshImportResult> {
     const fd = new FormData();
     fd.append("file", file);
     const authHeaders: Record<string, string> = this.authToken
       ? { "X-ReBot-Token": this.authToken, Authorization: `Bearer ${this.authToken}` }
       : {};
+    const qs = new URLSearchParams({
+      component_id: componentId,
+      mass_kg: String(massKg),
+      unit,
+      display_name: displayName,
+    });
     const res = await fetch(
-      `${this.baseUrl}/api/urdf/import_mesh?component_id=${encodeURIComponent(componentId)}&mass_kg=${massKg}`,
+      `${this.baseUrl}/api/urdf/import_mesh?${qs.toString()}`,
       { method: "POST", body: fd, headers: authHeaders }
     );
     if (!res.ok) throw new Error(await res.text());
     return (await res.json()) as MeshImportResult;
+  }
+
+  renameCustomMesh(componentId: string, name: string): Promise<{ ok: boolean; component_id: string; name: string }> {
+    return this.req(`/api/urdf/custom_meshes/${encodeURIComponent(componentId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    });
   }
 
   getCustomMeshes(): Promise<CustomCadListResult> {
@@ -242,10 +265,29 @@ export class ReBotClient {
     });
   }
 
-  chat(message: string, executionMode: ExecutionMode): Promise<AgentTurnResponse> {
+  agentWorkspace(q="",session=""){
+    return this.req<{sessions:{id:string;title:string;count?:number;updated?:number}[];notes:{id:number;category:string;body:string}[];
+      history:{question:string;answer:string;extra?:import("./types").AgentExtras}[];files:number}>("/api/agent/sessions?"+new URLSearchParams({q,session}));
+  }
+  agentGuides(){return this.req<{key:string;panel:string;title:string;content:string;source:string;units?:string;requirements?:string;limits?:string}[]>("/api/agent/guides")}
+  removeHistory(kind:"sessions"|"notes",id:string|number){return this.req("/api/agent/"+kind+"/"+encodeURIComponent(id),{method:"DELETE"})}
+  saveNote(category:string,body:string){return this.req("/api/agent/notes",{method:"POST",body:JSON.stringify({category,body})})}
+  agentJobs(){return this.req<{jobs:import("./types").AgentJob[]}>("/api/agent/jobs")}
+  agentJob(key:string,action?:"cancel"|"apply",revision=""){
+    return this.req<import("./types").AgentJob>("/api/agent/jobs/"+encodeURIComponent(key),action?
+      {method:"POST",body:JSON.stringify({action,revision}),headers:{"X-ReBot-Review":key}}:undefined)
+  }
+  agentResearchConfig(){
+    return this.req<{search_url:string;has_tavily_key:boolean;has_brave_key:boolean;fallback_engines:string[]}>("/api/agent/research_config")
+  }
+  saveAgentResearchConfig(payload:{search_url?:string;tavily_api_key?:string;brave_api_key?:string}){
+    return this.req<{ok:boolean;search_url:string;has_tavily_key:boolean;has_brave_key:boolean}>("/api/agent/research_config",{method:"POST",body:JSON.stringify(payload)})
+  }
+
+  chat(message: string, executionMode: ExecutionMode, opts?:import("./types").AgentOptions): Promise<AgentTurnResponse> {
     return this.req("/api/agent/chat", {
-      method: "POST",
-      body: JSON.stringify({ message, execution_mode: executionMode, include_image: true }),
+      method: "POST", headers:{"X-ReBot-Task":opts?.request_id||""},
+      body: JSON.stringify({ message, execution_mode: executionMode, ...opts }),
     });
   }
 
@@ -253,15 +295,15 @@ export class ReBotClient {
     message: string,
     executionMode: ExecutionMode,
     onEvent: (event: AgentStreamEvent) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal, opts?:import("./types").AgentOptions
   ): Promise<AgentTurnResponse> {
     const authHeaders: Record<string, string> = this.authToken
       ? { "X-ReBot-Token": this.authToken, Authorization: `Bearer ${this.authToken}` }
       : {};
     const res = await fetch(`${this.baseUrl}/api/agent/chat/stream`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...authHeaders },
-      body: JSON.stringify({ message, execution_mode: executionMode, include_image: true }),
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-ReBot-Task":opts?.request_id||"", ...authHeaders },
+      body: JSON.stringify({ message, execution_mode: executionMode, ...opts }),
       signal,
     });
     if (!res.ok) {
@@ -269,7 +311,7 @@ export class ReBotClient {
       throw new Error(`${res.status} ${res.statusText}: ${text}`);
     }
     if (!res.body) {
-      return this.chat(message, executionMode);
+      return this.chat(message, executionMode,opts);
     }
 
     const reader = res.body.getReader();
@@ -406,10 +448,111 @@ export class ReBotClient {
     name: string;
     title: string;
     description: string;
+    category?: string;
+    risk_tier?: string;
     triggers: string[];
     graph: HybridTaskGraphSpec;
   }): Promise<Record<string, unknown>> {
     return this.req("/api/graph/save_skill", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  validateGraph(graph: HybridTaskGraphSpec): Promise<{
+    ok: boolean;
+    errors: string[];
+    warnings: string[];
+    expanded_node_count: number;
+    risk_tier: string;
+    safety_scope: string;
+  }> {
+    return this.req("/api/graph/validate", { method: "POST", body: JSON.stringify({ graph }) });
+  }
+
+  expandGraph(graph: HybridTaskGraphSpec): Promise<{ ok: boolean; graph: HybridTaskGraphSpec; macro_meta: Record<string, unknown> }> {
+    return this.req("/api/graph/expand", { method: "POST", body: JSON.stringify({ graph }) });
+  }
+
+  getSkillWorkspaceConfig(): Promise<{ ok: boolean; skill_workspace: Record<string, unknown> }> {
+    return this.req("/api/skills/workspace_config");
+  }
+
+  updateSkillWorkspaceConfig(body: Record<string, unknown>): Promise<{ ok: boolean; skill_workspace: Record<string, unknown> }> {
+    return this.req("/api/skills/workspace_config", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  workspaceTeachEnterDrag(target: string, label = ""): Promise<Record<string, unknown>> {
+    return this.req("/api/skills/workspace_teach/enter_drag", { method: "POST", body: JSON.stringify({ target, label }) });
+  }
+
+  workspaceTeachRecord(target: string, name = "", extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.req("/api/skills/workspace_teach/record", { method: "POST", body: JSON.stringify({ target, name, extra }) });
+  }
+
+  workspaceTeachCancelDrag(): Promise<Record<string, unknown>> {
+    return this.req("/api/skills/workspace_teach/cancel_drag", { method: "POST" });
+  }
+
+  confirmHandoverRelease(): Promise<Record<string, unknown>> {
+    return this.req("/api/skills/handover/confirm_release", { method: "POST" });
+  }
+
+  getMitAutotuneStatus(): Promise<Record<string, unknown>> {
+    return this.req("/api/calibration/mit_autotune/status");
+  }
+
+  runMitAutotune(body: { style?: string; backend?: string; step_deg?: number } = {}): Promise<Record<string, unknown>> {
+    return this.req("/api/calibration/mit_autotune/run", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  applyMitAutotune(): Promise<Record<string, unknown>> {
+    return this.req("/api/calibration/mit_autotune/apply", { method: "POST" });
+  }
+
+  rollbackMitAutotune(): Promise<Record<string, unknown>> {
+    return this.req("/api/calibration/mit_autotune/rollback", { method: "POST" });
+  }
+
+  getSortingSession(): Promise<Record<string, unknown>> {
+    return this.req("/api/sorting/session");
+  }
+
+  upsertSortingZone(zone: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.req("/api/sorting/zones", { method: "POST", body: JSON.stringify(zone) });
+  }
+
+  deleteSortingZone(zoneId: string): Promise<Record<string, unknown>> {
+    return this.req(`/api/sorting/zones/${encodeURIComponent(zoneId)}`, { method: "DELETE" });
+  }
+
+  updateSortingRules(body: { rule_mode?: string; rules?: Array<Record<string, unknown>>; instruction?: string }): Promise<Record<string, unknown>> {
+    return this.req("/api/sorting/rules", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  planSorting(body: { rescan?: boolean; rule_mode?: string; instruction?: string } = {}): Promise<Record<string, unknown>> {
+    return this.req("/api/sorting/plan", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  executeSorting(body: { execution_mode?: ExecutionMode; max_retries_per_item?: number; rescan_each_cycle?: boolean } = {}): Promise<Record<string, unknown>> {
+    return this.req("/api/sorting/execute", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  cancelSorting(): Promise<Record<string, unknown>> {
+    return this.req("/api/sorting/cancel", { method: "POST" });
+  }
+
+  getEskfStatus(): Promise<Record<string, unknown>> {
+    return this.req("/api/tracking/eskf/status");
+  }
+
+  startEskfTracking(body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.req("/api/tracking/eskf/start", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  stopEskfTracking(): Promise<Record<string, unknown>> {
+    return this.req("/api/tracking/eskf/stop", { method: "POST" });
+  }
+
+  configureEskfTracking(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.req("/api/tracking/eskf/config", { method: "POST", body: JSON.stringify(body) });
   }
 
   setPointcloudView(body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -653,6 +796,9 @@ export class ReBotClient {
       v13_finger_mass_kg: number; wrist_mass_kg: number | null;
       wrist_xyz_m: number[] | null; wrist_rpy_rad: number[] | null; custom_attachments?: CustomCadAttachment[] };
     calibration_status: CalibrationFreshness;
+    combinations: import("./types").HardwareCombination[];
+    payload: {mass_kg:number;com_m:number[]};
+    gripper_capabilities?: import("./types").GripperCapabilities;
     components: UrdfComponentSpec[];
     camera_models: {driver: string; label: string; mount: string; mass_g: number}[];
     assembly_hash: string;
@@ -1415,6 +1561,8 @@ export class ReBotClient {
     current_gripper_deg: number;
     total_force_adc: number;
     target_deg: number;
+    contact_stopped?: boolean;
+    note?: string;
   }> {
     return this.req("/api/calib/gripper/jog", {
       method: "POST",
@@ -1439,10 +1587,13 @@ export class ReBotClient {
     });
   }
 
-  saveGripperRange(payload?: { closed_deg?: number; open_deg?: number }): Promise<{
+  saveGripperRange(payload?: { closed_deg?: number; open_deg?: number; confirm_current?: boolean }): Promise<{
     ok: boolean;
     closed_deg: number;
     open_deg: number;
+    changed?: boolean;
+    right_wall_verified?: boolean;
+    right_wall_reason?: string;
     current_gripper_deg?: number;
     profile_persisted: boolean;
     calibration_status: CalibrationFreshness;
@@ -1481,6 +1632,69 @@ export class ReBotClient {
 
   resetGravityScale(): Promise<GravityCompTestStatus> {
     return this.req("/api/calib/gravity_comp/reset", { method: "POST" });
+  }
+
+  getDynamicsStatus(): Promise<GravityCompTestStatus & {
+    ok?: boolean;
+    stage1_ready?: boolean;
+    right_wall_accepted?: boolean;
+    right_wall_reason?: string;
+    motors_enabled?: boolean;
+    estop_latched?: boolean;
+    m6_fault_latched?: boolean;
+    preflight_valid?: boolean;
+    half_speed_passed?: boolean;
+    invalidation_reason?: string;
+    recommended_step?: 0 | 1 | 2 | 3 | 4;
+    candidate?: {
+      ready: boolean;
+      reason?: string;
+      already_applied?: boolean;
+      timestamp_utc?: string;
+      compiled_hash?: string;
+      two_stage?: boolean;
+      gravity_lock_mode?: string;
+      val_rmse_nm?: number | null;
+      val_r2?: number | null;
+      cond_norm?: number | null;
+      rank?: number | null;
+      n_params?: number | null;
+      spd_n_spd?: number | null;
+      spd_n_poses?: number | null;
+      all_spd?: boolean;
+      fc_nm?: number[];
+      fv_nms_rad?: number[];
+      coulomb_v0_rad_s?: number;
+      yaml_path?: string;
+      dynamic_npz_path?: string;
+    } | null;
+  }> {
+    return this.req("/api/calibration/dynamics/status");
+  }
+
+  promoteDynamicsCandidate(payload?: {
+    enable_traj_dyn_ff?: boolean;
+    persist?: boolean;
+  }): Promise<GravityCompTestStatus & {
+    applied_to_rt?: boolean;
+    profile_persisted?: boolean;
+    promoted_timestamp_utc?: string;
+    stage1_ready?: boolean;
+    right_wall_accepted?: boolean;
+    right_wall_reason?: string;
+    motors_enabled?: boolean;
+    estop_latched?: boolean;
+    m6_fault_latched?: boolean;
+    preflight_valid?: boolean;
+    half_speed_passed?: boolean;
+    invalidation_reason?: string;
+    recommended_step?: 0 | 1 | 2 | 3 | 4;
+    candidate?: Record<string, unknown> | null;
+  }> {
+    return this.req("/api/calibration/dynamics/promote_candidate", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    });
   }
 
   updateDynamicsRuntime(payload: {
@@ -1558,6 +1772,10 @@ export class ReBotClient {
     return this.req("/api/palm_follow/speed", {method:"POST", body:JSON.stringify({level})});
   }
 
+  setPalmOptions(payload: { enable_gripper?: boolean; distance_m?: number }): Promise<{ ok: boolean; palm_follow: PalmFollowV14Status }> {
+    return this.req("/api/palm_follow/options", { method: "POST", body: JSON.stringify(payload) });
+  }
+
   stopPalmFollowV14(): Promise<{ ok: boolean; palm_follow: PalmFollowV14Status }> {
     return this.req("/api/palm_follow/stop", { method: "POST" });
   }
@@ -1571,6 +1789,7 @@ export class ReBotClient {
 
   private twinToken = "";
   private twinSeq = 0;
+  private twinPulseSeq = 0;
   private twinGeneration = 0;
   private twinOwnerListeners = new Set<() => void>();
   private twinReleaseListeners = new Set<(err?: unknown) => void>();
@@ -1587,7 +1806,7 @@ export class ReBotClient {
     reject: (e: unknown) => void;
   } | null = null;
   private twinQueue: Array<{
-    action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home";
+    action: "sync" | "preview" | "start" | "run" | "pulse" | "release" | "leave" | "home";
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0];
     live: boolean;
     resolve: (v: {ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}) => void;
@@ -1620,13 +1839,13 @@ export class ReBotClient {
   }
 
   private async _execTwinOperator(
-    action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home",
+    action: "sync" | "preview" | "start" | "run" | "pulse" | "release" | "leave" | "home",
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0],
     live: boolean,
   ) {
     const token = this.twinToken;
     const generation = this.twinGeneration;
-    const seq = ++this.twinSeq;
+    const seq = action === "pulse" ? ++this.twinPulseSeq : ++this.twinSeq;
     if (action === "leave") {
       this.twinToken = "";
       ++this.twinGeneration;
@@ -1694,8 +1913,12 @@ export class ReBotClient {
     }
   }
 
-  twinOperator(action: "sync" | "preview" | "start" | "pulse" | "release" | "leave" | "home",
+  twinOperator(action: "sync" | "preview" | "start" | "run" | "pulse" | "release" | "leave" | "home",
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0] = {}, live = false) {
+    if (action === "pulse") {
+      // Heartbeat bypasses preview queue so 60 ms MuJoCo path checks never starve the deadman timer.
+      return this._execTwinOperator("pulse", {}, live);
+    }
     if (action === "release" || action === "leave") {
       // Priority bypass: drop queued previews/pulses and execute immediately.
       if (this.twinPendingPreview) {
@@ -1718,15 +1941,6 @@ export class ReBotClient {
           this.twinPendingPreview.resolve({ ok: true });
         }
         this.twinPendingPreview = { payload, live, resolve, reject };
-        void this._drainTwinQueue();
-      });
-    }
-    if (action === "pulse") {
-      return new Promise<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>((resolve, reject) => {
-        if (this.twinPendingPulse) {
-          this.twinPendingPulse.resolve({ ok: true });
-        }
-        this.twinPendingPulse = { live, resolve, reject };
         void this._drainTwinQueue();
       });
     }

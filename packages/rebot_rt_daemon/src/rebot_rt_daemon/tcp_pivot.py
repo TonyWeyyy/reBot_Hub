@@ -37,6 +37,7 @@ except Exception:  # pragma: no cover
 PivotStateName = Literal["IDLE", "RUNNING", "PAUSED", "STOPPING"]
 
 HARD_PIVOT_JOINT_SPEED = np.array([1.5, 1.2, 1.2, 1.8, 1.8, 1.6], dtype=np.float64)
+_WRIST_SPEED_FACTOR = np.array([1.0, 1.0, 1.0, 1.5, 1.5, 1.5], dtype=np.float64)
 HARD_PIVOT_ACCEL_RAD_S2 = 6.0
 HARD_PIVOT_KP_MAX = np.array([110.0, 280.0, 280.0, 80.0, 80.0, 80.0], dtype=np.float64)
 HARD_PIVOT_KD_MAX = np.array([12.0, 20.0, 20.0, 9.0, 8.0, 8.0], dtype=np.float64)
@@ -375,6 +376,10 @@ class TcpPivotController:
         self._phase_rad = 0.0
         self._env = 0.0
         self._speed_scale = 0.0
+        self._amp_backoff = 1.0
+        self._vel_scale_filt = 1.0
+        self._joint_lo_margin = np.array([0.04, 0.055, 0.055, 0.04, 0.04, 0.04], dtype=np.float64)
+        self._joint_hi_margin = np.array([0.04, 0.04, 0.04, 0.04, 0.04, 0.04], dtype=np.float64)
         self._rpy_deg = [0.0, 0.0, 0.0]
         self._preclose_remain_s = 0.0
         self._stop_start_rpy = [0.0, 0.0, 0.0]
@@ -404,8 +409,15 @@ class TcpPivotController:
         q_lo = np.asarray(self.dyn.q_min, dtype=np.float64).reshape(6)
         q_hi = np.asarray(self.dyn.q_max, dtype=np.float64).reshape(6)
         span_safe = np.maximum(0.0, (q_hi - q_lo) * 0.25)
-        eff_margin = np.minimum(max(0.0, self._joint_margin_rad), span_safe)
-        return np.minimum(q_lo + eff_margin, q_ref), np.maximum(q_hi - eff_margin, q_ref)
+        lo_m = np.maximum(max(0.0, self._joint_margin_rad), self._joint_lo_margin)
+        hi_m = np.maximum(max(0.0, self._joint_margin_rad), self._joint_hi_margin)
+        q_lo_soft = q_lo + np.minimum(lo_m, span_safe)
+        q_hi_soft = q_hi - np.minimum(hi_m, span_safe)
+        # Never ratchet below URDF lower limit or above upper limit (fixes J3 elbow hard-stop slam)
+        return (
+            np.maximum(q_lo, np.minimum(q_lo_soft, q_ref)),
+            np.minimum(q_hi, np.maximum(q_hi_soft, q_ref)),
+        )
 
     def _close_trace_file(self) -> None:
         if self._trace_fp is not None:
@@ -457,6 +469,8 @@ class TcpPivotController:
         self._phase_rad = 0.0
         self._env = 0.0
         self._speed_scale = 0.0
+        self._amp_backoff = 1.0
+        self._vel_scale_filt = 1.0
         self._rpy_deg = [0.0, 0.0, 0.0]
         self._preclose_remain_s = 0.0
         self._stop_progress = 0.0
@@ -495,6 +509,8 @@ class TcpPivotController:
         self._phase_rad = 0.0
         self._env = 0.0
         self._speed_scale = 0.0
+        self._amp_backoff = 1.0
+        self._vel_scale_filt = 1.0
         self._rpy_deg = [0.0, 0.0, 0.0]
         self._stop_progress = 0.0
         self._stop_settle_ticks = 0
@@ -511,6 +527,16 @@ class TcpPivotController:
         desired_grip = self._desired_gripper_deg()
         if start_motion:
             if (
+                self.config.close_gripper
+                and fb_gripper_deg is not None
+                and float(fb_gripper_deg) > self._closed_deg + 10.0
+                and abs(float(fb_gripper_deg) - desired_grip) > 2.5
+            ):
+                self._preclose_remain_s = min(
+                    1.8,
+                    max(0.4, abs(float(fb_gripper_deg) - self._closed_deg) / 220.0 + 0.25),
+                )
+            elif (
                 self.config.close_gripper
                 and fb_gripper_deg is not None
                 and abs(float(fb_gripper_deg) - desired_grip) > 2.5
@@ -713,10 +739,13 @@ class TcpPivotController:
         self,
         q_start: np.ndarray,
         offset_xyz_m: tuple[float, float, float],
+        *,
+        q_bound_ref: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Keep `q_start` strictly on the virtual TCP anchor manifold via 3 position-only steps."""
-        q = q_start.copy()
-        q_lo, q_hi = self._safe_joint_bounds(q)
+        """Keep `q_start` strictly on the virtual TCP anchor manifold without violating safe bounds."""
+        bound_ref = np.asarray(self._q_cmd_kin if q_bound_ref is None else q_bound_ref, dtype=np.float64).reshape(6)
+        q_lo, q_hi = self._safe_joint_bounds(bound_ref)
+        q = np.clip(np.asarray(q_start, dtype=np.float64).reshape(6).copy(), q_lo, q_hi)
         eye3 = np.eye(3, dtype=np.float64)
         for _ in range(3):
             p_v, _, J_v = virtual_tcp_fk_and_jacobian_3d(self.dyn.fk_and_jacobian, q, offset_xyz_m)
@@ -805,7 +834,10 @@ class TcpPivotController:
         vel_scale = 1.0
 
         t_scale = max(0.20, min(1.0, float(thermal_scale)))
-        v_lim = np.minimum(HARD_PIVOT_JOINT_SPEED, math.radians(float(cfg.max_speed_deg_s))) * t_scale
+        v_lim = np.minimum(
+            HARD_PIVOT_JOINT_SPEED,
+            math.radians(float(cfg.max_speed_deg_s)) * _WRIST_SPEED_FACTOR,
+        ) * t_scale
 
         lag_vec_deg = np.rad2deg(np.abs(self._q_cmd_kin - q_act_arr))
         lag_max_deg = float(np.max(lag_vec_deg))
@@ -838,13 +870,14 @@ class TcpPivotController:
                 cand_env = min(1.0, self._env + d_env_nom)
                 cand_phase = self._phase_rad + d_phase_nom
                 env_s = 0.5 * (1.0 - math.cos(math.pi * cand_env))
+                eff_env = env_s * self._amp_backoff
                 rr, pp, yy = eval_pattern_rpy(
                     cfg.pattern,
                     cand_phase,
                     cfg.pitch_amp_deg,
                     cfg.yaw_amp_deg,
                     cfg.roll_amp_deg,
-                    env=env_s,
+                    env=eff_env,
                 )
                 R_des = self._anchor_rot @ _rpy_local_to_rot(math.radians(rr), math.radians(pp), math.radians(yy))
                 q_trial, p_v, _, pos_err_mm, rot_err_deg, min_sv = self._solve_ik_fast(
@@ -853,21 +886,28 @@ class TcpPivotController:
                 dq_req = (q_trial - self._q_cmd_kin) / dt
                 max_v_ratio = float(np.max(np.abs(dq_req) / np.maximum(v_lim, 1e-4)))
 
-                # Coupled scalar speed scaling: shrink phase increment uniformly & re-solve IK!
+                # Coupled scalar speed scaling with asymmetric smoothing to avoid jerky speed modulation
                 if max_v_ratio > 1.0:
                     alpha_v = 0.96 / max_v_ratio
-                    vel_scale = alpha_v * lag_scale
+                    target_vscale = alpha_v * lag_scale
+                    if target_vscale < self._vel_scale_filt:
+                        self._vel_scale_filt = target_vscale
+                    else:
+                        self._vel_scale_filt = min(target_vscale, self._vel_scale_filt + 1.8 * dt)
+                    vel_scale = self._vel_scale_filt
+                    eff_alpha = min(alpha_v, vel_scale / max(lag_scale, 1e-4))
                     saturated = True
-                    cand_env = min(1.0, self._env + d_env_nom * alpha_v)
-                    cand_phase = self._phase_rad + d_phase_nom * alpha_v
+                    cand_env = min(1.0, self._env + d_env_nom * eff_alpha)
+                    cand_phase = self._phase_rad + d_phase_nom * eff_alpha
                     env_s = 0.5 * (1.0 - math.cos(math.pi * cand_env))
+                    eff_env = env_s * self._amp_backoff
                     rr, pp, yy = eval_pattern_rpy(
                         cfg.pattern,
                         cand_phase,
                         cfg.pitch_amp_deg,
                         cfg.yaw_amp_deg,
                         cfg.roll_amp_deg,
-                        env=env_s,
+                        env=eff_env,
                     )
                     R_des = self._anchor_rot @ _rpy_local_to_rot(
                         math.radians(rr), math.radians(pp), math.radians(yy)
@@ -876,7 +916,8 @@ class TcpPivotController:
                         self._anchor_pos_m, R_des, self._q_cmd_kin, off_xyz
                     )
                 else:
-                    vel_scale = lag_scale
+                    self._vel_scale_filt = min(lag_scale, self._vel_scale_filt + 1.8 * dt)
+                    vel_scale = self._vel_scale_filt
 
                 safe_ok, safe_reason = self._check_safety_limits(
                     q_trial,
@@ -889,6 +930,52 @@ class TcpPivotController:
                     table_z_m=table_z_m,
                     table_clearance_m=table_clearance_m,
                 )
+                near_j3_limit = (
+                    float(q_trial[2]) <= float(self.dyn.q_min[2]) + 0.056 and pos_err_mm > 1.2
+                ) or min_sv < 0.016
+                if (not safe_ok or near_j3_limit) and self._amp_backoff > 0.45:
+                    # Smooth amplitude backoff so phase keeps advancing instead of stalling at vel_scale=0
+                    for cand_bo in (self._amp_backoff * 0.85, self._amp_backoff * 0.65, 0.45):
+                        bo_val = max(0.35, min(self._amp_backoff, float(cand_bo)))
+                        rr_b, pp_b, yy_b = eval_pattern_rpy(
+                            cfg.pattern,
+                            cand_phase,
+                            cfg.pitch_amp_deg,
+                            cfg.yaw_amp_deg,
+                            cfg.roll_amp_deg,
+                            env=env_s * bo_val,
+                        )
+                        R_b = self._anchor_rot @ _rpy_local_to_rot(
+                            math.radians(rr_b), math.radians(pp_b), math.radians(yy_b)
+                        )
+                        q_b, p_b, _, err_b, rot_b, sv_b = self._solve_ik_fast(
+                            self._anchor_pos_m, R_b, self._q_cmd_kin, off_xyz
+                        )
+                        dq_b = (q_b - self._q_cmd_kin) / dt
+                        v_ratio_b = float(np.max(np.abs(dq_b) / np.maximum(v_lim, 1e-4)))
+                        ok_b, rsn_b = self._check_safety_limits(
+                            q_b,
+                            p_b,
+                            err_b,
+                            sv_b,
+                            ws_min_m=ws_min_m,
+                            ws_max_m=ws_max_m,
+                            ws_max_radius_m=ws_max_radius_m,
+                            table_z_m=table_z_m,
+                            table_clearance_m=table_clearance_m,
+                        )
+                        if ok_b and v_ratio_b <= 1.25 and sv_b >= 0.016:
+                            self._amp_backoff = max(0.35, self._amp_backoff + max(-1.5 * dt, bo_val - self._amp_backoff))
+                            q_trial, p_v, pos_err_mm, rot_err_deg, min_sv = q_b, p_b, err_b, rot_b, sv_b
+                            rr, pp, yy = rr_b, pp_b, yy_b
+                            safe_ok, safe_reason = True, ""
+                            guard_reason = f"amp_backoff={self._amp_backoff:.2f}"
+                            break
+                        else:
+                            safe_reason = rsn_b or safe_reason
+                elif safe_ok and min_sv > 0.035 and self._amp_backoff < 1.0:
+                    self._amp_backoff = min(1.0, self._amp_backoff + 0.12 * dt)
+
                 if safe_ok:
                     q_next_kin = q_trial
                     self._env = cand_env
@@ -1058,7 +1145,9 @@ class TcpPivotController:
             max_v_ratio_slew = float(np.max(np.abs(dq_raw) / np.maximum(v_lim, 1e-4)))
             if max_v_ratio_slew > 1.0:
                 dq_raw *= 0.98 / max_v_ratio_slew
-            q_next_kin = self._project_position_lock(self._q_cmd_kin + dq_raw * dt, off_xyz)
+            q_lo_step, q_hi_step = self._safe_joint_bounds(self._q_cmd_kin)
+            q_slew_clipped = np.clip(self._q_cmd_kin + dq_raw * dt, q_lo_step, q_hi_step)
+            q_next_kin = self._project_position_lock(q_slew_clipped, off_xyz, q_bound_ref=self._q_cmd_kin)
             dq_raw = (q_next_kin - self._q_cmd_kin) / dt
 
         self._q_cmd_kin = q_next_kin

@@ -25,16 +25,16 @@ const DEFAULT_PIVOT_CFG: TcpPivotConfig = {
   pattern: "multi_pose_medley",
   offset_preset: "soft_fingertip",
   tcp_offset_xyz_m: [0.0286, 0.0, 0.0],
-  pitch_amp_deg: 22,
-  yaw_amp_deg: 22,
-  roll_amp_deg: 45,
+  pitch_amp_deg: 20,
+  yaw_amp_deg: 20,
+  roll_amp_deg: 42,
   manual_rpy_deg: [0, 0, 0],
-  period_s: 9,
-  max_speed_deg_s: 35,
-  kp_scale: 1.15,
+  period_s: 11,
+  max_speed_deg_s: 42,
+  kp_scale: 1.2,
   kd_scale: 1.0,
-  pos_fb_gain: 0.35,
-  vel_ff_scale: 0.95,
+  pos_fb_gain: 0.45,
+  vel_ff_scale: 0.98,
   dyn_ff_enable: true,
   dyn_ff_scale: 0.85,
   close_gripper: true,
@@ -103,21 +103,7 @@ export const TcpPivotLiveBar: React.FC<TcpPivotLiveBarProps> = ({
   const errClass = actErr <= 2.0 ? "rb-pill-ok" : actErr <= 5.0 ? "rb-pill-warn" : "rb-pill-danger";
 
   return (
-    <div
-      style={{
-        flexShrink: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        flexWrap: "wrap",
-        gap: 8,
-        padding: "5px 12px",
-        background: "rgba(6, 182, 212, 0.10)",
-        borderBottom: "1px solid rgba(6, 182, 212, 0.35)",
-        fontSize: 12,
-        zIndex: 18,
-      }}
-    >
+    <div className="rb-live-bar is-cyan">
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
         <span
           className={`rb-pill ${pivState === "RUNNING" ? "rb-pill-ok" : pivState === "PAUSED" ? "rb-pill-warn" : ""}`}
@@ -130,7 +116,7 @@ export const TcpPivotLiveBar: React.FC<TcpPivotLiveBarProps> = ({
         {tel && (
           <>
             <span className={`rb-pill rb-mono ${errClass}`} title="实测 TCP 相对锚点的 3D 空间漂移">
-              实测漂移 {actErr.toFixed(2)}mm (max {tel.actual_err_max_mm.toFixed(2)})
+              漂移 {actErr.toFixed(2)}mm (p95 {tel.actual_err_p95_mm.toFixed(2)})
             </span>
             <span className="rb-pill rb-mono" title="指令规划层 TCP 误差与耦合限速缩放比">
               指令 {cmdErr.toFixed(2)}mm · 协同 {(tel.vel_scale * 100).toFixed(0)}%
@@ -138,11 +124,6 @@ export const TcpPivotLiveBar: React.FC<TcpPivotLiveBarProps> = ({
             <span className="rb-pill rb-mono" title="实测关节追踪角差与闭合夹爪位置">
               角差 {tel.track_err_max_deg.toFixed(2)}° · 夹爪 {tel.gripper_deg.toFixed(1)}°
             </span>
-            {tel.saturated && (
-              <span className="rb-pill rb-pill-warn" title="正在等比例平滑降速以锁定 TCP 点">
-                比例限速中
-              </span>
-            )}
           </>
         )}
       </div>
@@ -163,7 +144,6 @@ export const TcpPivotLiveBar: React.FC<TcpPivotLiveBarProps> = ({
           type="button"
           className="rb-btn"
           onClick={() => void runSafe("重锁当前点为 TCP 锚点", () => client.recenterTcpPivot())}
-          title="将当前虚拟 TCP 位置设为新的空间定点锚点"
         >
           <Crosshair size={12} />
           重锁锚点
@@ -173,7 +153,6 @@ export const TcpPivotLiveBar: React.FC<TcpPivotLiveBarProps> = ({
             type="button"
             className="rb-btn rb-btn-primary"
             onClick={onOpenTuning}
-            title="打开 3D 数字孪生中的 TCP 定点调参面板"
           >
             <Sliders size={12} />
             调参面板
@@ -183,10 +162,9 @@ export const TcpPivotLiveBar: React.FC<TcpPivotLiveBarProps> = ({
           type="button"
           className="rb-btn rb-btn-danger"
           onClick={() => void runSafe("沿定点平滑回正停止", () => client.stopTcpPivotControl(true))}
-          title="保持 TCP 定点，平滑回到初始锚点姿态后停止（快捷键 Esc）"
         >
           <Square size={12} />
-          平滑回正停止 (Esc)
+          回正停止 (Esc)
         </button>
       </div>
     </div>
@@ -261,15 +239,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
   const traceName = basename(tel?.trace_file);
 
   return (
-    <div
-      className="rb-card"
-      style={{
-        borderColor: piv?.active ? "rgba(6, 182, 212, 0.55)" : "rgba(245, 158, 11, 0.55)",
-      }}
-    >
-      <div className="rb-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong>L0 200Hz 闭环 TCP 定点多姿态控制</strong>
+    <section className={`rb-ctrl-panel ${piv?.active ? "is-cyan" : "is-warn"}`}>
+      <header className="rb-ctrl-head">
+        <div className="rb-ctrl-head-left">
+          <span className="rb-ctrl-title">L0 200Hz 闭环 TCP 定点多姿态</span>
           <span
             className={`rb-pill ${
               piv?.active
@@ -283,21 +256,6 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
           >
             {piv?.active ? `${pivState} · ${tel?.stage_label || localCfg.pattern}` : "已停止"}
           </span>
-          {piv?.active && tel && (
-            <>
-              <span
-                className={`rb-pill rb-mono ${
-                  actErr <= 2.0 ? "rb-pill-ok" : actErr <= 5.0 ? "rb-pill-warn" : "rb-pill-danger"
-                }`}
-              >
-                实测 Δp {actErr.toFixed(2)} mm · P95 {tel.actual_err_p95_mm.toFixed(2)} mm
-              </span>
-              <span className="rb-pill rb-mono">
-                指令 Δp {cmdErr.toFixed(2)} mm · 协同 {(tel.vel_scale * 100).toFixed(0)}%
-              </span>
-              <span className="rb-pill rb-mono">夹爪 {tel.gripper_deg.toFixed(1)}°</span>
-            </>
-          )}
           {traceName && (
             <span
               className="rb-pill rb-mono"
@@ -305,12 +263,12 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
               title={tel?.trace_file}
             >
               <FileSpreadsheet size={11} />
-              50Hz CSV: {traceName}
+              CSV 50Hz
             </span>
           )}
         </div>
 
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <div className="rb-ctrl-head-actions">
           {piv?.active && (
             <>
               {localCfg.pattern !== "manual" && pivState !== "STOPPING" && (
@@ -327,10 +285,9 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
                 type="button"
                 className="rb-btn"
                 onClick={() => void runSafe("重锁当前点为 TCP 锚点", () => client.recenterTcpPivot())}
-                title="将当前虚拟 TCP 设为新的空间锚点"
               >
                 <Crosshair size={12} />
-                以当前点为锚点
+                重锁锚点
               </button>
               <button
                 type="button"
@@ -338,149 +295,164 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
                 onClick={() => void runSafe("沿定点平滑回正停止", () => client.stopTcpPivotControl(true))}
               >
                 <Square size={12} />
-                平滑回正停止 (Esc)
+                回正停止 (Esc)
               </button>
             </>
           )}
         </div>
-      </div>
+      </header>
 
       {piv?.guard_reason && (
         <div
           style={{
-            margin: "8px 12px 0",
-            padding: "6px 10px",
-            borderRadius: 8,
-            background: "rgba(245, 158, 11, 0.12)",
-            border: "1px solid rgba(245, 158, 11, 0.35)",
+            margin: "10px 14px 0",
+            padding: "7px 12px",
+            borderRadius: 9,
+            background: "var(--warn-soft)",
+            border: "1px solid var(--warn-border)",
             fontSize: 12,
+            color: "var(--text)",
           }}
         >
-          安全边界提示: <span className="rb-mono">{piv.guard_reason}</span>
+          平滑保护调节: <span className="rb-mono">{piv.guard_reason}</span>
         </div>
       )}
 
       {piv?.active && (
-        <div style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 10 }}>
-          {/* Live Runtime Telemetry (3 blocks, matching CartesianImpedancePanel) */}
+        <div className="rb-ctrl-body">
+          {/* Hero KPI Strip */}
           {tel && (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(235px, 1fr))",
-                gap: 8,
-                padding: "8px 10px",
-                borderRadius: 8,
-                background: "rgba(15, 23, 42, 0.45)",
-                border: "1px solid rgba(148, 163, 184, 0.22)",
-                fontSize: 11,
-              }}
-            >
-              {/* Block 1: Effective Control Params */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
+            <div className="rb-kpi-strip">
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">实测漂移 |Δp|</span>
+                <span
+                  className={`rb-kpi-val rb-mono ${
+                    actErr <= 2.0 ? "is-ok" : actErr <= 5.0 ? "is-warn" : "is-danger"
+                  }`}
+                >
+                  {actErr.toFixed(2)}
+                  <span className="rb-kpi-unit">mm</span>
+                </span>
+              </div>
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">P95 精度</span>
+                <span className="rb-kpi-val rb-mono">
+                  {tel.actual_err_p95_mm.toFixed(2)}
+                  <span className="rb-kpi-unit">mm</span>
+                </span>
+              </div>
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">协同倍率</span>
+                <span className="rb-kpi-val rb-mono">
+                  {(tel.vel_scale * 100).toFixed(0)}
+                  <span className="rb-kpi-unit">%</span>
+                </span>
+              </div>
+              <div className="rb-kpi-cell">
+                <span className="rb-kpi-label">最大角差 |Δq|</span>
+                <span className={`rb-kpi-val rb-mono ${tel.track_err_max_deg >= 2.5 ? "is-danger" : ""}`}>
+                  {tel.track_err_max_deg.toFixed(2)}
+                  <span className="rb-kpi-unit">°</span>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Clean Theme-Aware 3-Card Telemetry Bento */}
+          {tel && (
+            <div className="rb-telem-bento">
+              <div className="rb-telem-card">
+                <div className="rb-telem-card-head">
                   <span>L0 生效控制参数</span>
-                  <span className="rb-mono rb-muted">
-                    {presetLabel} · {(tel.vel_scale * 100).toFixed(0)}% 协同
+                  <span className="rb-telem-card-sub">{presetLabel}</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">参考偏置 (mm)</span>
+                  <span className="rb-telem-v">[{offMm.map((v) => v.toFixed(1)).join(", ")}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">Kp / Kd 倍率</span>
+                  <span className="rb-telem-v">×{localCfg.kp_scale.toFixed(2)} / ×{localCfg.kd_scale.toFixed(2)}</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">K_fb / V_ff</span>
+                  <span className="rb-telem-v">
+                    {localCfg.pos_fb_gain.toFixed(2)} / {(localCfg.vel_ff_scale * 100).toFixed(0)}%
                   </span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">物理参考偏置 (mm):</span>
-                  <span>[{offMm.map((v) => v.toFixed(1)).join(", ")}]</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">闭环补偿 (mm)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.pos_fb_offset_mm, 2)}]</span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">刚度/阻尼倍率:</span>
-                  <span>
-                    Kp ×{localCfg.kp_scale.toFixed(2)} · Kd ×{localCfg.kd_scale.toFixed(2)}
-                  </span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">位置闭环 / 速度FF:</span>
-                  <span>
-                    K_fb {localCfg.pos_fb_gain.toFixed(2)} · V_ff {(localCfg.vel_ff_scale * 100).toFixed(0)}%
-                  </span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">位置闭环补偿量 (mm):</span>
-                  <span>[{fmtVec(tel.pos_fb_offset_mm, 2)}]</span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">kp_eff (J1–6):</span>
-                  <span>{kpEff.length ? kpEff.map((v) => v.toFixed(0)).join("/") : "—"}</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">kp_eff (J1–6)</span>
+                  <span className="rb-telem-v">{kpEff.length ? kpEff.map((v) => v.toFixed(0)).join(" ") : "—"}</span>
                 </div>
               </div>
 
-              {/* Block 2: Anchor vs Actual TCP */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
+              <div className="rb-telem-card">
+                <div className="rb-telem-card-head">
                   <span>TCP 锚点与实测精度</span>
-                  <span className="rb-mono rb-muted">
-                    max {tel.actual_err_max_mm.toFixed(2)} · p95 {tel.actual_err_p95_mm.toFixed(2)}mm
+                  <span className="rb-telem-card-sub">max {tel.actual_err_max_mm.toFixed(2)}mm</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">锚点 anchor (mm)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.anchor_pos_m, 1, 1000)}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">实测 actual (mm)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.actual_pos_m, 1, 1000)}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">三维偏差 Δp (mm)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.actual_pos_err_mm, 2)}]</span>
+                </div>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">指令偏差 / 夹爪</span>
+                  <span className="rb-telem-v">
+                    {cmdErr.toFixed(2)}mm · {tel.gripper_deg.toFixed(1)}°
                   </span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">锚点 anchor (mm):</span>
-                  <span>[{fmtVec(tel.anchor_pos_m, 1, 1000)}]</span>
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">当前 RPY (°)</span>
+                  <span className="rb-telem-v">[{fmtVec(tel.rpy_deg, 1)}]</span>
                 </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">实测 actual (mm):</span>
-                  <span>[{fmtVec(tel.actual_pos_m, 1, 1000)}]</span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">实测三维偏差 (mm):</span>
-                  <span>[{fmtVec(tel.actual_pos_err_mm, 2)}]</span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">当前 RPY 姿态 (°):</span>
-                  <span>[{fmtVec(tel.rpy_deg, 1)}]</span>
-                </div>
-                <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span className="rb-muted">IK 姿态误差 / minSV:</span>
-                  <span>
-                    {tel.rot_err_deg.toFixed(2)}° · σ_min {tel.min_sv.toFixed(3)}
+                <div className="rb-telem-kv rb-mono">
+                  <span className="rb-telem-k">姿态误差 / σ_min</span>
+                  <span className="rb-telem-v">
+                    {tel.rot_err_deg.toFixed(2)}° · {tel.min_sv.toFixed(3)}
                   </span>
                 </div>
               </div>
 
-              {/* Block 3: 6-Joint Tracking Lag & Speed */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontWeight: 600 }}>
-                  <span>6 关节追踪滞后 & 实测速度</span>
-                  <span className="rb-mono rb-muted">
-                    max |Δq| {tel.track_err_max_deg.toFixed(2)}°
+              <div className="rb-telem-card">
+                <div className="rb-telem-card-head">
+                  <span>6 关节追踪滞后 &amp; 速度</span>
+                  <span className="rb-telem-card-sub">
+                    {tel.saturated ? "限速调节中" : "丝滑跟踪"}
                   </span>
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 10px" }}>
+                <div className="rb-torque-grid">
                   {Array.from({ length: 6 }, (_, idx) => {
                     const degErr = Number(trackErr[idx] ?? 0);
                     const dqDegS = Math.abs((Number(dqAct[idx] ?? 0) * 180) / Math.PI);
                     const capDegS = Math.min(localCfg.max_speed_deg_s, HARD_PIVOT_SPEED_LIMITS[idx] ?? 68.8);
                     const ratio = Math.min(1, dqDegS / Math.max(5, capDegS));
                     const barColor =
-                      degErr >= 2.5 ? "#ef4444" : ratio >= 0.9 ? "#f59e0b" : "#06b6d4";
+                      degErr >= 2.5 ? "var(--danger)" : ratio >= 0.9 ? "var(--warn)" : "var(--cyan)";
                     return (
-                      <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-                        <div className="rb-mono" style={{ display: "flex", justifyContent: "space-between" }}>
-                          <span className="rb-muted">J{idx + 1}</span>
-                          <span>
-                            {dqDegS.toFixed(0)}°/s · {degErr.toFixed(2)}°
+                      <div key={idx} className="rb-torque-item">
+                        <div className="rb-torque-row rb-mono">
+                          <span className="rb-telem-k">J{idx + 1}</span>
+                          <span style={{ color: "var(--text)" }}>
+                            {dqDegS.toFixed(0)}°/s
+                            <span style={{ color: "var(--muted)", fontSize: 9.5 }}> · {degErr.toFixed(1)}°</span>
                           </span>
                         </div>
-                        <div
-                          style={{
-                            height: 4,
-                            borderRadius: 2,
-                            background: "rgba(148, 163, 184, 0.20)",
-                            overflow: "hidden",
-                          }}
-                        >
+                        <div className="rb-torque-track">
                           <div
-                            style={{
-                              width: `${(ratio * 100).toFixed(1)}%`,
-                              height: "100%",
-                              background: barColor,
-                              transition: "width 80ms linear",
-                            }}
+                            className="rb-torque-fill"
+                            style={{ width: `${(ratio * 100).toFixed(1)}%`, background: barColor }}
                           />
                         </div>
                       </div>
@@ -491,17 +463,15 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
             </div>
           )}
 
-          {/* Presets & Pattern Chips */}
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <span className="rb-muted" style={{ fontSize: 12 }}>
-              控制预设:
-            </span>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {/* Presets & Pattern Bar */}
+          <div className="rb-ctrl-mode-bar">
+            <div className="rb-ctrl-preset-group">
+              <span className="rb-ctrl-preset-label">控制预设</span>
               {presets.map((p) => (
                 <button
                   key={p.id}
                   type="button"
-                  className={`rb-btn ${localCfg.preset === p.id ? "rb-btn-primary" : ""}`}
+                  className={`rb-preset-pill ${localCfg.preset === p.id ? "active" : ""}`}
                   title={p.description}
                   onClick={() =>
                     void runSafe(`应用 TCP 定点预设 ${p.label}`, () => client.updateTcpPivot({ preset: p.id }))
@@ -513,10 +483,8 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            <span className="rb-muted" style={{ fontSize: 12 }}>
-              姿态轨迹:
-            </span>
+          <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+            <span className="rb-ctrl-preset-label">姿态轨迹</span>
             {patterns.map((pat) => (
               <button
                 key={pat.id}
@@ -532,46 +500,35 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
             ))}
           </div>
 
-          {/* Physical Reference Point Presets & X/Y/Z Fine-tuning */}
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-              padding: "8px 10px",
-              borderRadius: 8,
-              background: "rgba(6, 182, 212, 0.06)",
-              border: "1px solid rgba(6, 182, 212, 0.22)",
-            }}
-          >
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <span className="rb-muted" style={{ fontSize: 12 }}>
-                物理锁定参考点:
-              </span>
-              {offsetPresets.map((op) => (
-                <button
-                  key={op.id}
-                  type="button"
-                  className={`rb-btn ${localCfg.offset_preset === op.id ? "rb-btn-primary" : ""}`}
-                  title={op.description}
-                  onClick={() => {
-                    const nextVec: [number, number, number] = [
-                      op.tcp_offset_xyz_m[0] ?? 0,
-                      op.tcp_offset_xyz_m[1] ?? 0,
-                      op.tcp_offset_xyz_m[2] ?? 0,
-                    ];
-                    setLocalCfg((prev) => ({ ...prev, offset_preset: op.id, tcp_offset_xyz_m: nextVec }));
-                    void runSafe(`切换 TCP 参考点为 ${op.label}`, () =>
-                      client.updateTcpPivot({ offset_preset: op.id, tcp_offset_xyz_m: nextVec })
-                    );
-                  }}
-                >
-                  {op.label}
-                </button>
-              ))}
+          {/* Physical Reference Point Card */}
+          <div className="rb-telem-card">
+            <div className="rb-telem-card-head" style={{ flexWrap: "wrap", gap: 6 }}>
+              <span>物理锁定参考点 (TCP Offset)</span>
+              <div className="rb-ctrl-preset-group">
+                {offsetPresets.map((op) => (
+                  <button
+                    key={op.id}
+                    type="button"
+                    className={`rb-preset-pill ${localCfg.offset_preset === op.id ? "active" : ""}`}
+                    title={op.description}
+                    onClick={() => {
+                      const nextVec: [number, number, number] = [
+                        op.tcp_offset_xyz_m[0] ?? 0,
+                        op.tcp_offset_xyz_m[1] ?? 0,
+                        op.tcp_offset_xyz_m[2] ?? 0,
+                      ];
+                      setLocalCfg((prev) => ({ ...prev, offset_preset: op.id, tcp_offset_xyz_m: nextVec }));
+                      void runSafe(`切换 TCP 参考点为 ${op.label}`, () =>
+                        client.updateTcpPivot({ offset_preset: op.id, tcp_offset_xyz_m: nextVec })
+                      );
+                    }}
+                  >
+                    {op.label}
+                  </button>
+                ))}
+              </div>
             </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 8 }}>
+            <div className="rb-slider-card-grid">
               {(
                 [
                   { idx: 0, label: "轴向偏移 +X (软指前端)", min: -20, max: 120, step: 0.5 },
@@ -579,10 +536,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
                   { idx: 2, label: "法向微调 Z", min: -30, max: 30, step: 0.5 },
                 ] as const
               ).map((ax) => (
-                <label key={ax.idx} style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label key={ax.idx} className="rb-slider-tile" style={{ background: "var(--bg-card-solid)" }}>
+                  <div className="rb-slider-tile-head">
                     <span>{ax.label}</span>
-                    <span className="rb-mono">{offMm[ax.idx].toFixed(1)} mm</span>
+                    <span className="rb-slider-tile-val rb-mono">{offMm[ax.idx].toFixed(1)} mm</span>
                   </div>
                   <input
                     type="range"
@@ -603,20 +560,22 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
           </div>
 
           {/* Control & Trajectory Sliders */}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 8 }}>
+          <div className="rb-slider-card-grid">
             {localCfg.pattern === "manual" ? (
               <>
                 {(
                   [
-                    { idx: 0, label: "手动目标 Roll (自转)", min: -90, max: 90 },
-                    { idx: 1, label: "手动目标 Pitch (俯仰)", min: -40, max: 40 },
-                    { idx: 2, label: "手动目标 Yaw (偏航)", min: -40, max: 40 },
+                    { idx: 0, label: "手动 Roll (自转)", min: -90, max: 90 },
+                    { idx: 1, label: "手动 Pitch (俯仰)", min: -40, max: 40 },
+                    { idx: 2, label: "手动 Yaw (偏航)", min: -40, max: 40 },
                   ] as const
                 ).map((ax) => (
-                  <label key={ax.idx} style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <label key={ax.idx} className="rb-slider-tile">
+                    <div className="rb-slider-tile-head">
                       <span>{ax.label}</span>
-                      <span className="rb-mono">{(localCfg.manual_rpy_deg?.[ax.idx] ?? 0).toFixed(0)}°</span>
+                      <span className="rb-slider-tile-val rb-mono">
+                        {(localCfg.manual_rpy_deg?.[ax.idx] ?? 0).toFixed(0)}°
+                      </span>
                     </div>
                     <input
                       type="range"
@@ -636,10 +595,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
               </>
             ) : (
               <>
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
                     <span>俯仰幅度 Pitch</span>
-                    <span className="rb-mono">±{localCfg.pitch_amp_deg.toFixed(0)}°</span>
+                    <span className="rb-slider-tile-val rb-mono">±{localCfg.pitch_amp_deg.toFixed(0)}°</span>
                   </div>
                   <input
                     type="range"
@@ -655,10 +614,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
                   />
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
                     <span>偏航幅度 Yaw</span>
-                    <span className="rb-mono">±{localCfg.yaw_amp_deg.toFixed(0)}°</span>
+                    <span className="rb-slider-tile-val rb-mono">±{localCfg.yaw_amp_deg.toFixed(0)}°</span>
                   </div>
                   <input
                     type="range"
@@ -674,10 +633,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
                   />
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
                     <span>自转幅度 Roll</span>
-                    <span className="rb-mono">±{localCfg.roll_amp_deg.toFixed(0)}°</span>
+                    <span className="rb-slider-tile-val rb-mono">±{localCfg.roll_amp_deg.toFixed(0)}°</span>
                   </div>
                   <input
                     type="range"
@@ -693,10 +652,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
                   />
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <label className="rb-slider-tile">
+                  <div className="rb-slider-tile-head">
                     <span>单周期时长</span>
-                    <span className="rb-mono">{localCfg.period_s.toFixed(1)} s</span>
+                    <span className="rb-slider-tile-val rb-mono">{localCfg.period_s.toFixed(1)} s</span>
                   </div>
                   <input
                     type="range"
@@ -714,10 +673,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
               </>
             )}
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <label className="rb-slider-tile">
+              <div className="rb-slider-tile-head">
                 <span>关节最大协同限速</span>
-                <span className="rb-mono">{localCfg.max_speed_deg_s.toFixed(0)}°/s</span>
+                <span className="rb-slider-tile-val rb-mono">{localCfg.max_speed_deg_s.toFixed(0)}°/s</span>
               </div>
               <input
                 type="range"
@@ -733,10 +692,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
               />
             </label>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span>实测 TCP 闭环纠偏 K_fb</span>
-                <span className="rb-mono">{localCfg.pos_fb_gain.toFixed(2)}</span>
+            <label className="rb-slider-tile">
+              <div className="rb-slider-tile-head">
+                <span>实测 TCP 纠偏 K_fb</span>
+                <span className="rb-slider-tile-val rb-mono">{localCfg.pos_fb_gain.toFixed(2)}</span>
               </div>
               <input
                 type="range"
@@ -752,10 +711,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
               />
             </label>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span>位置追踪刚度倍率 Kp</span>
-                <span className="rb-mono">×{localCfg.kp_scale.toFixed(2)}</span>
+            <label className="rb-slider-tile">
+              <div className="rb-slider-tile-head">
+                <span>追踪刚度倍率 Kp</span>
+                <span className="rb-slider-tile-val rb-mono">×{localCfg.kp_scale.toFixed(2)}</span>
               </div>
               <input
                 type="range"
@@ -771,10 +730,10 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
               />
             </label>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span>关节速度前馈倍率 V_ff</span>
-                <span className="rb-mono">{(localCfg.vel_ff_scale * 100).toFixed(0)}%</span>
+            <label className="rb-slider-tile">
+              <div className="rb-slider-tile-head">
+                <span>速度前馈倍率 V_ff</span>
+                <span className="rb-slider-tile-val rb-mono">{(localCfg.vel_ff_scale * 100).toFixed(0)}%</span>
               </div>
               <input
                 type="range"
@@ -791,22 +750,20 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
             </label>
           </div>
 
-          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12 }}>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={localCfg.dyn_ff_enable}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  setLocalCfg({ ...localCfg, dyn_ff_enable: checked });
-                  void client.updateTcpPivot({ dyn_ff_enable: checked }).catch(() => undefined);
-                }}
-              />
-              <span>启用动力学 RNEA 惯量/科氏力矩前馈（减小高速追踪滞后）</span>
-            </label>
-          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 7, cursor: "pointer", fontSize: 12, color: "var(--text-2)" }}>
+            <input
+              type="checkbox"
+              checked={localCfg.dyn_ff_enable}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setLocalCfg({ ...localCfg, dyn_ff_enable: checked });
+                void client.updateTcpPivot({ dyn_ff_enable: checked }).catch(() => undefined);
+              }}
+            />
+            <span>启用动力学 RNEA 惯量/科氏力矩前馈（减小高速追踪滞后）</span>
+          </label>
         </div>
       )}
-    </div>
+    </section>
   );
 };

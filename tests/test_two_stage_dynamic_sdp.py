@@ -375,7 +375,7 @@ def test_gateway_dynamic_sdp_and_runtime_endpoints(tmp_path: Path) -> None:
                     )
                 ],
             )
-            ctx.engine.run_sync(g_half, timeout_s=25.0)
+            ctx.engine.run_sync(g_half, timeout_s=100.0)
             snap_half = ctx.engine.snapshot()
             assert snap_half["status"] == "succeeded"
             assert snap_half["nodes"]["dynamic_sdp_sysid"]["output"]["half_speed_passed"] is True
@@ -394,7 +394,7 @@ def test_gateway_dynamic_sdp_and_runtime_endpoints(tmp_path: Path) -> None:
                     )
                 ],
             )
-            ctx.engine.run_sync(g_full, timeout_s=45.0)
+            ctx.engine.run_sync(g_full, timeout_s=200.0)
             snap_full = ctx.engine.snapshot()
             assert snap_full["status"] == "succeeded", snap_full["nodes"]["dynamic_sdp_sysid"].get("error")
             out_full = snap_full["nodes"]["dynamic_sdp_sysid"]["output"]

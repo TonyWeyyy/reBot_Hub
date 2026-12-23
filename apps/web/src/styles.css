@@ -4310,32 +4310,33 @@ html[data-rebot-theme="obsidian"] .rb-studio-tip-arrow {
 .rb-confirm-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 200;
-  background: rgba(10, 14, 24, 0.44);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  z-index: 980;
+  background: rgba(10, 14, 24, 0.48);
+  backdrop-filter: blur(12px) saturate(145%);
+  -webkit-backdrop-filter: blur(12px) saturate(145%);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
 }
 html[data-rebot-theme="obsidian"] .rb-confirm-backdrop {
-  background: rgba(5, 7, 14, 0.68);
+  background: rgba(5, 7, 14, 0.72);
 }
 .rb-confirm-card {
   width: 100%;
   max-width: 448px;
   background: var(--bg-card-solid);
   border: 1px solid var(--border-strong);
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow:
-    0 24px 64px -12px rgba(15, 23, 42, 0.34),
-    0 4px 16px -4px rgba(15, 23, 42, 0.14);
-  padding: 18px 20px 16px;
+    0 28px 72px -14px rgba(15, 23, 42, 0.38),
+    0 6px 20px -4px rgba(15, 23, 42, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  padding: 20px 22px 18px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  animation: rb-confirm-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: rb-confirm-in 170ms cubic-bezier(0.16, 1, 0.3, 1);
   font-family: "Inter", "Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
@@ -4448,6 +4449,187 @@ html[data-rebot-theme="obsidian"] .rb-confirm-backdrop {
   border-color: #b91c1c;
   color: #ffffff;
   font-weight: 600;
+}
+
+/* ── Dedicated In-Hub Palm Tracking Floating Popup Window ────────────────── */
+.rb-palm-window {
+  position: fixed;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow:
+    0 28px 68px -12px rgba(10, 14, 24, 0.45),
+    0 4px 16px -4px rgba(10, 14, 24, 0.2);
+}
+.rb-palm-window-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  cursor: move;
+  user-select: none;
+}
+.rb-palm-window-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.rb-palm-window-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.rb-palm-close-btn:hover {
+  background: #e11d48 !important;
+  color: #ffffff !important;
+}
+.rb-palm-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.rb-palm-dot.is-on {
+  background: #10b981;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.75);
+}
+.rb-palm-dot.is-wait {
+  background: #f59e0b;
+}
+.rb-palm-window-stage {
+  position: relative;
+  flex: 1;
+  min-height: 220px;
+  background: #0b0e14;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.rb-palm-window-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.rb-palm-stage-badge {
+  position: absolute;
+  bottom: 10px;
+  left: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #e6edf3;
+  background: rgba(11, 14, 20, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px);
+}
+.rb-palm-window-foot {
+  padding: 10px 12px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rb-palm-ctrl-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rb-palm-dist-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.rb-palm-dist-ctrl input[type="range"] {
+  width: 96px;
+}
+.rb-palm-telem-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.rb-palm-resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, var(--border-strong) 50%, transparent 65%, var(--border-strong) 65%);
+}
+.rb-palm-pill-dock {
+  position: fixed;
+  right: 20px;
+  bottom: 18px;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px -8px rgba(10, 14, 24, 0.36);
+}
+
+/* ── v15 Bidirectional Digital Twin Compact Split & Fine Nudge Controls ──── */
+.rb-twin-operator-split {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+@media (min-width: 1100px) {
+  .rb-twin-operator-split.is-twin-open {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 390px;
+    align-items: start;
+    gap: 12px;
+  }
+  .rb-twin-operator-split.is-twin-open > .rb-twin-side-controls {
+    max-height: 600px;
+    overflow-y: auto;
+  }
+}
+.rb-twin-slider-row {
+  display: grid;
+  grid-template-columns: 62px 24px minmax(0, 1fr) 24px 48px;
+  gap: 5px;
+  align-items: center;
+}
+.rb-twin-nudge-btn {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-well);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.rb-twin-nudge-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
 }
 .rb-btn-confirm-danger:hover:not(:disabled) {
   background: #b91c1c;
@@ -4866,5 +5048,784 @@ html[data-rebot-theme="obsidian"] .rb-confirm-backdrop {
   .rb-trace.is-streaming .rb-trace-pill::after,
   .rb-assistant-skeleton span {
     animation: none !important;
+  }
+}
+
+.hub-toolbar { gap: 6px; flex-wrap: wrap; font-size: 11px; }
+.hub-library { position: absolute; bottom: 100%; left: 0; width: min(520px,100%); max-height: 45vh; overflow: auto; z-index: 45; background: var(--bg-composer); font-size: 13px; line-height: 1.6; }
+.hub-library summary, .hub-evidence summary, #hub-combinations summary { cursor:pointer; }
+.hub-evidence { font-size: 12px; line-height: 1.8; margin-top: 8px; overflow-wrap:anywhere; }
+.hub-markdown { white-space:normal; overflow-wrap:anywhere; overflow-x:auto; }
+.hub-markdown pre, .hub-evidence pre { white-space: pre; overflow:auto; max-height:400px; padding:12px; border-radius:8px; background:#18212c; color:#e2e9f3; }
+.hub-markdown td,.hub-markdown th { padding:6px 10px; border:1px solid var(--border); text-align:left; }
+.hub-markdown table { border-collapse:collapse; }
+.hub-markdown p { margin: 0 0 .65em; }
+#hub-cad label {font-size:12px;min-width:0}
+#hub-cad label .rb-input {width:100%}
+.hub-diff { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.5; }
+.hub-diff-add { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+.hub-diff-del { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+.hub-diff-hunk { color: #7dd3fc; }
+.hub-diff-file { font-weight: 600; color: #e2e8f0; }
+
+/* ============================================================================
+ * Minimalist Optical Composer & Consolidated Workspace Popover (图1 Redesign)
+ * ============================================================================ */
+.rb-composer-wrap {
+  padding: 8px 20px 14px;
+  gap: 6px;
+}
+.rb-composer {
+  padding: 11px 12px 9px 14px;
+  border-radius: 16px;
+  gap: 8px;
+}
+.rb-composer textarea {
+  min-height: 28px;
+  max-height: 112px;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.rb-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 30px;
+}
+.rb-composer-left-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.rb-composer-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+.rb-composer-mode-pill {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 26px;
+  padding: 0 22px 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 11px) 11px, calc(100% - 7px) 11px;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.rb-composer-mode-pill:hover {
+  background-color: var(--bg-well);
+  color: var(--text);
+}
+.rb-composer-mode-pill:focus {
+  outline: none;
+  border-color: var(--accent-border);
+  background-color: var(--bg-well);
+}
+.rb-composer-icon-btn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.rb-composer-icon-btn:hover:not(:disabled) {
+  background: var(--bg-well);
+  color: var(--text);
+}
+.rb-composer-icon-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+.rb-composer-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.rb-dot-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--bg-composer);
+}
+.rb-dot-badge.is-warn {
+  background: var(--warn);
+}
+.rb-composer-attach-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rb-composer-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-well);
+  border: 1px solid var(--border-etched);
+  font-size: 11px;
+  color: var(--text-2);
+}
+.rb-composer-attach-chip button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 1px;
+  display: inline-flex;
+  align-items: center;
+}
+.rb-composer-attach-chip button:hover {
+  color: var(--danger);
+}
+.rb-composer-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: min(500px, 100%);
+  max-height: 52vh;
+  overflow: auto;
+  z-index: 48;
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 14px 40px -12px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rb-ws-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  background: var(--bg-well);
+  border-radius: 9px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+}
+.rb-ws-tab {
+  flex: 1 0 auto;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+.rb-ws-tab:hover {
+  color: var(--text);
+}
+.rb-ws-tab.active {
+  background: var(--bg-card-solid);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.rb-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.rb-quick-group-title {
+  grid-column: 1 / -1;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  padding: 4px 2px 1px;
+}
+.rb-quick-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-etched);
+  background: var(--bg-well);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+.rb-quick-item:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--accent-border);
+  transform: translateY(-1px);
+}
+.rb-quick-item strong {
+  font-size: 12px;
+  font-weight: 580;
+}
+.rb-quick-item span {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* ============================================================================
+ * Flagship Engineering Control & Telemetry Panel (图2 Redesign)
+ * Pure theme-variable surfaces for crystal / alabaster / obsidian
+ * ============================================================================ */
+.rb-ctrl-panel {
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border);
+  border-top: 2.5px solid var(--ctrl-accent, var(--iris));
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.rb-ctrl-panel.is-cyan { --ctrl-accent: var(--cyan); }
+.rb-ctrl-panel.is-violet { --ctrl-accent: var(--iris); }
+.rb-ctrl-panel.is-warn { --ctrl-accent: var(--warn); }
+
+.rb-ctrl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-etched);
+  background: var(--bg-card-solid);
+}
+.rb-ctrl-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.rb-ctrl-title {
+  font-size: 13.5px;
+  font-weight: 620;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.rb-ctrl-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rb-ctrl-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.rb-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+.rb-kpi-cell {
+  background: var(--bg-well);
+  border: 1px solid var(--border-etched);
+  border-radius: 9px;
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rb-kpi-label {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.rb-kpi-val {
+  font-size: 15px;
+  font-weight: 640;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+.rb-kpi-val.is-ok { color: var(--ok); }
+.rb-kpi-val.is-warn { color: var(--warn); }
+.rb-kpi-val.is-danger { color: var(--danger); }
+.rb-kpi-unit {
+  font-size: 10.5px;
+  font-weight: 450;
+  color: var(--muted);
+  margin-left: 3px;
+}
+
+.rb-telem-bento {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px;
+}
+.rb-telem-card {
+  background: var(--bg-well);
+  border: 1px solid var(--border-etched);
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.rb-telem-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border-etched);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.rb-telem-card-sub {
+  font-size: 10.5px;
+  font-weight: 480;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rb-telem-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.rb-telem-k {
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.rb-telem-v {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rb-torque-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding-top: 2px;
+}
+.rb-torque-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.rb-torque-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.rb-torque-track {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-well-2);
+  overflow: hidden;
+}
+.rb-torque-fill {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 90ms linear;
+}
+
+.rb-ctrl-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-well);
+  border: 1px solid var(--border-etched);
+  border-radius: 10px;
+}
+.rb-ctrl-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-well-2);
+  border-radius: 8px;
+}
+.rb-ctrl-seg button {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 520;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+.rb-ctrl-seg button:hover:not(:disabled) { color: var(--text); }
+.rb-ctrl-seg button.active {
+  background: var(--bg-card-solid);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
+}
+.rb-ctrl-preset-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.rb-ctrl-preset-label {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--muted);
+  margin-right: 2px;
+}
+.rb-preset-pill {
+  border: 1px solid var(--border);
+  background: var(--bg-card-solid);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.rb-preset-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.rb-preset-pill.active {
+  background: var(--primary-btn-bg);
+  border-color: var(--primary-btn-bg);
+  color: var(--primary-btn-fg);
+}
+
+.rb-slider-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 8px;
+}
+.rb-slider-tile {
+  background: var(--bg-well);
+  border: 1px solid var(--border-etched);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+}
+.rb-slider-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-2);
+}
+.rb-slider-tile-val {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border-etched);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rb-slider-tile input[type="range"] {
+  width: 100%;
+  accent-color: var(--ctrl-accent, var(--accent));
+}
+
+.rb-live-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--bg-card-solid);
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--ctrl-accent, var(--iris));
+  font-size: 12px;
+  z-index: 18;
+}
+.rb-live-bar.is-cyan { --ctrl-accent: var(--cyan); }
+.rb-live-bar.is-violet { --ctrl-accent: var(--iris); }
+.rb-live-bar.is-warn { --ctrl-accent: var(--warn); background: var(--warn-soft); }
+
+/* ============================================================================
+ * Bidirectional Digital Twin (v15) Floating Canvas HUD & 2-Step Operator Card
+ * ============================================================================ */
+.rb-twin-hud-bar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 14;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+.rb-twin-hud-pills {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-glass);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 6px 20px -8px rgba(0, 0, 0, 0.16);
+  width: fit-content;
+}
+.rb-twin-hud-pills button {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 540;
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.rb-twin-hud-pills button:hover { color: var(--text); background: var(--hover-wash); }
+.rb-twin-hud-pills button.active {
+  background: var(--primary-btn-bg);
+  color: var(--primary-btn-fg);
+}
+.rb-twin-hud-tip {
+  pointer-events: none;
+  font-size: 11px;
+  color: var(--text);
+  background: var(--bg-glass);
+  border: 1px solid var(--border-etched);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-radius: 8px;
+  padding: 4px 10px;
+  width: fit-content;
+}
+.rb-twin-step-box {
+  background: var(--bg-well);
+  border: 1px solid var(--border-etched);
+  border-radius: 10px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rb-twin-step-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.rb-twin-step-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.rb-twin-step-num.is-live {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+
+/* ── Dual-Layer Building-Block Graph Studio & Overhauled Skill Cards ── */
+.rb-graph-studio {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr) 300px;
+  gap: 12px;
+  height: calc(100vh - 150px);
+  min-height: 540px;
+}
+
+.rb-block-palette {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel-bg, var(--card-bg));
+  overflow: hidden;
+}
+
+.rb-palette-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.rb-palette-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.rb-palette-sec {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+.rb-palette-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft, rgba(148, 163, 184, 0.08));
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.rb-palette-item:hover {
+  border-color: var(--accent, #2563eb);
+  transform: translateY(-1px);
+}
+
+.rb-palette-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.rb-macro-node {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.09), rgba(37, 99, 235, 0.04));
+}
+
+.rb-gmo-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rb-gmo-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.rb-gmo-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.12s linear;
+}
+
+.rb-autotune-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+
+.rb-autotune-table th,
+.rb-autotune-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.rb-autotune-table th:first-child,
+.rb-autotune-table td:first-child {
+  text-align: left;
+}
+
+.rb-eskf-hud {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 10px 6px;
+  font-size: 10.5px;
+}
+
+.rb-eskf-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(6, 182, 212, 0.45);
+  background: rgba(6, 182, 212, 0.12);
+  color: var(--text);
+}
+
+@media (max-width: 1180px) {
+  .rb-graph-studio {
+    grid-template-columns: 1fr;
+    height: auto;
   }
 }

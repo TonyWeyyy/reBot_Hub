@@ -472,7 +472,8 @@ def test_react_dedupe_and_hover_test_intent_separation(tmp_path: Path, monkeypat
             execution_mode=ExecutionMode.REAL_DRY_RUN,
             on_event=ev_ghost.append,
         )
-        assert passed_tools_per_call == [len(ctx.agent.tool_registry.list_specs()), len(ctx.agent.tool_registry.list_specs()), 0]
+        expected_operate_tools = len(ctx.agent.tool_registry.openai_tools_schema())
+        assert passed_tools_per_call == [expected_operate_tools, expected_operate_tools, 0]
         assert any(ev.get("type") == "token_reset" for ev in ev_ghost)
         assert resp_ghost.approval_card is not None
         assert resp_ghost.approval_card.card_id.startswith("wizard_grav_")
@@ -931,8 +932,8 @@ def test_payload_gravity_regressor_exactness_and_p3_clamping(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(("preset", "min_j5_span"), [
     ("b601_rs_gemini305_soft_tactile", 1.80),
-    ("b601_rs_gemini2_soft_tactile", 2.00),
-    ("b601_rs_gemini2_rigid_tactile", 2.00),
+    ("b601_rs_gemini2_soft_tactile", 1.97),
+    ("b601_rs_gemini2_rigid_tactile", 1.94),
 ])
 def test_26_pose_fk_safety_and_excitation_span(preset: str, min_j5_span: float) -> None:
     from rebot_calib_plugins.gravity_friction_sysid import _check_segment_fk, _pose_fk_metrics
@@ -972,6 +973,7 @@ def test_26_pose_fk_safety_and_excitation_span(preset: str, min_j5_span: float) 
     assert spans[1] >= 12.0
     assert spans[2] >= 3.5
     assert spans[3] >= 2.0
+    # Factory jaws exclude the fictitious 18 g pads. V1 spans are now 1.975/1.940 Nm.
     # The 78 g Case v3 assembly has a lower wrist moment than the 138 g V1 assembly.
     # Recompute a feasible span from two independently FK-checked wrist poses.
     reference = [np.array(q) for q in (

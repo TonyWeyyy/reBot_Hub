@@ -965,6 +965,10 @@ def fit_gravity_and_friction(
     gravity_jacobians: np.ndarray | None = None,
     arm6_static_regressors: np.ndarray | None = None,
     prefer_static_base_v2: bool = True,
+    arm6_static_regressor_fn: Any = None,
+    static_regressor_fn: Any = None,
+    payload_regressor_fn: Any = None,
+    gravity_fn: Any = None,
 ) -> DynamicsCalibResult:
     """Fit per-joint gravity scale, optional full-arm static base delta / link6 payload, bias, and friction.
 
@@ -1113,45 +1117,73 @@ def fit_gravity_and_friction(
             if has_bidir:
                 t_pos = np.median(tm[pos_mask], axis=0)
                 t_neg = np.median(tm[neg_mask], axis=0)
-                g_pos = np.median(tg[pos_mask], axis=0)
-                g_neg = np.median(tg[neg_mask], axis=0)
                 tm_med = 0.5 * (t_pos + t_neg)
-                tg_med = 0.5 * (g_pos + g_neg)
                 fc_st = 0.5 * np.abs(t_pos - t_neg)
                 fc_static_poses.append(fc_st)
                 tau_plus_poses.append(t_pos)
                 tau_minus_poses.append(t_neg)
+                q_med_cur: np.ndarray | None = None
+                if q_all is not None:
+                    q_med_cur = 0.5 * (np.median(q_all[pos_mask], axis=0) + np.median(q_all[neg_mask], axis=0))
+                    q_poses.append(q_med_cur)
+                if q_med_cur is not None and callable(gravity_fn):
+                    tg_med = np.asarray(gravity_fn(q_med_cur), dtype=np.float64)
+                else:
+                    g_pos = np.median(tg[pos_mask], axis=0)
+                    g_neg = np.median(tg[neg_mask], axis=0)
+                    tg_med = 0.5 * (g_pos + g_neg)
                 if phi_all is not None:
-                    phi_poses.append(0.5 * (np.median(phi_all[pos_mask], axis=0) + np.median(phi_all[neg_mask], axis=0)))
+                    if q_med_cur is not None and callable(payload_regressor_fn):
+                        phi_poses.append(np.asarray(payload_regressor_fn(q_med_cur), dtype=np.float64))
+                    else:
+                        phi_poses.append(0.5 * (np.median(phi_all[pos_mask], axis=0) + np.median(phi_all[neg_mask], axis=0)))
                 if Y_all is not None:
-                    Y_poses.append(0.5 * (np.median(Y_all[pos_mask], axis=0) + np.median(Y_all[neg_mask], axis=0)))
+                    if q_med_cur is not None and callable(static_regressor_fn):
+                        Y_poses.append(np.asarray(static_regressor_fn(q_med_cur), dtype=np.float64))
+                    else:
+                        Y_poses.append(0.5 * (np.median(Y_all[pos_mask], axis=0) + np.median(Y_all[neg_mask], axis=0)))
                 if Y6_all is not None:
-                    Y6_poses.append(0.5 * (np.median(Y6_all[pos_mask], axis=0) + np.median(Y6_all[neg_mask], axis=0)))
+                    if q_med_cur is not None and callable(arm6_static_regressor_fn):
+                        Y6_poses.append(np.asarray(arm6_static_regressor_fn(q_med_cur), dtype=np.float64))
+                    else:
+                        Y6_poses.append(0.5 * (np.median(Y6_all[pos_mask], axis=0) + np.median(Y6_all[neg_mask], axis=0)))
                 if ta_all is not None:
                     ta_poses.append(0.5 * (np.median(ta_all[pos_mask], axis=0) + np.median(ta_all[neg_mask], axis=0)))
                 if tc_all is not None:
                     tc_poses.append(0.5 * (np.median(tc_all[pos_mask], axis=0) + np.median(tc_all[neg_mask], axis=0)))
-                if q_all is not None:
-                    q_poses.append(0.5 * (np.median(q_all[pos_mask], axis=0) + np.median(q_all[neg_mask], axis=0)))
             else:
                 tm_med = np.median(tm[sel_mask], axis=0)
-                tg_med = np.median(tg[sel_mask], axis=0)
                 t_pos_only = np.median(tm[pos_mask], axis=0) if int(np.sum(pos_mask)) >= 1 else None
                 t_neg_only = np.median(tm[neg_mask], axis=0) if int(np.sum(neg_mask)) >= 1 else None
                 tau_plus_poses.append(t_pos_only)
                 tau_minus_poses.append(t_neg_only)
+                q_med_cur = None
+                if q_all is not None:
+                    q_med_cur = np.median(q_all[sel_mask], axis=0)
+                    q_poses.append(q_med_cur)
+                if q_med_cur is not None and callable(gravity_fn):
+                    tg_med = np.asarray(gravity_fn(q_med_cur), dtype=np.float64)
+                else:
+                    tg_med = np.median(tg[sel_mask], axis=0)
                 if phi_all is not None:
-                    phi_poses.append(np.median(phi_all[sel_mask], axis=0))
+                    if q_med_cur is not None and callable(payload_regressor_fn):
+                        phi_poses.append(np.asarray(payload_regressor_fn(q_med_cur), dtype=np.float64))
+                    else:
+                        phi_poses.append(np.median(phi_all[sel_mask], axis=0))
                 if Y_all is not None:
-                    Y_poses.append(np.median(Y_all[sel_mask], axis=0))
+                    if q_med_cur is not None and callable(static_regressor_fn):
+                        Y_poses.append(np.asarray(static_regressor_fn(q_med_cur), dtype=np.float64))
+                    else:
+                        Y_poses.append(np.median(Y_all[sel_mask], axis=0))
                 if Y6_all is not None:
-                    Y6_poses.append(np.median(Y6_all[sel_mask], axis=0))
+                    if q_med_cur is not None and callable(arm6_static_regressor_fn):
+                        Y6_poses.append(np.asarray(arm6_static_regressor_fn(q_med_cur), dtype=np.float64))
+                    else:
+                        Y6_poses.append(np.median(Y6_all[sel_mask], axis=0))
                 if ta_all is not None:
                     ta_poses.append(np.median(ta_all[sel_mask], axis=0))
                 if tc_all is not None:
                     tc_poses.append(np.median(tc_all[sel_mask], axis=0))
-                if q_all is not None:
-                    q_poses.append(np.median(q_all[sel_mask], axis=0))
 
             if jg_all is not None and jg_all.shape == (len(distinct_pids), 6, 6) and pid < len(jg_all):
                 jg_poses.append(jg_all[pid])
@@ -1209,6 +1241,7 @@ def fit_gravity_and_friction(
         tg_s, tm_s, phi_s, Y_s, Y6_s = tg_s1, tm_s1, phi_s1, Y_s1, Y6_s1
         w_s = np.ones(len(tg_s1), dtype=np.float64)
         is_probe_row = np.zeros(len(tg_s1), dtype=bool)
+        kept_s1_indices = np.arange(len(tg_s1), dtype=int)
         s1_align_gain = np.ones(6, dtype=np.float64)
         s1_align_off = np.zeros(6, dtype=np.float64)
 
@@ -1286,6 +1319,7 @@ def fit_gravity_and_friction(
                 keep_s1 = np.ones(len(tg_s1), dtype=bool)
             if int(np.sum(keep_s1)) < 4:
                 keep_s1[:] = True
+            kept_s1_indices = np.flatnonzero(keep_s1)
 
             tg_s = np.vstack([tg_s1[keep_s1], p_tg])
             tm_s = np.vstack([tm_s1_aligned[keep_s1], p_tm])
@@ -1520,7 +1554,7 @@ def fit_gravity_and_friction(
                     off_sb = sol_full["offset"]
                     param_ok_sb = bool(
                         np.all(np.isfinite(pi_sb))
-                        and float(np.max(np.abs(pi_sb))) <= float(HARD_MAX_STATIC_DELTA_PARAM * 3.0)
+                        and float(np.max(np.abs(pi_sb))) <= float(HARD_MAX_STATIC_BASE_PARAM)
                     )
                     ref_cv = min([x for x in (cv_before, cv_base) if x is not None] or [999.0])
                     sb_cv_ok = bool(cv_sb <= max(ref_cv * 1.03, ref_cv + 0.015))
@@ -1670,20 +1704,21 @@ def fit_gravity_and_friction(
             pred_i[0] = 0.0
             res_i = pred_i - tm_s[i]
             static_res_mat[i] = res_i
-            if i < len(pid_kept) and not bool(is_probe_row[i]):
+            if (not bool(is_probe_row[i])) and i < len(kept_s1_indices):
+                src_idx = int(kept_s1_indices[i])
                 row_entry: dict[str, Any] = {
-                    "pose_id": int(pid_kept[i]),
-                    "q_rad": [round(float(v), 4) for v in q_poses[i]] if i < len(q_poses) else None,
-                    "tau_plus_nm": [round(float(v), 4) for v in tau_plus_poses[i]] if tau_plus_poses[i] is not None else None,
-                    "tau_minus_nm": [round(float(v), 4) for v in tau_minus_poses[i]] if tau_minus_poses[i] is not None else None,
+                    "pose_id": int(pid_kept[src_idx]),
+                    "q_rad": [round(float(v), 4) for v in q_poses[src_idx]] if src_idx < len(q_poses) else None,
+                    "tau_plus_nm": [round(float(v), 4) for v in tau_plus_poses[src_idx]] if tau_plus_poses[src_idx] is not None else None,
+                    "tau_minus_nm": [round(float(v), 4) for v in tau_minus_poses[src_idx]] if tau_minus_poses[src_idx] is not None else None,
                     "tau_static_nm": [round(float(v), 4) for v in tm_s[i]],
                     "g_model_before_nm": [round(float(v), 4) for v in tg_s[i]],
                     "pred_after_nm": [round(float(v), 4) for v in pred_i],
                     "residual_after_nm": [round(float(v), 4) for v in res_i],
                 }
-                if tau_plus_poses[i] is not None and tau_minus_poses[i] is not None:
+                if tau_plus_poses[src_idx] is not None and tau_minus_poses[src_idx] is not None:
                     row_entry["static_friction_est_nm"] = [
-                        round(float(0.5 * abs(tau_plus_poses[i][j] - tau_minus_poses[i][j])), 4) for j in range(6)
+                        round(float(0.5 * abs(tau_plus_poses[src_idx][j] - tau_minus_poses[src_idx][j])), 4) for j in range(6)
                     ]
                 per_pose_diag.append(row_entry)
             w_idx = 1 + int(np.argmax(np.abs(res_i[1:5])))
@@ -1691,14 +1726,15 @@ def fit_gravity_and_friction(
             if w_abs > best_worst_abs:
                 best_worst_abs = w_abs
                 worst_pose_res = round(float(w_abs), 4)
+                src_w = int(kept_s1_indices[i]) if (not bool(is_probe_row[i]) and i < len(kept_s1_indices)) else -1
                 worst_pose_info = {
-                    "pose_id": int(pid_kept[i]) if i < len(pid_kept) else int(i),
+                    "pose_id": int(pid_kept[src_w]) if (src_w >= 0 and src_w < len(pid_kept)) else int(i),
                     "joint": f"J{w_idx + 1}",
                     "residual_nm": round(float(res_i[w_idx]), 4),
                     "abs_residual_nm": round(float(w_abs), 4),
                     "q_rad": (
-                        [round(float(v), 4) for v in q_poses[i]]
-                        if (not bool(is_probe_row[i]) and i < len(q_poses))
+                        [round(float(v), 4) for v in q_poses[src_w]]
+                        if (src_w >= 0 and src_w < len(q_poses))
                         else (
                             [round(float(v), 4) for v in valid_probes[int(i - np.sum(~is_probe_row))]["q_rad"]]
                             if bool(is_probe_row[i]) and int(i - np.sum(~is_probe_row)) < len(valid_probes)

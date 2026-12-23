@@ -78,6 +78,7 @@ class JointState(BaseModel):
     m6_fault_latched: bool = False
     estop_latched: bool = False
     thermal_speed_scale: float = 1.0
+    safety_fault_epoch: int = 0
     seq: int = 0
     monotonic_ns: int = Field(default_factory=now_monotonic_ns)
 
@@ -239,6 +240,14 @@ class SafetyStatus(BaseModel):
     estop_latched: bool = False
     estop_source: str = ""
     safety_fault_epoch: int = 0
+    reset_ready: bool = False
+    reset_blockers: list[str] = Field(default_factory=list)
+    reset_checks: dict[str, bool] = Field(default_factory=dict)
+    feedback_trusted: bool = False
+    feedback_jump_ids: list[int] = Field(default_factory=list)
+    secondary_faults: list[str] = Field(default_factory=list)
+    home_status: str = "idle"
+    home_error: str = ""
     m6_fault_latched: bool = False
     m6_reason: str = ""
     watchdog_tripped: bool = False
@@ -453,41 +462,41 @@ TCP_PIVOT_PRESETS: dict[str, dict[str, Any]] = {
         "pitch_amp_deg": 16.0,
         "yaw_amp_deg": 16.0,
         "roll_amp_deg": 30.0,
-        "period_s": 12.0,
-        "max_speed_deg_s": 24.0,
-        "kp_scale": 1.20,
+        "period_s": 14.0,
+        "max_speed_deg_s": 28.0,
+        "kp_scale": 1.25,
         "kd_scale": 1.10,
-        "pos_fb_gain": 0.45,
-        "vel_ff_scale": 0.95,
+        "pos_fb_gain": 0.50,
+        "vel_ff_scale": 0.98,
         "dyn_ff_enable": True,
     },
     "standard": {
         "label": "标准展示",
         "description": "平衡姿态幅度与定点锁定精度，全姿态多段巡游",
         "pattern": "multi_pose_medley",
-        "pitch_amp_deg": 22.0,
-        "yaw_amp_deg": 22.0,
-        "roll_amp_deg": 45.0,
-        "period_s": 9.0,
-        "max_speed_deg_s": 35.0,
-        "kp_scale": 1.15,
+        "pitch_amp_deg": 20.0,
+        "yaw_amp_deg": 20.0,
+        "roll_amp_deg": 42.0,
+        "period_s": 11.0,
+        "max_speed_deg_s": 42.0,
+        "kp_scale": 1.20,
         "kd_scale": 1.00,
-        "pos_fb_gain": 0.35,
-        "vel_ff_scale": 0.95,
+        "pos_fb_gain": 0.45,
+        "vel_ff_scale": 0.98,
         "dyn_ff_enable": True,
     },
     "dynamic": {
         "label": "大姿态动感",
         "description": "更大俯仰/偏航/自转摆角与较高关节协同速度",
         "pattern": "multi_pose_medley",
-        "pitch_amp_deg": 28.0,
-        "yaw_amp_deg": 28.0,
-        "roll_amp_deg": 60.0,
-        "period_s": 7.0,
-        "max_speed_deg_s": 50.0,
+        "pitch_amp_deg": 26.0,
+        "yaw_amp_deg": 26.0,
+        "roll_amp_deg": 56.0,
+        "period_s": 8.5,
+        "max_speed_deg_s": 52.0,
         "kp_scale": 1.20,
         "kd_scale": 1.00,
-        "pos_fb_gain": 0.40,
+        "pos_fb_gain": 0.45,
         "vel_ff_scale": 1.00,
         "dyn_ff_enable": True,
     },
@@ -497,13 +506,13 @@ TCP_PIVOT_PRESETS: dict[str, dict[str, Any]] = {
         "pattern": "manual",
         "pitch_amp_deg": 20.0,
         "yaw_amp_deg": 20.0,
-        "roll_amp_deg": 45.0,
-        "period_s": 9.0,
-        "max_speed_deg_s": 30.0,
-        "kp_scale": 1.15,
+        "roll_amp_deg": 42.0,
+        "period_s": 11.0,
+        "max_speed_deg_s": 35.0,
+        "kp_scale": 1.20,
         "kd_scale": 1.00,
-        "pos_fb_gain": 0.35,
-        "vel_ff_scale": 0.95,
+        "pos_fb_gain": 0.45,
+        "vel_ff_scale": 0.98,
         "dyn_ff_enable": True,
     },
 }

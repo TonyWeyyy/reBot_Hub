@@ -10,6 +10,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
+from .grippers import GRIPPERS, sync_gripper
 from .env_guard import get_assets_root, load_yaml_expanded
 
 # Absolute code-level hardware ceilings (RS06: 36 Nm, RS00: 14 Nm)
@@ -44,7 +45,13 @@ class AssemblySpec(BaseModel):
     mount_mass_kg: float | None = Field(default=None, ge=0.001, le=1)
     wrist_mass_kg: float | None = Field(default=None, gt=0, le=2)
     v13_finger_mass_kg: float = Field(default=0.050, gt=0, le=0.3)
-    tactile_pads: str | None = "sen0705_tactile_pads"
+    tactile_pads: str | None = "none"
+
+    @model_validator(mode="after")
+    def match_fingers(self):
+        if self.end_effector in GRIPPERS:
+            self.tactile_pads = GRIPPERS[self.end_effector].pads
+        return self
     custom_attachments: list[dict[str, Any]] = Field(default_factory=list)
 
     @property
@@ -361,6 +368,12 @@ class HardwareProfile(BaseModel):
     assembly: AssemblySpec = Field(default_factory=AssemblySpec)
     robots: list[RobotConfig]
     cameras: list[CameraConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def match_sensor(self):
+        if self.assembly.end_effector in GRIPPERS:
+            sync_gripper(self)
+        return self
 
     def primary_robot(self) -> RobotConfig:
         if not self.robots:

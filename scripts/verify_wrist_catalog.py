@@ -12,7 +12,8 @@ from rebot_urdf_studio import build_and_sync_profile, list_components, wrist
 
 def verify(ee, mount, driver):
     profile = load_profile(get_hub_root() / "configs/profiles/b601_rs_workstation.yaml")
-    asm = profile.assembly
+    from rebot_contracts import AssemblySpec
+    asm = profile.assembly = AssemblySpec()
     asm.end_effector = ee
     wrist.select_pair(asm, driver, mount)
     r = build_and_sync_profile(profile, save_snapshot=False)

@@ -332,6 +332,7 @@ def test_real_mode_camera_startup_unbound_preview_shm_and_smart_handeye_stale(
         return list(fake_cams)
 
     monkeypatch.setattr(gw_app, "scan_usb_cameras", _recording_scan)
+    monkeypatch.setattr(daemon_mod, "scan_usb_cameras", lambda **_kw: [])
     monkeypatch.setattr(daemon_mod, "create_camera_driver", lambda cfg, **_kw: _FakeCamDriver(cfg))
 
     ctx = ReBotGatewayContext(
