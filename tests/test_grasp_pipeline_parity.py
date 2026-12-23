@@ -540,7 +540,7 @@ def test_world_watcher_suspend_target_lock_and_agent_execute_never_drags(tmp_pat
         )
         res_lock = orig_exec({"move_to_observe_first": True}, execution_mode=ExecutionMode.SIM_RUN)
         assert res_lock["ok"] is True
-        assert captured_pick_targets == ["plan:#1", "pick:#1:cbf=False"]
+        assert captured_pick_targets == ["plan:#1", "pick:#1:cbf=True"]
 
         # 4. API execute route still works
         client = TestClient(create_gateway_app(ctx))

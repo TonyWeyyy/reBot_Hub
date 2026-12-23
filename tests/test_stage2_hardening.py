@@ -101,7 +101,7 @@ s_buf, c_buf = s_shm.buf, c_shm.buf
 hdr = struct.Struct("<QqQ")
 u64 = struct.Struct("<Q")
 st_p = struct.Struct("<59d4iq")
-cm_p = struct.Struct("<30d7i32s24s")
+cm_p = struct.Struct("<31d7i32s24s")
 q_cur = [0.0]*6
 seq = 0
 last_hb = -1
@@ -119,14 +119,14 @@ while True:
     now_ns = time.monotonic_ns()
     if v1 and not (v1 & 1):
         _, ts_ns, _ = hdr.unpack_from(c_buf, 0)
-        raw = bytes(c_buf[24:348])
+        raw = bytes(c_buf[24:356])
         v2 = u64.unpack_from(c_buf, 0)[0]
         if v1 == v2:
             vals = cm_p.unpack(raw)
-            lid = vals[37].rstrip(b"\\x00").decode("utf-8", "ignore")
+            lid = vals[38].rstrip(b"\\x00").decode("utf-8", "ignore")
             # Zero-exclusion measurement: track age on every tick until lease clears.
             if lid == "L_STR_TEST":
-                hb = vals[35]
+                hb = vals[36]
                 if hb != last_hb:
                     last_hb = hb
                     unique_hbs += 1
@@ -570,7 +570,7 @@ s_buf, c_buf, ctl_buf = s_shm.buf, c_shm.buf, ctl_shm.buf
 hdr = struct.Struct("<QqQ")
 u64 = struct.Struct("<Q")
 st_p = struct.Struct("<59d4iq")
-cm_p = struct.Struct("<30d7i32s24s")
+cm_p = struct.Struct("<31d7i32s24s")
 q_cur = {q_init_list!r}
 seq = 0
 max_age_ms = 0.0
@@ -588,22 +588,22 @@ while True:
     active_mode = mode_hold
     active_lid = ""
     if cv1 and not (cv1 & 1):
-        craw = bytes(ctl_buf[24:348])
+        craw = bytes(ctl_buf[24:356])
         cv2 = u64.unpack_from(ctl_buf, 0)[0]
         if cv1 == cv2:
             cvals = cm_p.unpack(craw)
-            active_mode = cvals[30]
-            active_lid = cvals[37].rstrip(b"\\x00").decode("utf-8", "ignore")
+            active_mode = cvals[31]
+            active_lid = cvals[38].rstrip(b"\\x00").decode("utf-8", "ignore")
 
     v1 = u64.unpack_from(c_buf, 0)[0]
     now_ns = time.monotonic_ns()
     if v1 and not (v1 & 1):
         _, ts_ns, _ = hdr.unpack_from(c_buf, 0)
-        raw = bytes(c_buf[24:348])
+        raw = bytes(c_buf[24:356])
         v2 = u64.unpack_from(c_buf, 0)[0]
         if v1 == v2:
             vals = cm_p.unpack(raw)
-            lid = vals[37].rstrip(b"\\x00").decode("utf-8", "ignore")
+            lid = vals[38].rstrip(b"\\x00").decode("utf-8", "ignore")
             if active_mode == mode_traj and active_lid and lid == active_lid:
                 q_cur = list(vals[0:6])
                 age_ms = (now_ns - ts_ns) * 1e-6

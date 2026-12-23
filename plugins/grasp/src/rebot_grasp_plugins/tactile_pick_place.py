@@ -183,10 +183,14 @@ def execute_tactile_pick(
         target_label = tgt_obj.label
     elif req_target and not req_target.startswith("#"):
         target_label = req_target
-    elif ctx.belief.detected_objects:
-        target_label = ctx.belief.detected_objects[0].label
+    elif bool(getattr(ctx.bridge, "mock_sensors", True)) or bool(params.get("allow_auto_select", False)):
+        target_label = ctx.belief.detected_objects[0].label if ctx.belief.detected_objects else "object"
     else:
-        target_label = "object"
+        return PluginResult(
+            ok=False,
+            summary="请先手动指定要抓取的目标物体标签（不自动填充默认值）",
+            error="missing_target_label",
+        )
 
     memory_store = GraspMemoryStore() if ctx.bridge.backend_name == "real" and not ctx.bridge.mock_sensors else None
     from rebot_contracts import v13

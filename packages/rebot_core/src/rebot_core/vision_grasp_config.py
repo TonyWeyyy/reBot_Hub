@@ -35,6 +35,10 @@ DEFAULT_VISION_GRASP_CLASSES: list[str] = [
     "remote",
     "toy",
     "tool",
+    "tray",
+    "plate",
+    "container",
+    "basket",
     "object",
 ]
 
@@ -192,6 +196,16 @@ class VisionGraspConfigStore:
             "selected_target": "",
             "destination": "",
             "home_before_detect": True,
+            "workspace_max_radius_m": 0.42,
+            "workspace_min_m": [0.08, -0.30, 0.02],
+            "workspace_max_m": [0.42, 0.35, 0.55],
+            "grasp_xyz_offset_m": [0.0, 0.0, 0.0],
+            "place_xyz_offset_m": [0.0, 0.0, 0.0],
+            "grasp_depth_bias_m": 0.0,
+            "table_clearance_m": 0.010,
+            "force_tier": "auto",
+            "cbf_enabled": True,
+            "confirm_rehearsal": True,
             "observation_pose_rad": None,
             "observation_pose_deg": None,
             "observation_pose_saved_at": None,
@@ -217,8 +231,11 @@ class VisionGraspConfigStore:
 
     def _save_unlocked(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        # v2.0 policy: NEVER persist selected_target to disk (user must always set target explicitly).
+        payload = dict(self._data)
+        payload["selected_target"] = ""
         tmp = self._path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._path)
 
     def _apply_patch_unlocked(self, patch: dict[str, Any], *, persist: bool = True) -> None:
@@ -247,9 +264,40 @@ class VisionGraspConfigStore:
             if sp in VALID_MOTION_SPEEDS:
                 self._data["motion_speed"] = sp
         if "selected_target" in patch and patch["selected_target"] is not None:
-            self._data["selected_target"] = str(patch["selected_target"]).strip()
+            # Never auto-restore selected_target from disk on load (persist=False).
+            if persist:
+                self._data["selected_target"] = str(patch["selected_target"]).strip()
+            else:
+                self._data["selected_target"] = ""
         if "destination" in patch and patch["destination"] is not None:
             self._data["destination"] = str(patch["destination"]).strip()
+        if "workspace_max_radius_m" in patch and patch["workspace_max_radius_m"] is not None:
+            self._data["workspace_max_radius_m"] = round(max(0.18, min(0.50, float(patch["workspace_max_radius_m"]))), 3)
+        for vec_key in ("workspace_min_m", "workspace_max_m", "grasp_xyz_offset_m", "place_xyz_offset_m"):
+            raw_v = patch.get(vec_key)
+            if isinstance(raw_v, (list, tuple)) and len(raw_v) == 3:
+                try:
+                    vals = [float(x) for x in raw_v]
+                    if all(math.isfinite(x) for x in vals):
+                        if "offset" in vec_key:
+                            vals = [round(max(-0.08, min(0.08, x)), 4) for x in vals]
+                        else:
+                            vals = [round(x, 4) for x in vals]
+                        self._data[vec_key] = vals
+                except Exception:
+                    pass
+        if "grasp_depth_bias_m" in patch and patch["grasp_depth_bias_m"] is not None:
+            self._data["grasp_depth_bias_m"] = round(max(-0.03, min(0.03, float(patch["grasp_depth_bias_m"]))), 4)
+        if "table_clearance_m" in patch and patch["table_clearance_m"] is not None:
+            self._data["table_clearance_m"] = round(max(0.002, min(0.06, float(patch["table_clearance_m"]))), 4)
+        if "force_tier" in patch and patch["force_tier"] is not None:
+            ft = str(patch["force_tier"]).strip()
+            if ft in ("auto", "L1_ultra_soft", "L2_soft", "L3_gentle", "L4_standard", "L5_firm", "L6_max"):
+                self._data["force_tier"] = ft
+        if "cbf_enabled" in patch and patch["cbf_enabled"] is not None:
+            self._data["cbf_enabled"] = bool(patch["cbf_enabled"])
+        if "confirm_rehearsal" in patch and patch["confirm_rehearsal"] is not None:
+            self._data["confirm_rehearsal"] = bool(patch["confirm_rehearsal"])
 
         clean_tgt, clean_dst, extracted_place = _sanitize_target_and_dest(
             str(self._data.get("selected_target") or ""),

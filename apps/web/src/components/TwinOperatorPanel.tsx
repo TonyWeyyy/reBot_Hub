@@ -4,7 +4,7 @@ import { Plus } from "lucide-react";
 import type { DigitalTwinTeleopV15Status, HubStateSnapshot, ReBotClient } from "@rebot/protocol-sdk";
 
 type Edit = Parameters<ReBotClient["sendTwinTeleopCommand"]>[0];
-type HoldSource = "button" | "shift" | "run" | null;
+type HoldSource = "button" | "shift" | "run" | "arm_live" | null;
 
 export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, onTwinState }: {
   client: ReBotClient;
@@ -78,9 +78,9 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
     }
   }, [twin.armed]);
 
-  function startMotion(mode: "button" | "shift" | "run") {
-    const isLive = mode === "shift";
-    const action = mode === "run" ? "run" : "start";
+  function startMotion(mode: "button" | "shift" | "run" | "arm_live") {
+    const isLive = mode === "shift" || mode === "arm_live";
+    const action = mode === "arm_live" ? "arm_live" : mode === "run" ? "run" : "start";
     if (held.current || !canRun || pending || (!isLive && !twin.preview_valid) || !document.hasFocus()) return;
     setError("");
     held.current = true;
@@ -171,6 +171,15 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
   useEffect(() => () => {
     if (client.twinOwner && twin.active) void client.twinOperator("leave").catch(() => undefined);
   }, [client]);
+
+  useEffect(() => {
+    const onWarn = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      if (detail) setError(String(detail));
+    };
+    window.addEventListener("rebot:twin-preview-warning", onWarn);
+    return () => window.removeEventListener("rebot:twin-preview-warning", onWarn);
+  }, []);
 
   useEffect(() => { if (!canRun) release(); }, [canRun]);
 
@@ -307,6 +316,14 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
 
       <div className="rb-ctrl-body" style={{ padding: "10px 12px 12px", gap: 10 }}>
         {/* Step 1: Virtual Simulation Control */}
+        {twin.armed && live && (
+          <div className="rb-sdui-inline-status is-danger" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <strong>🔴 ARM 已激活 · 实时联动跟随中（直接拖动 3D 球体或滑条移动机械臂）</strong>
+            <button type="button" className="rb-mini-btn" onClick={() => release()}>
+              解除 ARM (Space/Esc)
+            </button>
+          </div>
+        )}
         <div className="rb-twin-step-box">
           <div className="rb-twin-step-head" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -356,14 +373,30 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
             }
             style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}
           >
-            {twin.mode === "IK_3D" && draft.ik_target_xyz.map((x, i) =>
-              slider("XYZ"[i] + " mm", x * 1000, [80, -380, 50][i], [415, 380, 620][i], 1, 5, (v) => {
-                const raw: [number, number, number] = [...draft.ik_target_xyz];
-                raw[i] = v / 1000;
-                const xyz = clampIkXyz(raw);
-                setDraft({ ...draft, ik_target_xyz: xyz });
-                return { ik_target_xyz: xyz };
-              }, true)
+            {twin.mode === "IK_3D" && (
+              <>
+                <label className="rb-row" style={{ gap: 6, fontSize: 11.5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.ik_lock_orientation !== false}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setDraft({ ...draft, ik_lock_orientation: next });
+                      void act("preview", { ik_lock_orientation: next });
+                    }}
+                  />
+                  锁定末端姿态（保持工具朝向）
+                </label>
+                {draft.ik_target_xyz.map((x, i) =>
+                  slider("XYZ"[i] + " mm", x * 1000, [80, -300, 50][i], [415, 380, 620][i], 1, 5, (v) => {
+                    const raw: [number, number, number] = [...draft.ik_target_xyz];
+                    raw[i] = v / 1000;
+                    const xyz = clampIkXyz(raw);
+                    setDraft({ ...draft, ik_target_xyz: xyz });
+                    return { mode: "IK_3D", ik_target_xyz: xyz };
+                  }, true)
+                )}
+              </>
             )}
 
             {twin.mode === "TCP_PIVOT" && draft.pivot_rpy_deg?.map((x, i) =>
@@ -402,7 +435,19 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
                 disabled={!client.twinOwner || !twin.operator_synced || twin.armed || live}
                 onClick={() => void act("home")}
               >
-                虚拟回 HOME
+                一键抬至工作位 (Ready)
+              </button>
+              <button
+                type="button"
+                className="rb-mini-btn"
+                disabled={!client.twinOwner || !twin.operator_synced}
+                onClick={() => {
+                  const openDeg = twin.gripper_open_deg ?? 285.2;
+                  setDraft({ ...draft, gripper_des_deg: openDeg });
+                  void act("preview", { gripper_deg: openDeg });
+                }}
+              >
+                打开夹爪
               </button>
               {onSave && (
                 <button
@@ -485,23 +530,17 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
             <button
               type="button"
               className={`rb-btn ${twin.armed ? "rb-btn-danger" : "rb-btn-primary"}`}
-              style={{ minHeight: 38, touchAction: "none", userSelect: "none", justifyContent: "center" }}
+              style={{ minHeight: 38, justifyContent: "center" }}
               disabled={!canRun && !twin.armed}
-              onPointerDown={(e) => {
+              onClick={() => {
                 if (twin.armed) {
                   release();
-                  return;
-                }
-                if (e.button === 0) {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  startMotion("button");
+                } else {
+                  startMotion("arm_live");
                 }
               }}
-              onPointerUp={() => { if (holdSource.current === "button") release(); }}
-              onPointerCancel={() => { if (holdSource.current === "button") release(); }}
-              onContextMenu={(e) => e.preventDefault()}
             >
-              {twin.armed ? "停止跟随 (松开左 Shift / Esc)" : "按住左 Shift 或此按钮实时跟随"}
+              {twin.armed ? "解除 ARM 实时联动 (Space / Esc)" : "开启 ARM 实时联动跟随（单击自动对齐后直接拖动）"}
             </button>
           )}
 

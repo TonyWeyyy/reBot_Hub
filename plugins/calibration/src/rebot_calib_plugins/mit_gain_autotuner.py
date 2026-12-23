@@ -449,18 +449,25 @@ class MITGainAutoTuner:
             else:
                 kp_cand, kd_n_cand, kd_f_cand = synthesize_mit_gains(sysid_near, sysid_far, kp_before, style=style)
 
-            # Stage 3: Slew-limited closed-loop verification with instant oscillation/overshoot rollback
+            # Stage 3: Slew-limited closed-loop verification at BOTH q_near and q_far (bidirectional)
             verify_metrics: list[JointSysIDResult] = []
             max_os = STYLE_TARGETS[style]["max_overshoot_pct"]
             kp_c_arr = np.asarray(kp_cand, dtype=np.float64)
             kd_nc_arr = np.asarray(kd_n_cand, dtype=np.float64)
+            kd_fc_arr = np.asarray(kd_f_cand, dtype=np.float64)
 
             for j in range(6):
                 r_v, aborted, why = self._run_single_joint_step(j, q_near, kp_c_arr, kd_nc_arr, step_safe)
+                r_v_neg, ab_neg, why_neg = self._run_single_joint_step(j, q_near, kp_c_arr, kd_nc_arr, -step_safe)
+                r_vf, ab_f, why_f = self._run_single_joint_step(j, q_far, kp_c_arr, kd_fc_arr, step_safe)
                 verify_metrics.append(r_v)
-                oscillating = r_v.overshoot_pct > max_os * 1.8 or r_v.zeta < 0.45
-                if aborted or oscillating:
-                    reason = why if aborted else f"oscillation_J{j+1}_os={r_v.overshoot_pct:.1f}%_zeta={r_v.zeta:.2f}"
+                worst_os = max(r_v.overshoot_pct, r_v_neg.overshoot_pct, r_vf.overshoot_pct)
+                worst_zeta = min(r_v.zeta, r_v_neg.zeta, r_vf.zeta)
+                any_abort = aborted or ab_neg or ab_f
+                abort_why = why if aborted else (why_neg if ab_neg else why_f)
+                oscillating = worst_os > max_os * 1.8 or worst_zeta < 0.45
+                if any_abort or oscillating:
+                    reason = abort_why if any_abort else f"oscillation_J{j+1}_os={worst_os:.1f}%_zeta={worst_zeta:.2f}"
                     self.backend.send_mit(
                         q_near, np.zeros(6), kp_arr, kd_n_arr, self._gravity_ff(q_near), self.robot_cfg.end_effector.open_deg
                     )

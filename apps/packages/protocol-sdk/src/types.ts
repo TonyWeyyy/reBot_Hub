@@ -159,7 +159,10 @@ export interface UICardSchema {
     | "ForceControlCard"
     | "EskfTrackCard"
     | "PanoramicScanCard"
-    | "AutotuneReportCard";
+    | "AutotuneReportCard"
+    | "TcpPivotWizardCard"
+    | "GripperCheckCard"
+    | "TactileCalibCard";
   title: string;
   summary: string;
   risk_tier: RiskTier;
@@ -308,12 +311,14 @@ export interface SortingSessionState {
 
 export interface SkillWorkspaceState {
   config?: {
-    patrol_waypoints?: Array<{ wp_id: string; name: string; pos_m: [number, number, number]; q_rad?: number[] }>;
+    patrol_waypoints?: Array<{ id?: string; wp_id?: string; name: string; pos_m: [number, number, number]; q_rad?: number[] }>;
     patrol_collision_torque_nm?: number;
     wipe_patch?: { center_m?: [number, number, number]; half_extent_x_m?: number; half_extent_y_m?: number; normal_force_n?: number; cycles?: number };
     place_spot?: { pos_m?: [number, number, number]; use_current_xy?: boolean; stiffness_z?: number; contact_torque_nm?: number; down_force_n?: number };
     handover_pose?: { pos_m?: [number, number, number]; pull_torque_nm?: number; collision_torque_nm?: number; wait_timeout_s?: number };
-    panoramic_viewpoints?: Array<{ vp_id: string; name: string; q_rad: number[]; enabled?: boolean }>;
+    handover_points?: Array<{ id: string; name: string; pos_m: [number, number, number]; q_rad?: number[]; is_default?: boolean }>;
+    default_handover_point_id?: string;
+    panoramic_viewpoints?: Array<{ id?: string; vp_id?: string; name: string; q_rad: number[]; enabled?: boolean; source?: string }>;
   };
   teach_state?: { active: boolean; target: string; label: string; last_message?: string };
   handover_waiting?: boolean;
@@ -1288,6 +1293,8 @@ export interface HubCameraInfo {
 export interface PalmFollowV14Status {
   speed_level?: "low" | "medium" | "high" | "full";
   speed_cap_rad_s?: number;
+  gripper_speed_level?: "slow" | "medium" | "fast";
+  gripper_max_rate_deg_s?: number;
   color_fps?: number;
   color_60s_fps?: number;
   depth_60s_fps?: number;
@@ -1604,6 +1611,8 @@ export interface HubStateSnapshot {
   sorting_session?: SortingSessionState;
   eskf_tracking?: EskfTrackSessionState;
   mit_autotune?: MitAutotuneState;
+  tactile_calib_session?: Record<string, unknown>;
+  gripper_check_session?: Record<string, unknown>;
   tracks_6d?: ObjectTrack6D[];
   llm?: {
     primary_backend: string;

@@ -49,10 +49,10 @@ _TACTILE_TOTAL_SIZE = _SEQLOCK_SIZE + _TACTILE_PAYLOAD_SIZE
 
 # RTCommandPacket payload:
 # 6 q_des, 6 dq_des, 3 tcp_pos, 4 tcp_quat, 3 osc_force, 3 osc_stiff,
-# 1 gripper_deg, 1 max_speed, 3 exempt_center = 30 float64
+# 1 gripper_deg, 1 max_speed, 3 exempt_center, 1 gripper_max_rate_deg_s = 31 float64
 # + 7 int32 (mode, cbf_enabled, has_exempt, deadman_pressed, armed, heartbeat_seq, tactile_guard_enabled)
 # + 32s lease_id + 24s tactile_force_tier
-_CMD_PAYLOAD_FMT = "<30d7i32s24s"
+_CMD_PAYLOAD_FMT = "<31d7i32s24s"
 _CMD_PAYLOAD_SIZE = struct.calcsize(_CMD_PAYLOAD_FMT)
 _CMD_TOTAL_SIZE = _SEQLOCK_SIZE + _CMD_PAYLOAD_SIZE
 
@@ -326,6 +326,7 @@ class ShmCommandChannel(_BaseShmChannel):
             float(cmd.gripper_deg),
             float(cmd.max_speed_rad_s),
             *exempt,
+            float(getattr(cmd, "gripper_max_rate_deg_s", 0.0) or 0.0),
             int(cmd.mode),
             int(cmd.cbf_enabled),
             has_exempt,
@@ -366,13 +367,13 @@ class ShmCommandChannel(_BaseShmChannel):
             v2 = struct.unpack_from("<Q", buf, 0)[0]
             if v1 == v2:
                 vals = struct.unpack(_CMD_PAYLOAD_FMT, raw)
-                has_exempt = bool(vals[32])
-                lease_id = vals[37].rstrip(b"\x00").decode("utf-8", errors="ignore")
-                tactile_tier = vals[38].rstrip(b"\x00").decode("utf-8", errors="ignore")
+                has_exempt = bool(vals[33])
+                lease_id = vals[38].rstrip(b"\x00").decode("utf-8", errors="ignore")
+                tactile_tier = vals[39].rstrip(b"\x00").decode("utf-8", errors="ignore")
                 return RTCommandPacket(
                     robot_id=self.robot_id,
                     lease_id=lease_id,
-                    mode=ControlMode(vals[30]),
+                    mode=ControlMode(vals[31]),
                     q_des_rad=list(vals[0:6]),
                     dq_des_rad_s=list(vals[6:12]),
                     tcp_pos_des_m=(vals[12], vals[13], vals[14]),
@@ -382,11 +383,12 @@ class ShmCommandChannel(_BaseShmChannel):
                     gripper_deg=vals[25],
                     max_speed_rad_s=vals[26],
                     exempt_grasp_center_m=(vals[27], vals[28], vals[29]) if has_exempt else None,
-                    cbf_enabled=bool(vals[31]),
-                    deadman_pressed=bool(vals[33]),
-                    armed=bool(vals[34]),
-                    heartbeat_seq=int(vals[35]),
-                    tactile_guard_enabled=bool(vals[36]),
+                    gripper_max_rate_deg_s=float(vals[30]),
+                    cbf_enabled=bool(vals[32]),
+                    deadman_pressed=bool(vals[34]),
+                    armed=bool(vals[35]),
+                    heartbeat_seq=int(vals[36]),
+                    tactile_guard_enabled=bool(vals[37]),
                     tactile_force_tier=tactile_tier,
                     monotonic_ns=int(ts),
                 )

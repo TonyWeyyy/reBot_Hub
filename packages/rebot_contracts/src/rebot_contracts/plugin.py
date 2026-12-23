@@ -71,6 +71,9 @@ class UICardSchema(BaseModel):
         "EskfTrackCard",
         "PanoramicScanCard",
         "AutotuneReportCard",
+        "TcpPivotWizardCard",
+        "GripperCheckCard",
+        "TactileCalibCard",
     ]
     title: str
     summary: str = ""

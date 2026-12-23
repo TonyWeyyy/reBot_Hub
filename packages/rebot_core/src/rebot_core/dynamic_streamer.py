@@ -35,9 +35,9 @@ _STATE_PAYLOAD_FMT = "<59d4iq"
 _STATE_PAYLOAD_SIZE = struct.calcsize(_STATE_PAYLOAD_FMT)  # 496
 _STATE_TOTAL_SIZE = _SEQLOCK_SIZE + _STATE_PAYLOAD_SIZE  # 520
 
-_CMD_PAYLOAD_FMT = "<30d7i32s24s"
-_CMD_PAYLOAD_SIZE = struct.calcsize(_CMD_PAYLOAD_FMT)  # 324
-_CMD_TOTAL_SIZE = _SEQLOCK_SIZE + _CMD_PAYLOAD_SIZE  # 348
+_CMD_PAYLOAD_FMT = "<31d7i32s24s"
+_CMD_PAYLOAD_SIZE = struct.calcsize(_CMD_PAYLOAD_FMT)  # 332
+_CMD_TOTAL_SIZE = _SEQLOCK_SIZE + _CMD_PAYLOAD_SIZE  # 356
 
 _STATE_PACKER = struct.Struct(_STATE_PAYLOAD_FMT)
 _CMD_PACKER = struct.Struct(_CMD_PAYLOAD_FMT)
@@ -139,6 +139,7 @@ def _write_cmd(
         float(gripper_deg),
         float(max_speed_rad_s),
         0.0, 0.0, 0.0,       # exempt_grasp_center_m
+        0.0,                 # gripper_max_rate_deg_s
         int(mode),
         0,                   # cbf_enabled
         0,                   # has_exempt

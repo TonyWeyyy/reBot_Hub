@@ -3789,6 +3789,20 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
             ),
             _run_tactile_zero_plugin,
         ),
+        (
+            PluginManifest(
+                id="calibration.gripper_tactile_self_check",
+                version="2.0.0",
+                domain="calibration",
+                archetype=PluginArchetype.WIZARD,
+                description="Closed-loop gripper stroke, arrival error, latency, torque stall & SEN0705 tactile noise/false-preload self-check.",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["err_tol_deg", "stage_timeout_s"],
+                outputs=["ok", "stages", "tactile_check", "summary_zh", "diagnosis_zh"],
+                risk_tier=RiskTier.L2_REAL_MOTION,
+            ),
+            __import__("rebot_calib_plugins.gripper_check", fromlist=["run_gripper_tactile_self_check"]).run_gripper_tactile_self_check,
+        ),
     ]
     ids: list[str] = []
     for manifest, fn in specs:

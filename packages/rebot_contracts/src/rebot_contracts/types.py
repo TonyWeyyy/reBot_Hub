@@ -213,6 +213,7 @@ class RTCommandPacket(BaseModel):
     osc_force_des_n: tuple[float, float, float] = (0.0, 0.0, 0.0)
     osc_stiffness_xyz: tuple[float, float, float] = (180.0, 180.0, 180.0)
     gripper_deg: float = 285.2
+    gripper_max_rate_deg_s: float = 0.0
     max_speed_rad_s: float = 0.50
     cbf_enabled: bool = False
     tactile_guard_enabled: bool = False

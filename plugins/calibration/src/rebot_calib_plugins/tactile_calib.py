@@ -35,9 +35,24 @@ def calibrate_tactile_thresholds(
     """Compute per-taxel zero baseline & noise-scaled L1-L6 force thresholds."""
     l_s = np.asarray(idle_left_samples, dtype=np.float64)
     r_s = np.asarray(idle_right_samples, dtype=np.float64)
-    base_l = np.mean(l_s, axis=0).reshape(4, 8)
-    base_r = np.mean(r_s, axis=0).reshape(4, 8)
-    noise = float(max(np.std(l_s - base_l), np.std(r_s - base_r)))
+    # Compute noise from raw (un-zeroed) baseline when supplied so zero-clamped subtracted frames never read 0.0
+    if raw_baseline_left_4x8 is not None and raw_baseline_right_4x8 is not None:
+        rl = np.asarray(raw_baseline_left_4x8, dtype=np.float64)
+        rr = np.asarray(raw_baseline_right_4x8, dtype=np.float64)
+        if rl.shape == (4, 8) and rr.shape == (4, 8) and np.isfinite(rl).all() and np.isfinite(rr).all():
+            base_l = rl.copy()
+            base_r = rr.copy()
+            noise_l = float(np.std(l_s))
+            noise_r = float(np.std(r_s))
+            noise = max(noise_l, noise_r, 0.0)
+        else:
+            base_l = np.mean(l_s, axis=0).reshape(4, 8)
+            base_r = np.mean(r_s, axis=0).reshape(4, 8)
+            noise = float(max(np.std(l_s - base_l), np.std(r_s - base_r)))
+    else:
+        base_l = np.mean(l_s, axis=0).reshape(4, 8)
+        base_r = np.mean(r_s, axis=0).reshape(4, 8)
+        noise = float(max(np.std(l_s - base_l), np.std(r_s - base_r)))
 
     tiers: dict[str, dict[str, float]] = {}
     for name, spec in FORCE_TIER_SPECS.items():
@@ -104,7 +119,10 @@ def run_tactile_check(ctx, step="tare"):
             if not tf or not tf.sensor_ok:
                 raise ValueError("SEN0705 触觉传感器离线 (sensor_ok=false)")
             if bridge.get_safety_status().motors_enabled:
-                raise ValueError("请先在机械臂有可靠支撑且电机失能时进行触觉核验")
+                # v2.0 fix: avoid deadlock with preceding open_jaw step — verify arm/gripper are stationary instead of requiring disable.
+                st_cur = bridge.read_joint_state()
+                if st_cur is not None and max(abs(float(v)) for v in st_cur.dq_act_rad_s) > 0.08:
+                    raise ValueError("机械臂仍在运动中，请等待停稳后再进行触觉归零与核验")
         if step == "tare":
             if strict:
                 robot.calibration_status.tactile_stale = True
@@ -135,7 +153,9 @@ def run_tactile_check(ctx, step="tare"):
         if len(frames) != count or epoch != sd._pair_epoch or sd.robot_cfg is not robot:
             raise ValueError("样本不足、设备重连或装配已改变，请重新归零")
         if not mock and bridge.get_safety_status().motors_enabled:
-            raise ValueError("电机状态已改变，核验中止")
+            st_chk = bridge.read_joint_state()
+            if st_chk is not None and max(abs(float(v)) for v in st_chk.dq_act_rad_s) > 0.12:
+                raise ValueError("核验期间检测到机械臂运动，核验中止")
         if step == "tare":
             folder = get_assets_root() / "calibrations" / (robot.robot_id + ("_mock" if mock else "_candidate" if strict else ""))
             driver = getattr(sd, "tactile_driver", None)

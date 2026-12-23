@@ -497,9 +497,9 @@ def test_visual_servo_v13_guarded_pinch_close_open_and_no_arm_estop(profile, tmp
             rt._control_step(0.005)
             return rt._gripper_cmd_deg
 
-        # 1. Opening succeeds with L0 slew-rate limiting (<= 420 deg/s = 2.1 deg / 5 ms tick)
+        # 1. Opening succeeds with v2.0 L0 slew-rate limiting (<= 280 deg/s = 1.4 deg / 5 ms tick)
         g1 = _tick(240.0, guarded=False)
-        assert g1 == pytest.approx(202.1, abs=0.1)
+        assert g1 == pytest.approx(201.4, abs=0.1)
         assert not rt._estop_latched
 
         # 2. Closing with tactile_guard_enabled=False is blocked (no blind close)
@@ -567,7 +567,7 @@ def test_visual_servo_v13_guarded_pinch_close_open_and_no_arm_estop(profile, tmp
 
         # 5. Opening immediately clears _v13_held and opens smoothly (slew-limited) even if contact drops
         g8 = _tick(260.0, guarded=True, tac=tac_off)
-        assert g8 > g7 and g8 == pytest.approx(g7 + 2.1, abs=0.1)
+        assert g8 > g7 and g8 == pytest.approx(g7 + 1.4, abs=0.1)
         assert rt._v13_held == ""
         assert not rt._estop_latched
     finally:
@@ -580,7 +580,7 @@ def test_pinch_mapper_normalized_ratio_and_motion_threshold():
     from rebot_teleop_plugins.v14_core import pinch_ratio_and_px
 
     mapper = PinchGripperMapper(closed_deg=0.0, open_deg=280.0)
-    assert mapper.move_speed_threshold >= 0.35
+    assert mapper.move_speed_threshold == pytest.approx(0.25)
 
     # Distance-invariant ratio: 0.22 -> closed, 1.00 -> open (slew-limited to <= 360 deg/s to avoid CAN J7 jump)
     mapper.seed(140.0)
@@ -721,7 +721,8 @@ def test_safe_home_v13_tactile_guarded_close_and_contact_stop(profile, tmp_path,
         assert not rt._estop_latched
         assert rt._gripper_cmd_deg < 210.0
         mit_entries = [m for _, m in captured_mits if m is not None]
-        assert mit_entries and any(m[3] <= 0.6 and m[1] == 0.0 for m in mit_entries)
+        # v2.0 safety: J7 damping MUST remain >= 1.8 (never dropped to 0.35 underdamped)
+        assert mit_entries and all(m[3] >= 1.8 and m[1] == 0.0 for m in mit_entries)
 
         # 2. Contact during Safe-Home halts closing safely without E-Stop and arm still finishes homing
         rt.backend.gripper_deg = 180.0
@@ -816,14 +817,14 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
         )
         rt._last_cmd_rx_mono = time.monotonic()
         rt._control_step(0.005)
-        assert rt._gripper_cmd_deg == pytest.approx(217.9, abs=0.1)
+        assert rt._gripper_cmd_deg == pytest.approx(218.6, abs=0.1)
         assert last_mit[0] is not None
         g_pos, g_vel, g_kp, g_kd, g_tau = last_mit[0]
         assert g_vel == 0.0
-        assert g_kd == pytest.approx(0.35)
+        assert g_kd >= 1.8
         assert g_kp * abs(g_pos - math.radians(rt.backend.gripper_deg)) <= spec["torque"] + 1e-3
 
-        # Regression: staying clamped at fb.gripper_deg - max_delta with stationary feedback must NOT stutter kd7 back to m7.kd
+        # Regression: staying clamped at fb.gripper_deg - max_delta with stationary feedback keeps safe kd7 >= 1.8
         fb_fixed = 220.0
         max_delta_deg = math.degrees(spec["torque"] / max(m7.kp * spec["kp"], 0.001))
         for step_seq in range(2, 6):
@@ -831,10 +832,10 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
             box["tac"] = TactileFrame(seq=step_seq, sensor_ok=True, v13_verified=True, monotonic_ns=time.monotonic_ns())
             rt._last_cmd_rx_mono = time.monotonic()
             rt._control_step(0.005)
-            expected_g = max(fb_fixed - max_delta_deg, fb_fixed - 2.1 * step_seq)
+            expected_g = max(fb_fixed - max_delta_deg, fb_fixed - 1.4 * step_seq)
             assert rt._gripper_cmd_deg == pytest.approx(expected_g, abs=0.1)
             assert last_mit[0] is not None
-            assert last_mit[0][3] == pytest.approx(0.35)
+            assert last_mit[0][3] >= 1.8
             assert last_mit[0][2] * abs(last_mit[0][0] - math.radians(fb_fixed)) <= spec["torque"] + 1e-3
 
         # Touch >= 0.75 * touch immediately reverts damping back to full m7.kd

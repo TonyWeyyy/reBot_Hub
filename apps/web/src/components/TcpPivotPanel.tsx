@@ -221,7 +221,39 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
   };
 
   if (!piv?.active && !piv?.guard_reason) {
-    return null;
+    return (
+      <section className="rb-ctrl-panel is-cyan">
+        <header className="rb-ctrl-head">
+          <div className="rb-ctrl-head-left">
+            <span className="rb-ctrl-title">TCP 定点多姿态环绕（引导拖动锚点）</span>
+            <span className="rb-pill">待命</span>
+          </div>
+          <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="rb-btn rb-btn-primary"
+              onClick={() => void client.apiPost("/api/control/tcp_pivot/enter_drag", {}).catch(() => undefined)}
+            >
+              1. 开启拖动引导锚点
+            </button>
+            <button
+              type="button"
+              className="rb-btn"
+              onClick={() => void client.apiPost("/api/control/tcp_pivot/lock_anchor", { tcp_offset_preset: "soft_fingertip" }).catch(() => undefined)}
+            >
+              2. 锁定当前 TCP 并预检
+            </button>
+            <button
+              type="button"
+              className="rb-btn rb-btn-primary"
+              onClick={() => void client.startTcpPivot({ preset: "standard", move_to_home: false }).catch(() => undefined)}
+            >
+              3. 原地开始环绕
+            </button>
+          </div>
+        </header>
+      </section>
+    );
   }
 
   const pivState = tel?.state ?? "IDLE";

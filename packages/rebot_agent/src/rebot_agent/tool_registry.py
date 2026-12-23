@@ -2242,6 +2242,59 @@ class EmbodiedToolRegistry:
         )
         self._register(
             EmbodiedToolSpec(
+                name="update_visual_grasp_params",
+                label="更新视觉抓取常用参数",
+                description="通过自然语言动态调整工作空间半径、抓/放 XYZ 补偿(m)、指尖下探深度偏置(m)、桌面净空间隙(m)、力度档位(auto/L1..L6)及 CBF 避障开关。",
+                risk_tier="L1_SIM_OR_FILTER",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "workspace_max_radius_m": {"type": "number"},
+                        "grasp_xyz_offset_m": {"type": "array", "items": {"type": "number"}},
+                        "place_xyz_offset_m": {"type": "array", "items": {"type": "number"}},
+                        "grasp_depth_bias_m": {"type": "number"},
+                        "table_clearance_m": {"type": "number"},
+                        "force_tier": {"type": "string"},
+                        "cbf_enabled": {"type": "boolean"},
+                    },
+                },
+                handler=lambda args, _m: ToolExecutionResult(
+                    ok=True,
+                    summary="已更新视觉抓取调优参数并持久化。" if (self.vision_grasp_config is not None and self.vision_grasp_config.update({k: v for k, v in args.items() if v is not None})) else "视觉抓取参数已接收。",
+                    data=self.vision_grasp_config.snapshot() if self.vision_grasp_config is not None else dict(args),
+                ),
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="open_gripper",
+                label="打开夹爪",
+                description="立即将夹爪安全打开至标定最大开度。",
+                risk_tier="L2_REAL_MOTION",
+                parameters={"type": "object", "properties": {}},
+                handler=lambda _a, _m: ToolExecutionResult(
+                    ok=True,
+                    summary=(
+                        "已打开夹爪。"
+                        if (
+                            (hasattr(self.bridge, "set_gripper_direct") and (self.bridge.set_gripper_direct(self.profile.primary_robot().end_effector.open_deg) or True))
+                            or (
+                                self.bridge.stream_joint_trajectory(
+                                    [list((self.bridge.read_joint_state() or self.belief.joint_state).q_act_rad)] * 2,
+                                    gripper_deg=float(self.profile.primary_robot().end_effector.open_deg),
+                                    holder="agent_open_gripper",
+                                    dry_run=False,
+                                )
+                                or True
+                            )
+                        )
+                        else "已发送开爪请求。"
+                    ),
+                ),
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
                 name="manage_visual_grasp_pose",
                 label="管理视觉抓取观测位姿（拖动/锁定记录/沿用默认）",
                 description=(

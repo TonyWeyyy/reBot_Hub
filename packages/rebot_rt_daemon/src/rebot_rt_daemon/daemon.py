@@ -1259,13 +1259,23 @@ class ReBotRTDaemon:
                     self._mode = ControlMode.HOLD_GRAVITY
         return self.get_safety_status()
 
-    def set_mit_gains(self, kp: list[float], kd_near: list[float], kd_far: list[float]) -> None:
+    def set_mit_gains(
+        self,
+        kp: list[float],
+        kd_near: list[float],
+        kd_far: list[float],
+        *,
+        update_nominal: bool = True,
+    ) -> None:
+        kp_arr = np.asarray(kp, dtype=np.float64)
+        kd_n_arr = np.asarray(kd_near, dtype=np.float64)
+        kd_f_arr = np.asarray(kd_far, dtype=np.float64)
         with self._state_lock:
-            self.gain_sched.set_targets(
-                np.asarray(kp, dtype=np.float64),
-                np.asarray(kd_near, dtype=np.float64),
-                np.asarray(kd_far, dtype=np.float64),
-            )
+            self.gain_sched.set_targets(kp_arr, kd_n_arr, kd_f_arr)
+            if update_nominal:
+                self._nominal_kp = kp_arr.copy()
+                self._nominal_kd_near = kd_n_arr.copy()
+                self._nominal_kd_far = kd_f_arr.copy()
 
     def get_calibration_runtime(self):
         from rebot_contracts.gravity_commissioning import GRAVITY_RUNTIME_FIELDS
@@ -3805,9 +3815,22 @@ class ReBotRTDaemon:
                     self._ddq_des_filt[:] = 0.0
                     self.request_safe_home(disable_on_done=False)
                 else:
-                    self._q_cmd = t_res.q_cmd_next
+                    q_prev_rw_ts = self._q_cmd.copy()
                     q_send = t_res.q_cmd_next
                     dq_send = t_res.dq_cmd_safe * 0.85
+                    if t_res.armed:
+                        # v2.0 unconditional L0 RightWall geometric barrier for TELEOP_STREAM
+                        try:
+                            rw_next_ts = float(self.right_wall.clearances(q_send).min())
+                            if rw_next_ts <= 0.055:
+                                rw_prev_ts = float(self.right_wall.clearances(q_prev_rw_ts).min())
+                                if rw_next_ts < rw_prev_ts:
+                                    q_send = q_prev_rw_ts
+                                    dq_send = np.zeros(6)
+                                    self._dq_prev_send[:] = 0.0
+                        except Exception:
+                            pass
+                    self._q_cmd = q_send.copy()
                     if t_res.armed:
                         raw_ddq = (dq_send - self._dq_prev_send) / max(dt_s, 1e-3)
                         alpha_ddq = dt_s / (0.025 + dt_s)
@@ -3855,7 +3878,7 @@ class ReBotRTDaemon:
                     lo_hw = np.array(
                         [
                             min(-0.10, float(self.shield.ws_min[0])) - m_hw,
-                            float(self.shield.ws_min[1]) - m_hw,
+                            max(float(self.shield.ws_min[1]), -0.30) - m_hw,
                             z_floor_hw - m_hw,
                         ],
                         dtype=np.float64,
@@ -3941,12 +3964,26 @@ class ReBotRTDaemon:
                             )
                             q_next_p1[i] = qi
                             dq_next_p1[i] = dqi
-                        self._q_cmd = q_next_p1
-                        self._dq_prev_send = dq_next_p1
+                        q_prev_rw_vs = self._q_cmd.copy()
                         q_send = q_next_p1
                         dq_send = dq_next_p1
+                        # v2.0 unconditional L0 RightWall geometric barrier for VISUAL_SERVO
+                        try:
+                            rw_clr_vs = float(self.right_wall.clearances(q_send).min())
+                            if rw_clr_vs <= 0.055:
+                                prev_clr_vs = float(self.right_wall.clearances(q_prev_rw_vs).min())
+                                if rw_clr_vs < prev_clr_vs:
+                                    q_send = q_prev_rw_vs
+                                    dq_send = np.zeros(6)
+                                    dq_next_p1 = dq_send
+                        except Exception:
+                            pass
+                        self._q_cmd = q_send.copy()
+                        self._dq_prev_send = dq_next_p1
 
                         target_grip = self.ee_adapter.clamp_command(shm_cmd.gripper_deg)
+                        req_grip_rate = float(getattr(shm_cmd, "gripper_max_rate_deg_s", 0.0) or 0.0)
+                        eff_grip_rate = min(280.0, max(30.0, req_grip_rate)) if req_grip_rate > 0.0 else 280.0
                         if self.tactile_guard.require_verified:
                             if target_grip < grip_before - 0.01:
                                 if shm_cmd.tactile_guard_enabled and v13.ready(tactile_frame):
@@ -3964,7 +4001,7 @@ class ReBotRTDaemon:
                                     )
                                     dec = self.tactile_guard.step(tactile_frame, grip_before)
                                     if in_free_air and dec.reason in ("closing_to_target", "duplicate"):
-                                        fast_step = max(self.tactile_guard.closed_deg, grip_before - 3.5)
+                                        fast_step = max(self.tactile_guard.closed_deg, grip_before - eff_grip_rate * max(1e-4, float(dt_s)))
                                         self._gripper_cmd_deg = max(target_grip, fast_step)
                                     else:
                                         self._gripper_cmd_deg = max(
@@ -4154,7 +4191,9 @@ class ReBotRTDaemon:
                                         and not tactile_frame.slip_detected
                                     )
                                     if in_free_air and dec.reason in ("closing_to_target", "duplicate"):
-                                        fast_step = max(self.tactile_guard.closed_deg, grip_before - 3.5)
+                                        req_rate_c = float(getattr(shm_cmd, "gripper_max_rate_deg_s", 0.0) or 0.0)
+                                        eff_rate_c = min(280.0, max(30.0, req_rate_c)) if req_rate_c > 0.0 else 280.0
+                                        fast_step = max(self.tactile_guard.closed_deg, grip_before - eff_rate_c * max(1e-4, float(dt_s)))
                                         self._gripper_cmd_deg = max(target_grip, fast_step)
                                     else:
                                         self._gripper_cmd_deg = max(target_grip, self.ee_adapter.clamp_command(dec.gripper_deg_cmd))
@@ -4237,7 +4276,7 @@ class ReBotRTDaemon:
                         and np.isfinite(self._gripper_cmd_deg)
                         and (gripper_mit is None or np.isfinite(gripper_mit).all())):
                     fault = "nonfinite_mit"
-                # Global L0 gripper slew-rate cap across all active modes (prevents J7 RS-00 CAN jump faults)
+                # Global L0 gripper slew-rate & feedback-lead cap across all active modes (prevents J7 RS-00 CAN jump faults)
                 if (
                     enabled
                     and not estop
@@ -4245,12 +4284,21 @@ class ReBotRTDaemon:
                     and gripper_mit is None
                     and math.isfinite(float(self._gripper_cmd_deg))
                 ):
-                    max_grip_step = 420.0 * max(1e-4, float(dt_s))
+                    cmd_rate = float(getattr(shm_cmd, "gripper_max_rate_deg_s", 0.0) or 0.0) if (cmd_valid and shm_cmd is not None) else 0.0
+                    eff_rate_deg_s = min(280.0, max(30.0, cmd_rate)) if cmd_rate > 0.0 else 280.0
+                    max_grip_step = eff_rate_deg_s * max(1e-4, float(dt_s))
                     diff_grip = float(self._gripper_cmd_deg) - float(grip_before)
                     if abs(diff_grip) > max_grip_step:
                         self._gripper_cmd_deg = self.ee_adapter.clamp_command(
                             float(grip_before) + math.copysign(max_grip_step, diff_grip)
                         )
+                    # Anchor command lead to real motor feedback so error cannot accumulate silently.
+                    if fb.can_ok and math.isfinite(float(fb.gripper_deg)):
+                        lead = float(self._gripper_cmd_deg) - float(fb.gripper_deg)
+                        if abs(lead) > 22.0:
+                            self._gripper_cmd_deg = self.ee_adapter.clamp_command(
+                                float(fb.gripper_deg) + math.copysign(22.0, lead)
+                            )
                 if self.tactile_guard.require_verified and not self._estop_latched:
                     if mode == ControlMode.VISUAL_SERVO:
                         target_grip_v13 = (
@@ -4639,7 +4687,9 @@ class ReBotRTDaemon:
                             and unclamped_close
                         )
                         if free_air_fast:
-                            kd7 = min(float(m7.kd), 0.35)
+                            kd7 = max(1.8, float(m7.kd))
+                        else:
+                            kd7 = max(1.8, float(kd7))
                         gripper_mit = (math.radians(self._gripper_cmd_deg), 0., kp7, kd7, 0.)
                 trigger = fault if not self._estop_latched else ""
                 if verdict.latched and not self._motion_fault_recorded:

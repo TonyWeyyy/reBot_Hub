@@ -91,8 +91,8 @@ export const TwinVisualGraspBar: React.FC<TwinVisualGraspBarProps> = ({
   const alg: GraspAlgorithm = (vgCfg?.grasp_algorithm as GraspAlgorithm) || "obb";
   const speedKey: VisionGraspSpeed = (vgCfg?.motion_speed as VisionGraspSpeed) || "standard";
   const actionMode = vgCfg?.action_mode || (reh?.mode ?? "pick_only");
-  const targetText = vgCfg?.selected_target || reh?.target_label || objs[0]?.label || "自动选择";
-  const destText = vgCfg?.destination || reh?.destination || "tray";
+  const targetText = vgCfg?.selected_target || reh?.target_label || "未设置（请手动选择）";
+  const destText = vgCfg?.destination || reh?.destination || "";
   const stageInfo = resolveStageAtProgress(snapshot, rehearsalProgress);
   const sc = reh?.safety_check;
   const staleCalibs =
@@ -232,6 +232,18 @@ export const TwinVisualGraspBar: React.FC<TwinVisualGraspBarProps> = ({
             </span>
             <button type="button" className="rb-mini-btn" onClick={onClearRehearsal} title="退出预演并隐藏影子轨">
               <Trash2 size={11} />
+            </button>
+            <button
+              type="button"
+              className="rb-mini-btn"
+              title="打开夹爪"
+              onClick={() => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(new CustomEvent("rebot:open-gripper"));
+                }
+              }}
+            >
+              打开夹爪
             </button>
           </div>
 

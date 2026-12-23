@@ -89,27 +89,32 @@ def _extract_target_and_dest(text: str, belief: BeliefStore) -> tuple[str, str]:
                 target = obj.label
             elif obj.label != target:
                 dest = obj.label
-    # Keyword fallback for Chinese/English instructions
+    # Keyword matching only when explicitly named in instruction (v2.0: NEVER default to blue_cup!)
     if not target:
         for kw, mapped in (
-            ("蓝", "blue_cup"),
-            ("杯", "blue_cup"),
-            ("cup", "blue_cup"),
-            ("红", "red_block"),
-            ("方块", "red_block"),
-            ("block", "red_block"),
-            ("绿", "green_tray"),
+            ("蓝杯", "blue_cup"),
+            ("杯子", "cup"),
+            ("水杯", "cup"),
+            ("cup", "cup"),
+            ("方块", "block"),
+            ("block", "block"),
+            ("瓶", "bottle"),
+            ("bottle", "bottle"),
         ):
             if kw in low:
                 target = mapped
                 break
-    if any(k in low for k in ("托盘", "盘", "tray", "盒", "box")):
-        dest = "green_tray"
+    if any(k in low for k in ("托盘", "盘", "tray")):
+        dest = "tray"
+    elif any(k in low for k in ("盒", "box")):
+        dest = "box"
     elif any(k in low for k in ("左", "left")):
         dest = "left_zone"
     elif any(k in low for k in ("右", "right")):
         dest = "right_zone"
-    return target or "blue_cup", dest
+    else:
+        dest = ""
+    return target, dest
 
 
 @dataclass
@@ -3410,9 +3415,15 @@ class ReBotAgentOrchestrator:
                         extra=comp.data or {},
                     )
 
-        if any(k in low for k in ("分类收纳", "分拣入盘", "多物分拣", "整理桌面", "收拾桌面")) or (
-            "放到" in low and any(k in low for k in ("区", "托盘", "盒", "左边", "右边"))
-        ):
+        is_multi_sorting_rule = (
+            low.count("放到") >= 2
+            or (
+                "放到" in low
+                and any(k in low for k in ("分类", "分拣", "整理", "收拾", "所有", "全部", "分别", "批量", "左边", "右边", "左区", "右区"))
+                and not any(k in low for k in ("抓取", "抓起", "拿起", "拿取"))
+            )
+        )
+        if any(k in low for k in ("分类收纳", "分拣入盘", "多物分拣", "整理桌面", "收拾桌面")) or is_multi_sorting_rule:
             res = self.tool_registry.execute("open_sorting_console", {"nl_rules": raw}, execution_mode=execution_mode)
             if res.ok and res.card is not None:
                 return _make(
@@ -3589,9 +3600,15 @@ class ReBotAgentOrchestrator:
             "safe_handover_to_human": "handover",
         }
         if skill_name in force_skill_map:
+            force_args: dict[str, Any] = {"skill_type": force_skill_map[skill_name]}
+            if skill_name == "safe_handover_to_human" and extra_note:
+                force_args["instruction"] = extra_note
+                tgt_parsed, _ = _extract_target_and_dest(extra_note, self.belief)
+                if tgt_parsed:
+                    force_args["target_object"] = tgt_parsed
             res = self.tool_registry.execute(
                 "open_force_skill_wizard",
-                {"skill_type": force_skill_map[skill_name]},
+                force_args,
                 execution_mode=execution_mode,
             )
             return _resp(
@@ -3694,11 +3711,51 @@ class ReBotAgentOrchestrator:
             if op is not None:
                 op.matched_skill = skill_name
                 return op
+        if skill_name == "gripper_cycle_check":
+            card = UICardSchema(
+                card_id=f"gripper_check_{turn_id}",
+                card_type="GripperCheckCard",
+                title="夹爪开合自检与触觉验证",
+                summary="闭环执行 全开→半开→近闭合→复位全开，实测到位误差、时延、峰值力矩、卡滞检测及 SEN0705 噪声/空程误触发。",
+                risk_tier=RiskTier.L2_REAL_MOTION,
+                fields=[],
+                actions=["gripper_check_run", "open_gripper"],
+            )
+            return _resp(
+                "已打开 **夹爪与触觉闭环自检卡片**，点击「执行自检」即可采集各段误差、时延、力矩及 SEN0705 噪声诊断。",
+                action="skill_gripper_check_card",
+                approval_card=card,
+            )
+        if skill_name == "auto_tactile_zero_calib":
+            card = UICardSchema(
+                card_id=f"tactile_calib_{turn_id}",
+                card_type="TactileCalibCard",
+                title="渐进式 6 步触觉标定向导",
+                summary="步骤 1-3 为核心必做（完成即写入并热重载 tactile_v13_calib.json），步骤 4-6 为进阶可选（可跳过）。",
+                risk_tier=RiskTier.L1_SIM_OR_FILTER,
+                fields=[],
+                actions=["tactile_wiz_step:1"],
+            )
+            return _resp(
+                "已打开 **渐进式 6 步触觉标定向导**：\n- **步骤 1-3（必做）**：空载归零与噪声底检 → 左右指尖触碰与方向确认 → 左右等力对压平衡 $\\sqrt{L\\cdot R}$；\n- **步骤 4-6（可选）**：3 锚点 L1–L6、推拉力计 g→N、2D 滑移阈值。",
+                action="skill_tactile_calib_card",
+                approval_card=card,
+            )
         if skill_name == "tcp_pivot_multi_pose":
-            op = self._handle_operational_command("启动 TCP 定点多姿态环绕", execution_mode, turn_id=turn_id, t0=t0)
-            if op is not None:
-                op.matched_skill = skill_name
-                return op
+            card = UICardSchema(
+                card_id=f"tcp_pivot_{turn_id}",
+                card_type="TcpPivotWizardCard",
+                title="TCP 定点多姿态环绕向导",
+                summary="请先开启自由拖动将夹爪移至目标中心点，锁定 TCP 锚点并预检可达性后原地开始环绕（默认软指尖偏置，不强制回 HOME）。",
+                risk_tier=RiskTier.L2_REAL_MOTION,
+                fields=[{"name": "tcp_offset_preset", "value": "soft_fingertip"}, {"name": "move_to_home", "value": False}],
+                actions=["tcp_pivot_enter_drag", "tcp_pivot_lock_anchor", "tcp_pivot_start_here", "stop_tcp_pivot"],
+            )
+            return _resp(
+                "已打开 **TCP 定点多姿态环绕向导**：\n1. 点击「开启自由拖动」，将机械臂轻扶至目标中心点；\n2. 点击「锁定 TCP 锚点并预检」（默认软指尖偏移）；\n3. 点击「原地开始环绕」。",
+                action="skill_tcp_pivot_wizard",
+                approval_card=card,
+            )
 
         # General workflow skill → validated ApprovalCard
         matched = next((s for s in self.skill_loader.list_skills() if s.name == skill_name), None)

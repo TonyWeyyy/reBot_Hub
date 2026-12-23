@@ -175,6 +175,8 @@ def _stream_osc_path(
                 osc_force_des_n=force_ff_xyz,
                 gripper_deg=float(cur_st.gripper_deg),
                 max_speed_rad_s=0.40,
+                cbf_enabled=bool(getattr(ctx.belief, "cbf_enabled", True)),
+                tactile_guard_enabled=True,
                 armed=True,
             )
             ctx.bridge.send_rt_command(cmd)
@@ -698,6 +700,8 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
                     osc_force_des_n=(0.0, 0.0, 0.0),
                     gripper_deg=float(cur_st.gripper_deg),
                     max_speed_rad_s=0.30,
+                    cbf_enabled=True,
+                    tactile_guard_enabled=True,
                     armed=True,
                 )
             )
@@ -721,7 +725,12 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
             },
         )
 
-    # Step 3: Gentle release + hand clearance wait + optional retreat to ready/observe pose
+    # Step 3: MUST release L0 gripper force-hold BEFORE opening jaws, then gentle open + retreat
+    if hasattr(ctx.bridge, "gripper_force_release"):
+        try:
+            ctx.bridge.gripper_force_release()
+        except Exception:
+            pass
     ee = ctx.profile.primary_robot().end_effector
     st_rel = ctx.bridge.read_joint_state() or st0
     ctx.bridge.stream_joint_trajectory(

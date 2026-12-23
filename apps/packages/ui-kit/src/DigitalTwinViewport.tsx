@@ -1024,11 +1024,14 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       _scratchInvAnchor.copy(anchorRot).invert().multiply(handle.quaternion);
       _scratchEuler.setFromQuaternion(_scratchInvAnchor, "ZYX");
       const rpy: [number,number,number] = [_scratchEuler.x*180/Math.PI,_scratchEuler.y*180/Math.PI,_scratchEuler.z*180/Math.PI];
-      const edit = gizmo.mode === "rotate" ? {pivot_rpy_deg:rpy} : {ik_target_xyz:[p.x,-p.z,p.y] as [number,number,number]};
+      const edit = gizmo.mode === "rotate" ? {pivot_rpy_deg:rpy} : {mode:"IK_3D" as const, ik_target_xyz:[p.x,-p.z,p.y] as [number,number,number]};
       if (isReal) {
         if (!livePoseClient?.twinOwner) return;
-        void livePoseClient.twinOperator?.("preview", edit).catch(() => {
-          // Ignore transient 3D gizmo boundary/IK preview rejections without killing the live session.
+        void livePoseClient.twinOperator?.("preview", edit).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err || "IK 预演受阻");
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("rebot:twin-preview-warning", { detail: msg }));
+          }
         });
       } else {
         void livePoseClient?.sendTwinTeleopCommand?.(edit).catch(() => undefined);
@@ -1511,7 +1514,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
         }
       }
       const rotate = ttMode === "TCP_PIVOT";
-      const point = rotate ? ttProp?.pivot_anchor_xyz : ttProp?.ik_target_xyz;
+      const point = rotate ? (fastTt?.pivot_anchor_xyz ?? ttProp?.pivot_anchor_xyz) : (fastTt?.ik_target_xyz ?? ttProp?.ik_target_xyz);
       const opSynced = fastTt?.operator_synced ?? ttProp?.operator_synced;
       const opLive = fastTt?.operator_live ?? ttProp?.operator_live;
       const isRealBackend = snap?.backend === "real";

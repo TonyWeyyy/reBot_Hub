@@ -48,6 +48,8 @@ export interface CardLiveTelemetry {
   sortingSession?: Record<string, unknown>;
   eskfTracking?: Record<string, unknown>;
   mitAutotune?: Record<string, unknown>;
+  tactileCalibSession?: Record<string, unknown>;
+  gripperCheckSession?: Record<string, unknown>;
   tauExtNormNm?: number;
   rightWallVerified?: boolean;
   rightWallReason?: string;
@@ -73,6 +75,14 @@ export interface VisionGraspConfigPatch {
   rename_class?: { old: string; new: string };
   reset_classes?: boolean;
   trigger_redetect?: boolean;
+  workspace_max_radius_m?: number;
+  grasp_xyz_offset_m?: [number, number, number];
+  place_xyz_offset_m?: [number, number, number];
+  grasp_depth_bias_m?: number;
+  table_clearance_m?: number;
+  force_tier?: string;
+  cbf_enabled?: boolean;
+  confirm_rehearsal?: boolean;
 }
 
 interface ServerDrivenCardProps {
@@ -1400,7 +1410,75 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
                   : "尚未设定观测位姿：请先点击「开启自由拖动设定位姿」拖动摆位并记录"}
               </span>
             )}
+            <button type="button" className="rb-mini-btn" onClick={() => onAction("open_gripper", card)} title="一键打开夹爪">
+              打开夹爪
+            </button>
           </div>
+
+          <details style={{ fontSize: 11.5, marginTop: 4 }}>
+            <summary style={{ cursor: "pointer", fontWeight: 600 }}>高级参数微调（工作空间 / XYZ 补偿 / 指尖下探 / 力度 / CBF）</summary>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: 6 }}>
+              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                <span>半径 m</span>
+                <input
+                  type="number"
+                  step={0.02}
+                  min={0.2}
+                  max={0.5}
+                  style={{ width: 68 }}
+                  defaultValue={Number((vgCfg as Record<string, unknown> | undefined)?.workspace_max_radius_m ?? 0.42)}
+                  onBlur={(e) => onVisionGraspConfigChange?.({ workspace_max_radius_m: Number(e.target.value), trigger_redetect: false }, card)}
+                />
+              </label>
+              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                <span>下探偏置 mm</span>
+                <input
+                  type="number"
+                  step={1}
+                  min={-30}
+                  max={30}
+                  style={{ width: 68 }}
+                  defaultValue={Math.round(Number((vgCfg as Record<string, unknown> | undefined)?.grasp_depth_bias_m ?? 0) * 1000)}
+                  onBlur={(e) => onVisionGraspConfigChange?.({ grasp_depth_bias_m: Number(e.target.value) / 1000, trigger_redetect: false }, card)}
+                />
+              </label>
+              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                <span>桌面间隙 mm</span>
+                <input
+                  type="number"
+                  step={1}
+                  min={2}
+                  max={60}
+                  style={{ width: 68 }}
+                  defaultValue={Math.round(Number((vgCfg as Record<string, unknown> | undefined)?.table_clearance_m ?? 0.01) * 1000)}
+                  onBlur={(e) => onVisionGraspConfigChange?.({ table_clearance_m: Number(e.target.value) / 1000, trigger_redetect: false }, card)}
+                />
+              </label>
+              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                <span>力度档位</span>
+                <select
+                  defaultValue={String((vgCfg as Record<string, unknown> | undefined)?.force_tier ?? "auto")}
+                  onChange={(e) => onVisionGraspConfigChange?.({ force_tier: e.target.value, trigger_redetect: false }, card)}
+                >
+                  <option value="auto">auto (刚度探测)</option>
+                  <option value="L1_ultra_soft">L1 超轻</option>
+                  <option value="L2_soft">L2 柔和</option>
+                  <option value="L3_gentle">L3 轻握</option>
+                  <option value="L4_standard">L4 标准</option>
+                  <option value="L5_firm">L5 稳固</option>
+                  <option value="L6_max">L6 强力</option>
+                </select>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, gridColumn: "1 / -1", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  defaultChecked={(vgCfg as Record<string, unknown> | undefined)?.cbf_enabled !== false}
+                  onChange={(e) => onVisionGraspConfigChange?.({ cbf_enabled: e.target.checked, trigger_redetect: false }, card)}
+                />
+                启用 CBF 实时障碍物避让（默认开启）
+              </label>
+            </div>
+          </details>
 
           <div className="rb-he-live-strip rb-mono">
             <span className={`rb-he-dot ${vgDragActive || vgAtObserve ? "is-live" : ""}`} />
@@ -1687,7 +1765,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
         const tauNorm = Number(liveTelemetry?.tauExtNormNm ?? 0);
         const pct = Math.min(100, Math.round((tauNorm / 6.0) * 100));
         const stype = String(card.fields.find((f) => f.name === "skill_type")?.value || "patrol");
-        const wps = Array.isArray(wsCfg.patrol_waypoints) ? (wsCfg.patrol_waypoints as Array<{ wp_id?: string; name?: string; pos_m?: number[] }>) : [];
+        const wps = Array.isArray(wsCfg.patrol_waypoints) ? (wsCfg.patrol_waypoints as Array<{ id?: string; wp_id?: string; name?: string; pos_m?: number[] }>) : [];
         return (
           <div className="rb-sdui-wizard-box">
             <div className="rb-gmo-meter">
@@ -1711,7 +1789,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
             )}
             {stype === "patrol" && wps.length > 0 && (
               <div className="rb-muted rb-mono" style={{ fontSize: 11 }}>
-                已保存巡检视点：{wps.map((w) => w.name || w.wp_id).join(" → ")}
+                已保存巡检视点：{wps.map((w) => w.name || w.id || w.wp_id).join(" → ")}
               </div>
             )}
           </div>
@@ -1750,7 +1828,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
               <div style={{ display: "grid", gap: 4 }}>
                 {items.slice(0, 8).map((it, idx) => (
                   <div key={`${it.name}_${idx}`} style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-                    <span>{it.status === "ok" ? "✅" : it.status === "warn" ? "⚠️" : "❌"} {it.name}</span>
+                    <span>{String(it.status).toLowerCase() === "ok" ? "✅" : String(it.status).toLowerCase() === "warn" ? "⚠️" : "❌"} {it.name}</span>
                     <span className="rb-muted">{it.detail}</span>
                   </div>
                 ))}
@@ -1789,6 +1867,11 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
                     状态：{at.applied ? "已确认应用" : "仿真结果待确认（未改写实机）"} · 最大超调 {at.last_report.summary_metrics.max_overshoot_pct}% · 最小 ζ={at.last_report.summary_metrics.min_zeta} · 平均 R²={at.last_report.summary_metrics.mean_r2}
                   </div>
                 )}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  <button type="button" className="rb-mini-btn" disabled={Boolean((at as { running?: boolean }).running)} onClick={() => onAction("mit_autotune_verify_real", card)}>
+                    可选：±2° 安全复核
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -1796,23 +1879,43 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
       })()}
 
       {card.card_type === "PanoramicScanCard" && (() => {
-        const wsLive = (liveTelemetry?.skillWorkspace ?? {}) as { config?: { panoramic_viewpoints?: Array<{ vp_id: string; name: string; q_rad?: number[]; enabled?: boolean }> }; teach_state?: { active?: boolean; last_message?: string } };
+        const wsLive = (liveTelemetry?.skillWorkspace ?? {}) as { config?: { panoramic_viewpoints?: Array<{ id?: string; vp_id?: string; name: string; q_rad?: number[]; enabled?: boolean; source?: string }> }; teach_state?: { active?: boolean; last_message?: string } };
         const vps = wsLive.config?.panoramic_viewpoints ?? [];
         return (
           <div className="rb-sdui-wizard-box">
-            <div style={{ fontSize: 12, fontWeight: 600 }}>独立全景观测视角（{vps.length} 个）</div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>独立全景观测视角（{vps.length} / 8 个）</span>
+              {vps.length > 0 && (
+                <button type="button" className="rb-mini-btn" onClick={() => onAction("pano_clear_all", card)}>
+                  清空全部
+                </button>
+              )}
+            </div>
             {vps.length === 0 ? (
               <div className="rb-muted" style={{ fontSize: 11.5 }}>暂无视角，可点击「恢复左/中/右预设」或拖动新增。</div>
             ) : (
               <div style={{ display: "grid", gap: 4 }}>
-                {vps.map((vp) => (
-                  <div key={vp.vp_id} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
-                    <span>{vp.enabled !== false ? "●" : "○"} {vp.name}</span>
-                    <span className="rb-muted">
-                      [{(vp.q_rad ?? []).slice(0, 3).map((v) => `${(v * 57.3).toFixed(0)}°`).join(", ")}]
-                    </span>
-                  </div>
-                ))}
+                {vps.map((vp, idx) => {
+                  const vid = vp.id ?? vp.vp_id ?? `vp_${idx}`;
+                  return (
+                    <div key={vid} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                      <span>{vp.enabled !== false ? "●" : "○"} {vp.name} {vp.source === "taught" ? "📍" : ""}</span>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className="rb-muted">
+                          [{(vp.q_rad ?? []).slice(0, 3).map((v) => `${(v * 57.3).toFixed(0)}°`).join(", ")}]
+                        </span>
+                        <button
+                          type="button"
+                          className="rb-mini-btn"
+                          title="删除此视角"
+                          onClick={() => onAction(`pano_delete_vp:${vid}`, card)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
             {wsLive.teach_state?.active && (
@@ -1827,31 +1930,48 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
       {card.card_type === "SortingCard" && (() => {
         const ss = (liveTelemetry?.sortingSession ?? {}) as {
           status?: string;
-          config?: { rule_mode?: string; zones?: Array<{ zone_id: string; label: string; source?: string; pos_m?: number[] }>; rules?: Array<Record<string, unknown>> };
-          plan?: { items?: Array<{ label?: string; zone_label?: string; force_tier?: string; compliant_fragile?: boolean }> };
+          config?: { rule_mode?: string; zones?: Array<{ zone_id: string; name?: string; label?: string; kind?: string; source?: string; pos_m?: number[] }>; rules?: Array<Record<string, unknown>> };
+          plan?: {
+            vlm_source?: string;
+            plan_items?: Array<{ label?: string; target_zone_name?: string; zone_label?: string; force_tier?: string; use_compliant_place?: boolean; compliant_fragile?: boolean }>;
+            items?: Array<{ label?: string; target_zone_name?: string; zone_label?: string; force_tier?: string; use_compliant_place?: boolean; compliant_fragile?: boolean }>;
+          };
           last_result?: { succeeded?: number; skipped?: number; failed?: number };
         };
         const zones = ss.config?.zones ?? [];
-        const planItems = ss.plan?.items ?? [];
+        const planItems = ss.plan?.plan_items ?? ss.plan?.items ?? [];
         return (
           <div className="rb-sdui-wizard-box">
             <div className="rb-sorting-zones">
-              <div style={{ fontSize: 11.5, fontWeight: 600 }}>目标分区（{zones.length} 个 · 模式：{ss.config?.rule_mode || "auto_smart"}）</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                  目标分区（{zones.length} 个 · {ss.config?.rule_mode || "auto_smart"} · {ss.status || "idle"}）
+                </span>
+                <span style={{ display: "inline-flex", gap: 4 }}>
+                  <button type="button" className="rb-mini-btn" onClick={() => onAction("vlm_start_local", card)}>启动 Qwen3-VL</button>
+                  <button type="button" className="rb-mini-btn" onClick={() => onAction("open_gripper", card)}>打开夹爪</button>
+                </span>
+              </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
-                {zones.length > 0 ? zones.map((z) => (
-                  <span key={z.zone_id} className="rb-pill rb-mono" style={{ fontSize: 10.5 }}>
-                    {z.source === "taught" ? "📍" : "👁"} {z.label}
-                  </span>
-                )) : <span className="rb-muted" style={{ fontSize: 11 }}>未配置自定义分区，将自动使用视觉容器或默认区</span>}
+                {zones.length > 0 ? zones.map((z) => {
+                  const isTaught = (z.kind ?? z.source) === "taught";
+                  return (
+                    <span key={z.zone_id} className="rb-pill rb-mono" style={{ fontSize: 10.5 }}>
+                      {isTaught ? "📍" : "👁"} {z.name || z.label || z.zone_id}
+                    </span>
+                  );
+                }) : <span className="rb-muted" style={{ fontSize: 11 }}>未配置自定义分区，将自动使用视觉容器或默认区</span>}
               </div>
             </div>
             {planItems.length > 0 && (
               <div style={{ display: "grid", gap: 3, marginTop: 4 }}>
-                <div style={{ fontSize: 11.5, fontWeight: 600 }}>分拣队列（{planItems.length} 项）</div>
+                <div style={{ fontSize: 11.5, fontWeight: 600 }}>
+                  分拣队列（{planItems.length} 项{ss.plan?.vlm_source ? ` · 语义=${ss.plan.vlm_source}` : ""}）
+                </div>
                 {planItems.slice(0, 8).map((it, idx) => (
                   <div key={`${it.label}_${idx}`} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
-                    <span>{idx + 1}. {it.label} → {it.zone_label || "-"}</span>
-                    <span className="rb-muted">{it.force_tier || "L4"}{it.compliant_fragile ? " · 柔顺轻放" : ""}</span>
+                    <span>{idx + 1}. {it.label} → {it.target_zone_name || it.zone_label || "-"}</span>
+                    <span className="rb-muted">{it.force_tier || "auto"}{(it.use_compliant_place || it.compliant_fragile) ? " · 柔顺轻放" : ""}</span>
                   </div>
                 ))}
               </div>
@@ -1864,25 +1984,147 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
         const es = (liveTelemetry?.eskfTracking ?? {}) as {
           running?: boolean;
           hz?: number;
-          tracks?: Array<{ track_id: number; label: string; speed_m_s?: number; position_base_m?: number[]; predicted_pos_m?: number[] }>;
+          fps?: number;
+          backend?: string;
+          active_pose_source?: string;
+          aim_drag_active?: boolean;
+          aim_locked?: boolean;
+          tracks?: Array<{ track_id: number; label: string; speed_m_s?: number; position_m?: number[]; position_base_m?: number[]; rpy_deg?: number[]; pose_source?: string }>;
         };
         const tracks = es.tracks ?? [];
         return (
           <div className="rb-sdui-wizard-box">
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-              <span>状态：{es.running ? "🟢 实时追踪中" : "⚪ 已停止"}</span>
-              <span className="rb-mono rb-muted">{es.hz ?? 6} Hz · {tracks.length} 目标</span>
+              <span>状态：{es.running ? "🟢 6D SE(3) 实时追踪中" : es.aim_drag_active ? "🖐 自由拖动对准中" : "⚪ 已停止"}</span>
+              <span className="rb-mono rb-muted">{(es.fps || es.hz || 6).toFixed(1)} Hz · {es.active_pose_source || es.backend || "auto"} · {tracks.length} 目标</span>
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_enter_drag", card)}>1. 拖动对准目标</button>
+              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_lock_aim", card)}>2. 锁定观测位</button>
+              <button type="button" className="rb-mini-btn" onClick={() => onAction("fp_start", card)}>启动 FoundationPose</button>
+              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_start", card)}>3. 开始 6D 追踪</button>
+              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_stop", card)}>停止</button>
             </div>
             {tracks.length > 0 && (
               <div style={{ display: "grid", gap: 3 }}>
-                {tracks.slice(0, 6).map((t) => (
-                  <div key={t.track_id} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
-                    <span>#{t.track_id} {t.label}</span>
-                    <span className="rb-muted">v={((t.speed_m_s ?? 0) * 100).toFixed(1)} cm/s</span>
+                {tracks.slice(0, 6).map((t) => {
+                  const pos = t.position_m ?? t.position_base_m;
+                  const rpy = t.rpy_deg;
+                  return (
+                    <div key={t.track_id} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between", gap: 6 }}>
+                      <span>#{t.track_id} {t.label}</span>
+                      <span className="rb-muted">
+                        {pos ? `(${pos[0].toFixed(2)},${pos[1].toFixed(2)},${pos[2].toFixed(2)})` : ""}
+                        {rpy ? ` RPY[${rpy[0].toFixed(0)},${rpy[1].toFixed(0)},${rpy[2].toFixed(0)}°]` : ""}
+                        {` v=${((t.speed_m_s ?? 0) * 100).toFixed(1)}cm/s`}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {card.card_type === "TcpPivotWizardCard" && (
+        <div className="rb-sdui-wizard-box">
+          <div style={{ fontSize: 11.5 }}>请按 3 步交互完成定点多姿态环绕（默认以软指尖为旋转中心，绝不强制回 HOME）：</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            <button type="button" className="rb-btn" onClick={() => onAction("tcp_pivot_enter_drag", card)}>1. 开启自由拖动</button>
+            <button type="button" className="rb-btn" onClick={() => onAction("tcp_pivot_lock_anchor", card)}>2. 锁定 TCP 锚点并预检</button>
+            <button type="button" className="rb-btn rb-btn-primary" onClick={() => onAction("tcp_pivot_start_here", card)}>3. 原地开始环绕</button>
+            <button type="button" className="rb-btn rb-btn-danger" onClick={() => onAction("stop_tcp_pivot", card)}>停止</button>
+          </div>
+        </div>
+      )}
+
+      {card.card_type === "ParameterTunerCard" && (
+        <div className="rb-sdui-wizard-box">
+          <div style={{ display: "grid", gap: 6 }}>
+            {card.fields.map((f) => (
+              <div key={f.name} style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, gap: 8 }}>
+                <span>{f.name}</span>
+                <span className="rb-mono rb-muted">{typeof f.value === "object" ? JSON.stringify(f.value) : String(f.value ?? "")}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {card.card_type === "GripperCheckCard" && (() => {
+        const gc = (liveTelemetry?.gripperCheckSession ?? {}) as {
+          ok?: boolean | null;
+          summary_zh?: string;
+          diagnosis_zh?: string;
+          stages?: Array<{ name?: string; target_deg?: number; actual_deg?: number; err_deg?: number; latency_ms?: number; peak_torque_nm?: number; ok?: boolean }>;
+          tactile_check?: { sensor_ok?: boolean; left_noise_adc?: number; right_noise_adc?: number; false_preload?: boolean } | null;
+        };
+        return (
+          <div className="rb-sdui-wizard-box">
+            <div style={{ fontSize: 12, fontWeight: 600 }}>
+              {gc.ok === true ? "✅ 夹爪与触觉自检通过" : gc.ok === false ? "⚠️ 检测到异常" : "夹爪开合与 SEN0705 触觉闭环自检"}
+            </div>
+            {gc.summary_zh && <div style={{ fontSize: 11.5 }}>{gc.summary_zh}</div>}
+            {(gc.stages ?? []).length > 0 && (
+              <div style={{ display: "grid", gap: 3 }}>
+                {(gc.stages ?? []).map((st, idx) => (
+                  <div key={`${st.name}_${idx}`} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                    <span>{st.ok ? "✅" : "❌"} {st.name}</span>
+                    <span className="rb-muted">目标 {st.target_deg?.toFixed(0)}° / 实测 {st.actual_deg?.toFixed(1)}° · {st.latency_ms?.toFixed(0)}ms · {st.peak_torque_nm?.toFixed(2)}Nm</span>
                   </div>
                 ))}
               </div>
             )}
+            {gc.tactile_check && (
+              <div className="rb-mono rb-muted" style={{ fontSize: 11 }}>
+                触觉：{gc.tactile_check.sensor_ok ? "在线" : "离线"} · 左噪 {gc.tactile_check.left_noise_adc?.toFixed(1)} / 右噪 {gc.tactile_check.right_noise_adc?.toFixed(1)} ADC
+                {gc.tactile_check.false_preload ? " · ⚠️ 空程误触发" : " · 无空程误触发"}
+              </div>
+            )}
+            {gc.diagnosis_zh && <div className="rb-sdui-inline-status is-info"><span>{gc.diagnosis_zh}</span></div>}
+          </div>
+        );
+      })()}
+
+      {card.card_type === "TactileCalibCard" && (() => {
+        const tc = (liveTelemetry?.tactileCalibSession ?? {}) as {
+          step?: number;
+          steps_status?: Record<string, string>;
+          required_done?: boolean;
+          calib_path?: string;
+          last_message?: string;
+        };
+        const step = Number(tc.step || 1);
+        const LABELS = [
+          "1. 空载归零与噪声底检（必做）",
+          "2. 左右指尖触碰与方向确认（必做）",
+          "3. 左右等力对压平衡 √(L·R)（必做）",
+          "4. 3 锚点软/中/硬 L1–L6（可选）",
+          "5. 推拉力计 g→N 曲线（可选）",
+          "6. 2D 滑移阈值验证（可选）",
+        ];
+        return (
+          <div className="rb-sdui-wizard-box">
+            <div style={{ fontSize: 12, fontWeight: 600 }}>渐进式 6 步触觉标定向导 {tc.required_done ? "✅ 核心已解锁" : "· 步骤 1-3 必做"}</div>
+            <div style={{ display: "grid", gap: 3 }}>
+              {LABELS.map((lbl, i) => {
+                const s = i + 1;
+                const st = tc.steps_status?.[String(s)] || "";
+                return (
+                  <div key={s} style={{ fontSize: 11, fontWeight: s === step ? 600 : 400, display: "flex", justifyContent: "space-between" }}>
+                    <span>{st === "ok" ? "✅" : st === "skipped" ? "⏭" : s === step ? "👉" : "○"} {lbl}</span>
+                    {s === step && (
+                      <span style={{ display: "inline-flex", gap: 4 }}>
+                        <button type="button" className="rb-mini-btn" onClick={() => onAction(`tactile_wiz_step:${s}`, card)}>执行本步</button>
+                        {s >= 4 && <button type="button" className="rb-mini-btn" onClick={() => onAction(`tactile_wiz_skip:${s}`, card)}>跳过</button>}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {tc.last_message && <div className="rb-sdui-inline-status is-info"><span>{tc.last_message}</span></div>}
           </div>
         );
       })()}

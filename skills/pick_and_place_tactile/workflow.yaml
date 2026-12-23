@@ -25,19 +25,20 @@ nodes:
     plugin: "perception.detect_scene"
     params:
       cam_id: "wrist_rgbd"
-      query: "cup"
+      query: ""
+      use_depth_fusion: true
     next: "obstacles"
   - id: "obstacles"
     kind: "action"
     plugin: "perception.update_obstacles"
     params:
-      exclude_label: "cup"
+      exclude_label: ""
     next: "plan_grasp"
   - id: "plan_grasp"
     kind: "action"
     plugin: "grasp.plan_candidates"
     params:
-      target: "cup"
+      target: ""
     next: "pick"
   - id: "pick"
     kind: "pipeline_stage"
@@ -49,7 +50,7 @@ nodes:
       - plugin: "tactile_guard"
         enabled: true
     params:
-      target: "cup"
+      target: ""
     next: "place"
   - id: "place"
     kind: "pipeline_stage"

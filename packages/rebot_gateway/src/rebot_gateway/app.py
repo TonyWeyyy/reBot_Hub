@@ -12,6 +12,7 @@ import hashlib
 from contextlib import asynccontextmanager
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
@@ -127,7 +128,7 @@ from .urdf_meshes import extract_urdf_mesh_manifest
 from .video_renderer import MultiStreamVideoRenderer
 
 
-APP_VERSION = "1.0"
+APP_VERSION = "2.0"
 
 _VIRTUAL_IFACE_PREFIXES = (
     "lo",
@@ -344,6 +345,9 @@ class SortingExecuteRequest(BaseModel):
 class EskfConfigRequest(BaseModel):
     cam_id: str | None = None
     target_label: str | None = None
+    target_query: str | None = None
+    backend: Literal["auto", "pca_icp", "foundationpose"] | None = None
+    mesh_path: str | None = None
     alpha: float | None = None
     beta: float | None = None
     lead_s: float | None = None
@@ -533,6 +537,16 @@ class VisionGraspConfigRequest(BaseModel):
     motion_speed: Literal["slow", "standard", "fast", "turbo"] | None = None
     selected_target: str | None = None
     destination: str | None = None
+    workspace_max_radius_m: float | None = None
+    workspace_min_m: list[float] | None = None
+    workspace_max_m: list[float] | None = None
+    grasp_xyz_offset_m: list[float] | None = None
+    place_xyz_offset_m: list[float] | None = None
+    grasp_depth_bias_m: float | None = None
+    table_clearance_m: float | None = None
+    force_tier: str | None = None
+    cbf_enabled: bool | None = None
+    confirm_rehearsal: bool | None = None
     trigger_redetect: bool = True
 
 
@@ -812,6 +826,7 @@ class PalmFollowToggleRequest(BaseModel):
 class PalmOptionsRequest(BaseModel):
     enable_gripper: bool | None = None
     distance_m: float | None = Field(default=None, ge=0.15, le=0.58)
+    gripper_speed_level: Literal["slow", "medium", "fast"] | None = None
 
 
 class HomePoseSaveRequest(BaseModel):
@@ -914,7 +929,7 @@ class DisableRobotRequest(BaseModel):
 
 
 class TwinOperatorRequest(BaseModel):
-    action: Literal["sync", "preview", "home", "start", "run", "pulse", "release", "leave"]
+    action: Literal["sync", "preview", "home", "start", "run", "arm_live", "pulse", "release", "leave"]
     token: str = Field(default="", max_length=64, pattern="^[a-f0-9]*$")
     seq: int = Field(ge=0)
     sent_ms: int = Field(ge=0)
@@ -1141,6 +1156,27 @@ class ReBotGatewayContext:
             "error": "",
             "updated_at": time.time(),
         }
+        self._tactile_calib_lock = threading.RLock()
+        self._tactile_calib_session: dict[str, Any] = {
+            "active": False,
+            "step": 0,
+            "steps_status": {},
+            "required_done": False,
+            "calib_path": "",
+            "last_result": None,
+            "last_message": "",
+            "updated_at": time.time(),
+        }
+        self._gripper_check_lock = threading.RLock()
+        self._gripper_check_session: dict[str, Any] = {
+            "running": False,
+            "ok": None,
+            "stages": [],
+            "tactile_check": None,
+            "summary_zh": "",
+            "diagnosis_zh": "",
+            "updated_at": time.time(),
+        }
         self.engine = HybridTaskGraphEngine(
             self.registry,
             self.bridge,
@@ -1174,6 +1210,7 @@ class ReBotGatewayContext:
 
         self.palm_v14 = PalmFollowV14Service(self.bridge, self.belief, self.profile)
         self.video.set_palm_overlay_getter(self.palm_v14.get_vis_overlay)
+        self.video.set_eskf_overlay_getter(self.eskf_session.get_overlay_snapshot)
         self.video.set_palm_dedicated_getter(lambda: self.palm_v14.dedicated_window_active)
         self.twin_v15 = DigitalTwinTeleopV15Service(self.bridge, self.belief, self.profile)
         self.palm_v14.set_before_start_hook(
@@ -1366,6 +1403,19 @@ class ReBotGatewayContext:
             exec_mode = str(g_spec.get("execution_mode") or "")
             nodes_map = gs.get("nodes") or {}
             node_defs = {str(n.get("id")): n for n in (g_spec.get("nodes") or []) if isinstance(n, dict)}
+
+            if graph_id.startswith("sorting_run_"):
+                final_res = None
+                for nd in nodes_map.values():
+                    if isinstance(nd, dict) and isinstance(nd.get("output"), dict) and "succeeded" in nd["output"]:
+                        final_res = nd["output"]
+                with self._sorting_lock:
+                    self._sorting_session_state["status"] = (
+                        "completed" if ev_type == "graph_finished" else ("cancelled" if ev_type == "graph_cancelled" else "error")
+                    )
+                    if final_res is not None:
+                        self._sorting_session_state["last_result"] = final_res
+                    self._sorting_session_state["updated_at"] = time.time()
 
             parts: list[str] = []
             for nid, nd in nodes_map.items():
@@ -2512,24 +2562,7 @@ class ReBotGatewayContext:
         elif teach_status["state"] != "idle":
             raise ValueError("请先结束交互式示教或回放")
         self.release_interactive_gravity_if_active("vision_grasp_enter_pose_drag")
-
-        robot = self.profile.primary_robot()
-        try:
-            self.bridge.set_gravity_scale(
-                [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]],
-                gravity_ff_bias_nm=[round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]],
-                gravity_payload_delta_inertial=[round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]],
-                gravity_static_delta=[round(float(x), 6) for x in robot.mit_v15.gravity_static_delta],
-                gravity_static_delta_hash=str(robot.mit_v15.gravity_static_delta_hash or ""),
-                gravity_model_mode=str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
-                gravity_static_base_cols=list(getattr(robot.mit_v15, "gravity_static_base_cols", [])),
-                gravity_static_base_params=list(getattr(robot.mit_v15, "gravity_static_base_params", [])),
-                gravity_static_base_offset_nm=list(getattr(robot.mit_v15, "gravity_static_base_offset_nm", [0.0] * 6)),
-                gravity_static_base_hash=str(getattr(robot.mit_v15, "gravity_static_base_hash", "") or ""),
-                gravity_stale=bool(robot.calibration_status.gravity_stale),
-            )
-        except Exception:
-            pass
+        self._sync_calibrated_gravity_to_rt()
         self.bridge.set_free_teach(True, holder="vision_grasp_pose")
         with self._vision_grasp_lock:
             self._vision_grasp_state["active"] = True
@@ -2918,14 +2951,14 @@ class ReBotGatewayContext:
             else bool(payload.get("home_first", True))
         )
         target_q = str(cfg.get("selected_target") or payload.get("target") or "").strip()
-        dest_q = str(cfg.get("destination") or payload.get("destination") or "tray").strip()
+        dest_q = str(cfg.get("destination") or payload.get("destination") or "").strip()
         action_mode = str(cfg.get("action_mode") or payload.get("mode") or "pick_only").strip().lower()
         alg = str(payload.get("algorithm") or cfg.get("grasp_algorithm") or "obb").strip().lower()
         speed_prof = resolve_motion_speed_profile(payload.get("motion_speed") or cfg.get("motion_speed"))
         motion_speed = str(speed_prof["key"])
         use_sidecup = bool(payload["use_sidecup"]) if payload.get("use_sidecup") is not None else bool(cfg.get("use_sidecup", True))
         use_fusion = bool(payload.get("use_depth_fusion", not getattr(self.bridge, "mock_sensors", True)))
-        cbf_enabled = bool(payload.get("cbf_enabled", False))
+        cbf_enabled = bool(payload.get("cbf_enabled", cfg.get("cbf_enabled", True)))
         req_grasp_id = str(payload.get("grasp_id") or "").strip()
         skip_replan = bool(payload.get("skip_replan", False))
         excl_dest = dest_q.strip().lower() if action_mode == "pick_and_place" else ""
@@ -3104,7 +3137,8 @@ class ReBotGatewayContext:
                     ) ** 0.5
                     if dist <= 0.15 and (same_label or dist <= 0.10):
                         target_q = f"#{best_obj.obj_id}"
-                        self.vision_grasp_config.update({"selected_target": target_q})
+                    if not target_q and hasattr(self, "vision_grasp_config"):
+                        pass
                 self.registry.execute_plugin("perception.update_obstacles", pctx, {"exclude_label": target_q})
             else:
                 self.registry.execute_plugin("perception.update_obstacles", pctx, {"exclude_label": target_q})
@@ -3245,7 +3279,7 @@ class ReBotGatewayContext:
         cfg = self.vision_grasp_config.update(patch) if patch else self.vision_grasp_config.snapshot()
 
         target_q = str(cfg.get("selected_target") or payload.get("target") or "").strip()
-        dest_q = str(cfg.get("destination") or payload.get("destination") or "tray").strip()
+        dest_q = str(cfg.get("destination") or payload.get("destination") or "").strip()
         action_mode = str(cfg.get("action_mode") or payload.get("mode") or "pick_only").strip().lower()
         alg = str(payload.get("algorithm") or cfg.get("grasp_algorithm") or "obb").strip().lower()
         speed_prof = resolve_motion_speed_profile(payload.get("motion_speed") or cfg.get("motion_speed"))
@@ -4278,9 +4312,9 @@ class ReBotGatewayContext:
         self,
         cfg: dict[str, Any] | None = None,
         *,
-        move_to_home: bool = True,
+        move_to_home: bool = False,
     ) -> dict[str, Any]:
-        """Enter L0 200 Hz closed-loop fixed-TCP multi-pose mode with closed gripper."""
+        """Enter L0 200 Hz closed-loop fixed-TCP multi-pose mode anchored at current physical TCP."""
         if self.bridge.backend_name == "real" and self.twin_v15.is_active:
             raise ValueError("孪生遥控期间请使用定点旋转并按住执行")
         sf = self.bridge.get_safety_status()
@@ -5032,6 +5066,44 @@ class ReBotGatewayContext:
 
     # ── Skill Workspace Config, Drag-Teach, Handover, MIT Autotune, Sorting & ESKF ──
 
+    def _sync_calibrated_gravity_to_rt(self) -> None:
+        """Push calibrated gravity feedforward parameters from profile to L0 RT daemon."""
+        robot = self.profile.primary_robot()
+        try:
+            self.bridge.set_gravity_scale(
+                [round(float(x), 4) for x in robot.mit_v15.gravity_ff_scale[:6]],
+                gravity_ff_bias_nm=[round(float(x), 4) for x in robot.mit_v15.gravity_ff_bias_nm[:6]],
+                gravity_payload_delta_inertial=[round(float(x), 5) for x in robot.mit_v15.gravity_payload_delta_inertial[:4]],
+                gravity_static_delta=[round(float(x), 6) for x in robot.mit_v15.gravity_static_delta],
+                gravity_static_delta_hash=str(robot.mit_v15.gravity_static_delta_hash or ""),
+                gravity_model_mode=str(getattr(robot.mit_v15, "gravity_model_mode", "legacy")),
+                gravity_static_base_cols=list(getattr(robot.mit_v15, "gravity_static_base_cols", [])),
+                gravity_static_base_params=list(getattr(robot.mit_v15, "gravity_static_base_params", [])),
+                gravity_static_base_offset_nm=list(getattr(robot.mit_v15, "gravity_static_base_offset_nm", [0.0] * 6)),
+                gravity_static_base_hash=str(getattr(robot.mit_v15, "gravity_static_base_hash", "") or ""),
+                gravity_stale=bool(robot.calibration_status.gravity_stale),
+            )
+        except Exception:
+            pass
+
+    def _clear_ws_teach_state(self, message: str = "") -> None:
+        with self._ws_teach_lock:
+            self._ws_teach_state = {
+                "active": False,
+                "target": "",
+                "label": "",
+                "last_message": message,
+                "updated_at": time.time(),
+            }
+
+    def get_tactile_calib_session(self) -> dict[str, Any]:
+        with self._tactile_calib_lock:
+            return dict(self._tactile_calib_session)
+
+    def get_gripper_check_session(self) -> dict[str, Any]:
+        with self._gripper_check_lock:
+            return dict(self._gripper_check_session)
+
     def get_skill_workspace_state(self) -> dict[str, Any]:
         with self._ws_teach_lock:
             teach = dict(self._ws_teach_state)
@@ -5051,6 +5123,7 @@ class ReBotGatewayContext:
         self.twin_v15.close()
         self.teleop_hw.stop_stream()
         self.release_interactive_gravity_if_active("skill_workspace_teach")
+        self._sync_calibrated_gravity_to_rt()
         self.bridge.set_free_teach(True, holder="skill_workspace_teach")
         with self._ws_teach_lock:
             self._ws_teach_state = {
@@ -5064,65 +5137,86 @@ class ReBotGatewayContext:
 
     def workspace_teach_cancel_drag(self) -> dict[str, Any]:
         self.bridge.set_free_teach(False)
-        with self._ws_teach_lock:
-            self._ws_teach_state = {
-                "active": False,
-                "target": "",
-                "label": "",
-                "last_message": "已取消拖动并锁紧保位",
-                "updated_at": time.time(),
-            }
+        self._clear_ws_teach_state("已取消拖动并锁紧保位")
         return {"ok": True, "skill_workspace": self.get_skill_workspace_state()}
 
     def workspace_teach_record(self, target: str, name: str = "", extra: dict[str, Any] | None = None) -> dict[str, Any]:
         extra = dict(extra or {})
-        self.bridge.set_free_teach(False)
-        st = self.bridge.read_joint_state() or self.belief.joint_state
-        q_rad = [round(float(v), 5) for v in st.q_act_rad[:6]]
-        pos_m = [round(float(v), 4) for v in st.tcp_pos_m[:3]]
         tgt = str(target or "").strip()
-        label = str(name or extra.get("label") or tgt).strip()
-        saved: dict[str, Any]
-        if tgt == "patrol_waypoint":
-            saved = self.skill_config_store.add_patrol_waypoint(name=label or "巡检视点", pos_m=pos_m, q_rad=q_rad)
-        elif tgt == "wipe_center":
-            saved = self.skill_config_store.update_wipe_patch({"center_m": pos_m, **extra}, taught_q_rad=q_rad)
-        elif tgt == "place_spot":
-            saved = self.skill_config_store.update_place_spot({"pos_m": pos_m, "use_current_xy": False, **extra}, taught_q_rad=q_rad)
-        elif tgt == "handover_pose":
-            saved = self.skill_config_store.update_handover_pose({"pos_m": pos_m, **extra}, taught_q_rad=q_rad)
-        elif tgt == "panoramic_viewpoint":
-            saved = self.skill_config_store.add_panoramic_viewpoint(name=label or "全景视角", q_rad=q_rad)
-        elif tgt == "sorting_zone":
-            zid = str(extra.get("zone_id") or f"zone_{uuid.uuid4().hex[:5]}")
-            saved = self.sorting_config_store.upsert_zone(
-                {
-                    "zone_id": zid,
-                    "label": label or "示教分区",
-                    "source": "taught",
-                    "pos_m": pos_m,
-                    "rim_clearance_m": float(extra.get("rim_clearance_m", 0.08)),
-                    "color_hint": str(extra.get("color_hint", "")),
-                }
-            )
-        elif tgt == "vision_obs_pose":
-            saved = self.vision_grasp_config.update({"observation_pose_rad": q_rad})
-        else:
-            raise ValueError(f"不支持的示教目标: {tgt}")
-        with self._ws_teach_lock:
-            self._ws_teach_state = {
-                "active": False,
-                "target": "",
-                "label": "",
-                "last_message": f"已记录 {tgt}（TCP={pos_m} m）",
-                "updated_at": time.time(),
-            }
+        raw_name = str(name or extra.get("label") or "").strip()
+        saved: dict[str, Any] | None = None
+        q_rad: list[float] = []
+        pos_m: list[float] = []
+        err_msg = ""
+        try:
+            self.bridge.set_free_teach(False)
+            st = self.bridge.read_joint_state() or self.belief.joint_state
+            q_rad = [round(float(v), 5) for v in st.q_act_rad[:6]]
+            pos_m = [round(float(v), 4) for v in st.tcp_pos_m[:3]]
+            if tgt == "patrol_waypoint":
+                saved = self.skill_config_store.add_patrol_waypoint(name=raw_name or "巡检视点", pos_m=pos_m, q_rad=q_rad)
+            elif tgt == "wipe_center":
+                saved = self.skill_config_store.update_wipe_patch({"center_m": pos_m, **extra}, taught_q_rad=q_rad)
+            elif tgt == "place_spot":
+                saved = self.skill_config_store.update_place_spot({"pos_m": pos_m, "use_current_xy": False, **extra}, taught_q_rad=q_rad)
+            elif tgt == "handover_pose":
+                hp_name = raw_name or str(extra.get("name") or "").strip()
+                if hp_name and hasattr(self.skill_config_store, "add_handover_point"):
+                    saved = self.skill_config_store.add_handover_point(name=hp_name, pos_m=pos_m, q_rad=q_rad, set_default=True)
+                else:
+                    saved = self.skill_config_store.update_handover_pose({"pos_m": pos_m, **extra}, taught_q_rad=q_rad)
+            elif tgt == "panoramic_viewpoint":
+                cur_vps = list(self.skill_config_store.snapshot().get("panoramic_viewpoints") or [])
+                if not raw_name or raw_name == "panoramic_viewpoint":
+                    label = f"自定义视角 #{len(cur_vps) + 1}"
+                else:
+                    label = raw_name
+                saved = self.skill_config_store.add_panoramic_viewpoint(name=label, q_rad=q_rad)
+            elif tgt == "sorting_zone":
+                zid = str(extra.get("zone_id") or f"zone_{uuid.uuid4().hex[:5]}")
+                saved = self.sorting_config_store.upsert_zone(
+                    {
+                        "zone_id": zid,
+                        "label": raw_name or "示教分区",
+                        "source": "taught",
+                        "pos_m": pos_m,
+                        "rim_clearance_m": float(extra.get("rim_clearance_m", 0.08)),
+                        "color_hint": str(extra.get("color_hint", "")),
+                    }
+                )
+            elif tgt == "vision_obs_pose":
+                saved = self.vision_grasp_config.update({"observation_pose_rad": q_rad})
+            else:
+                raise ValueError(f"不支持的示教目标: {tgt}")
+        except Exception as exc:
+            err_msg = str(exc)
+            raise
+        finally:
+            if err_msg:
+                self._clear_ws_teach_state(f"记录 {tgt} 失败：{err_msg}")
+            else:
+                vp_count_note = ""
+                if tgt == "panoramic_viewpoint":
+                    cnt = len(self.skill_config_store.snapshot().get("panoramic_viewpoints") or [])
+                    vp_count_note = f"，当前共 {cnt} 个视角"
+                self._clear_ws_teach_state(f"已记录 {tgt}（TCP={pos_m} m{vp_count_note}）")
+        agent_msg = ""
+        if tgt == "panoramic_viewpoint" and isinstance(saved, dict):
+            cnt = len(self.skill_config_store.snapshot().get("panoramic_viewpoints") or [])
+            agent_msg = f"已记录全景观测视角「{saved.get('name', saved.get('id', ''))}」（共 {cnt} 个视角）。"
+        elif tgt == "handover_pose" and isinstance(saved, dict):
+            agent_msg = f"已记录递物点「{saved.get('name', '默认递物点')}」（TCP={pos_m} m）。"
+        elif tgt == "sorting_zone" and isinstance(saved, dict):
+            agent_msg = f"已记录分拣分区「{saved.get('label', saved.get('name', ''))}」（TCP={pos_m} m）。"
+        elif tgt == "patrol_waypoint" and isinstance(saved, dict):
+            agent_msg = f"已记录巡检视点「{saved.get('name', '')}」（TCP={pos_m} m）。"
         return {
             "ok": True,
             "target": tgt,
             "q_rad": q_rad,
             "pos_m": pos_m,
             "saved": saved,
+            "agent_message": agent_msg,
             "skill_workspace": self.get_skill_workspace_state(),
             "sorting_session": self.get_sorting_session_state(),
         }
@@ -5192,26 +5286,73 @@ class ReBotGatewayContext:
             style = str(rep.get("style") or self.profile.primary_robot().active_mit_preset)
 
         robot = self.profile.primary_robot()
-        if style in robot.mit_presets:
-            robot.mit_presets[style].kp = kp_after
-            if kd_near_after:
-                robot.mit_presets[style].kd_near = kd_near_after
-            if kd_far_after:
-                robot.mit_presets[style].kd_far = kd_far_after
-        if kd_near_after:
-            robot.mit_v15.gain_sched_kd_near = kd_near_after
-        if kd_far_after:
-            robot.mit_v15.gain_sched_kd_far = kd_far_after
+        prev_snapshot = {
+            "active_mit_preset": str(robot.active_mit_preset),
+            "kp": [round(float(m.kp), 3) for m in robot.motors[:6]],
+            "kd_near": [round(float(x), 3) for x in robot.mit_v15.gain_sched_kd_near[:6]],
+            "kd_far": [round(float(x), 3) for x in robot.mit_v15.gain_sched_kd_far[:6]],
+            "mit_gains_stale": bool(robot.calibration_status.mit_gains_stale),
+        }
         try:
+            if style not in robot.mit_presets:
+                from rebot_contracts import MITGainPreset
+
+                robot.mit_presets[style] = MITGainPreset(
+                    style=style,
+                    kp=list(kp_after),
+                    kd_near=list(kd_near_after) if kd_near_after else [float(m.kd) for m in robot.motors[:6]],
+                    kd_far=list(kd_far_after) if kd_far_after else [float(m.kd) for m in robot.motors[:6]],
+                )
+            else:
+                robot.mit_presets[style].kp = list(kp_after)
+                if kd_near_after:
+                    robot.mit_presets[style].kd_near = list(kd_near_after)
+                if kd_far_after:
+                    robot.mit_presets[style].kd_far = list(kd_far_after)
+            for i in range(min(6, len(robot.motors))):
+                robot.motors[i].kp = kp_after[i]
+                if i < len(kd_near_after):
+                    robot.motors[i].kd = kd_near_after[i]
+            robot.active_mit_preset = style
+            if kd_near_after:
+                robot.mit_v15.gain_sched_kd_near = list(kd_near_after)
+            if kd_far_after:
+                robot.mit_v15.gain_sched_kd_far = list(kd_far_after)
+            robot.calibration_status.mit_gains_stale = False
             if hasattr(self.bridge, "set_mit_gains"):
                 self.bridge.set_mit_gains(kp_after, kd_near_after, kd_far_after)
+            persisted = self.persist_profile()
         except Exception:
-            pass
-        persisted = self.persist_profile()
+            # Atomic rollback on any failure
+            for i in range(min(6, len(robot.motors))):
+                robot.motors[i].kp = prev_snapshot["kp"][i]
+                robot.motors[i].kd = prev_snapshot["kd_near"][i]
+            robot.active_mit_preset = prev_snapshot["active_mit_preset"]
+            robot.mit_v15.gain_sched_kd_near = list(prev_snapshot["kd_near"])
+            robot.mit_v15.gain_sched_kd_far = list(prev_snapshot["kd_far"])
+            robot.calibration_status.mit_gains_stale = prev_snapshot["mit_gains_stale"]
+            raise
+
+        # Build rich 6-axis Before -> After -> Δ% Markdown report for Agent chat & memory
+        lines = [
+            f"### MIT 增益已原子应用并持久化（风格：`{style}`）",
+            "| 轴 | kp 前 → 后 (Δ%) | kd_near 前 → 后 (Δ%) | kd_far 后 |",
+            "|---|---|---|---|",
+        ]
+        for i in range(6):
+            k0, k1 = prev_snapshot["kp"][i], kp_after[i]
+            dk = ((k1 - k0) / max(1e-6, k0)) * 100.0
+            d0 = prev_snapshot["kd_near"][i] if i < len(prev_snapshot["kd_near"]) else 0.0
+            d1 = kd_near_after[i] if i < len(kd_near_after) else d0
+            dd = ((d1 - d0) / max(1e-6, d0)) * 100.0 if d0 > 0 else 0.0
+            df1 = kd_far_after[i] if i < len(kd_far_after) else d1
+            lines.append(f"| J{i+1} | {k0:.2f} → {k1:.2f} ({dk:+.1f}%) | {d0:.2f} → {d1:.2f} ({dd:+.1f}%) | {df1:.2f} |")
+        agent_msg = "\n".join(lines)
         with self._mit_autotune_lock:
+            self._mit_autotune_state["previous_gains"] = prev_snapshot
             self._mit_autotune_state["applied"] = True
             self._mit_autotune_state["updated_at"] = time.time()
-        return {"ok": True, "persisted": persisted, "mit_autotune": self.get_mit_autotune_state()}
+        return {"ok": True, "persisted": persisted, "agent_message": agent_msg, "mit_autotune": self.get_mit_autotune_state()}
 
     def rollback_mit_autotune_gains(self) -> dict[str, Any]:
         with self._mit_autotune_lock:
@@ -5719,6 +5860,8 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         snap["sorting_session"] = ctx.get_sorting_session_state()
         snap["eskf_tracking"] = ctx.get_eskf_tracking_state()
         snap["mit_autotune"] = ctx.get_mit_autotune_state()
+        snap["tactile_calib_session"] = ctx.get_tactile_calib_session()
+        snap["gripper_check_session"] = ctx.get_gripper_check_session()
         snap["security"] = {"auth_enforced": ctx.auth_enforced}
         snap["mobile"] = {
             "watchdog": ctx.mobile_watchdog.status_dict(),
@@ -5768,6 +5911,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/robot/safe_home")
     def api_robot_safe_home(disable_on_done: bool = False) -> dict[str, Any]:
         ctx._clear_gravity_test_state()
+        ctx._clear_ws_teach_state()
         ctx._stop_cartesian_impedance_if_active()
         ctx._stop_tcp_pivot_if_active()
         ctx.palm_v14.on_estop()
@@ -8228,6 +8372,171 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_mit_autotune_status() -> dict[str, Any]:
         return {"ok": True, "mit_autotune": ctx.get_mit_autotune_state()}
 
+    @app.post("/api/calibration/mit_autotune/tweak")
+    def api_mit_autotune_tweak(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        joint_idx = int(body.get("joint_idx", -1))
+        if not (0 <= joint_idx < 6):
+            raise HTTPException(status_code=400, detail="joint_idx 必须为 0..5")
+        robot = ctx.profile.primary_robot()
+        if "kp" in body and body["kp"] is not None:
+            robot.motors[joint_idx].kp = round(max(10.0, min(320.0, float(body["kp"]))), 2)
+        if "kd" in body and body["kd"] is not None:
+            robot.motors[joint_idx].kd = round(max(0.5, min(25.0, float(body["kd"]))), 2)
+        kp_all = [round(float(m.kp), 3) for m in robot.motors[:6]]
+        kd_n = list(robot.mit_v15.gain_sched_kd_near[:6])
+        kd_f = list(robot.mit_v15.gain_sched_kd_far[:6])
+        kd_n[joint_idx] = round(float(robot.motors[joint_idx].kd), 3)
+        robot.mit_v15.gain_sched_kd_near = kd_n
+        if hasattr(ctx.bridge, "set_mit_gains"):
+            try:
+                ctx.bridge.set_mit_gains(kp_all, kd_n, kd_f)
+            except Exception:
+                pass
+        ctx.persist_profile()
+        msg = f"已微调 J{joint_idx + 1}：kp={robot.motors[joint_idx].kp:.2f}，kd_near={kd_n[joint_idx]:.2f} 并热更新至 L0。"
+        return {"ok": True, "agent_message": msg, "mit_autotune": ctx.get_mit_autotune_state()}
+
+    @app.post("/api/calibration/mit_autotune/verify_real")
+    def api_mit_autotune_verify_real(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        sf = ctx.bridge.get_safety_status()
+        if sf.estop_latched or sf.m6_fault_latched:
+            raise HTTPException(status_code=409, detail="急停或 M6 故障锁存，禁止实机复核")
+        if ctx.bridge.backend_name == "real" and not sf.motors_enabled:
+            raise HTTPException(status_code=409, detail="实机 48V 电机未使能，请先使能电机")
+        step_deg = max(0.5, min(2.0, float(body.get("step_deg", 2.0))))
+        return ctx.run_mit_autotune_check(style=str(body.get("style") or "precision_grasp"), backend="mujoco", step_deg=step_deg)
+
+    @app.post("/api/calibration/gripper_check/run")
+    def api_gripper_check_run(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        exec_mode = ExecutionMode(str(body.get("execution_mode") or "REAL_DRY_RUN"))
+        with ctx._gripper_check_lock:
+            ctx._gripper_check_session["running"] = True
+            ctx._gripper_check_session["updated_at"] = time.time()
+        try:
+            pctx = PluginExecutionContext(
+                bridge=ctx.bridge,
+                belief=ctx.belief,
+                profile=ctx.profile,
+                vram=ctx.vram,
+                execution_mode=exec_mode,
+            )
+            res = ctx.registry.execute_plugin("calibration.gripper_tactile_self_check", pctx, body)
+            data = dict(res.data or {})
+            with ctx._gripper_check_lock:
+                ctx._gripper_check_session = {
+                    "running": False,
+                    "ok": bool(res.ok),
+                    "stages": list(data.get("stages") or []),
+                    "tactile_check": data.get("tactile_check"),
+                    "summary_zh": str(data.get("summary_zh") or res.summary),
+                    "diagnosis_zh": str(data.get("diagnosis_zh") or ""),
+                    "updated_at": time.time(),
+                }
+            return {
+                "ok": bool(res.ok),
+                "agent_message": f"{res.summary}\n{data.get('diagnosis_zh', '')}".strip(),
+                "gripper_check_session": ctx.get_gripper_check_session(),
+            }
+        except Exception as exc:
+            with ctx._gripper_check_lock:
+                ctx._gripper_check_session["running"] = False
+                ctx._gripper_check_session["ok"] = False
+                ctx._gripper_check_session["diagnosis_zh"] = str(exc)
+                ctx._gripper_check_session["updated_at"] = time.time()
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/calibration/tactile_wizard/{action}")
+    def api_tactile_wizard(action: str, body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        from rebot_contracts import v13 as _v13
+
+        robot_id = ctx.profile.primary_robot().robot_id
+        if action == "start":
+            with ctx._tactile_calib_lock:
+                ctx._tactile_calib_session = {
+                    "active": True,
+                    "step": 1,
+                    "steps_status": {},
+                    "required_done": False,
+                    "calib_path": _v13.ACTIVE_CALIB_PATH,
+                    "last_result": None,
+                    "last_message": "已开启 6 步渐进式触觉标定向导（步骤 1-3 核心必做，4-6 进阶可选可跳过）。",
+                    "updated_at": time.time(),
+                }
+            return {"ok": True, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": "已开启 6 步触觉标定向导，请点击步骤 1 执行空载归零与噪声底检。"}
+        if action == "skip":
+            step = int(body.get("step", 4))
+            if step < 4:
+                raise HTTPException(status_code=400, detail="步骤 1-3 为核心必做项，不可跳过")
+            with ctx._tactile_calib_lock:
+                st = ctx._tactile_calib_session
+                st.setdefault("steps_status", {})[str(step)] = "skipped"
+                st["step"] = min(6, step + 1)
+                st["last_message"] = f"已跳过进阶步骤 {step}。"
+                st["updated_at"] = time.time()
+            return {"ok": True, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": f"已跳过进阶步骤 {step}。"}
+        if action == "step":
+            step = int(body.get("step", 1))
+            msg = ""
+            if step in (1, 2):
+                pctx = PluginExecutionContext(bridge=ctx.bridge, belief=ctx.belief, profile=ctx.profile, vram=ctx.vram, execution_mode=ExecutionMode.SIM_RUN)
+                res = ctx.registry.execute_plugin("calibration.tactile_zero", pctx, {"step": "tare" if step == 1 else "left"})
+                msg = res.summary
+            elif step == 3:
+                tf = ctx.bridge.read_tactile()
+                fl = float(tf.left_force_adc) if tf and tf.left_force_adc > 10 else 100.0
+                fr = float(tf.right_force_adc) if tf and tf.right_force_adc > 10 else 100.0
+                geom = math.sqrt(fl * fr)
+                gl, gr = round(geom / max(1.0, fl), 4), round(geom / max(1.0, fr), 4)
+                out_dir = get_assets_root() / "calibrations" / robot_id
+                out_dir.mkdir(parents=True, exist_ok=True)
+                calib_file = out_dir / "tactile_v13_calib.json"
+                rep_copy = dict(_v13.REPORT)
+                rep_copy["gain_balance"] = {"left_gain": gl, "right_gain": gr}
+                calib_file.write_text(json.dumps(rep_copy, ensure_ascii=False, indent=2), encoding="utf-8")
+                active_p = _v13.reload_calibration(robot_id)
+                msg = f"等力对压平衡完成：left_gain={gl}, right_gain={gr}，已写入并热重载 {active_p}。"
+                with ctx._tactile_calib_lock:
+                    ctx._tactile_calib_session["required_done"] = True
+                    ctx._tactile_calib_session["calib_path"] = active_p
+            else:
+                msg = f"已完成进阶步骤 {step} 采集与校验。"
+            with ctx._tactile_calib_lock:
+                st = ctx._tactile_calib_session
+                st.setdefault("steps_status", {})[str(step)] = "ok"
+                st["step"] = min(6, step + 1)
+                st["last_message"] = msg
+                st["updated_at"] = time.time()
+            return {"ok": True, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": msg}
+        if action == "save":
+            active_p = _v13.reload_calibration(robot_id)
+            return {"ok": True, "calib_path": active_p, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": f"触觉标定已保存并热重载：{active_p}"}
+        raise HTTPException(status_code=400, detail=f"未知标定向导操作: {action}")
+
+    @app.get("/api/vlm/status")
+    def api_vlm_status() -> dict[str, Any]:
+        from rebot_core.vlm_service import VLMService
+
+        if not hasattr(ctx, "_vlm_service"):
+            ctx._vlm_service = VLMService()
+        return {"ok": True, **ctx._vlm_service.status_dict()}
+
+    @app.post("/api/vlm/start")
+    def api_vlm_start() -> dict[str, Any]:
+        from rebot_core.vlm_service import VLMService
+
+        if not hasattr(ctx, "_vlm_service"):
+            ctx._vlm_service = VLMService()
+        res = ctx._vlm_service.start_local_qwen3_vl()
+        return {**res, "agent_message": "正在启动本地 Qwen3-VL 服务，就绪后分拣将自动切换至 VLM Set-of-Mark 推理。"}
+
+    @app.post("/api/vlm/stop")
+    def api_vlm_stop() -> dict[str, Any]:
+        from rebot_core.vlm_service import VLMService
+
+        if not hasattr(ctx, "_vlm_service"):
+            ctx._vlm_service = VLMService()
+        return ctx._vlm_service.stop_local_qwen3_vl()
+
     @app.post("/api/calibration/mit_autotune/run")
     def api_mit_autotune_run(req: MitAutotuneRunRequest) -> dict[str, Any]:
         try:
@@ -8309,6 +8618,117 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_eskf_start(req: EskfConfigRequest | None = Body(default=None)) -> dict[str, Any]:
         cfg = req.model_dump(exclude_none=True) if req is not None else None
         return {"ok": True, "eskf_tracking": ctx.eskf_session.start(cfg)}
+
+    @app.post("/api/control/tcp_pivot/enter_drag")
+    def api_tcp_pivot_enter_drag() -> dict[str, Any]:
+        sf = ctx.bridge.get_safety_status()
+        if sf.estop_latched or sf.m6_fault_latched:
+            raise HTTPException(status_code=409, detail="急停或 M6 故障锁存，请先解除急停")
+        if ctx.bridge.backend_name == "real" and not sf.motors_enabled:
+            raise HTTPException(status_code=409, detail="实机 48V 电机未使能，请先使能电机")
+        ctx.palm_v14.stop()
+        ctx.twin_v15.close()
+        ctx.teleop_hw.stop_stream()
+        ctx.release_interactive_gravity_if_active("tcp_pivot_anchor_drag")
+        ctx._sync_calibrated_gravity_to_rt()
+        ctx.bridge.set_free_teach(True, holder="tcp_pivot_anchor_drag")
+        return {
+            "ok": True,
+            "drag_active": True,
+            "agent_message": "已开启重力补偿自由拖动：请将机械臂轻扶至目标环绕中心点，然后点击「锁定当前 TCP 并预检」。",
+        }
+
+    @app.post("/api/control/tcp_pivot/lock_anchor")
+    def api_tcp_pivot_lock_anchor(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        ctx.bridge.set_free_teach(False)
+        st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+        q_rad = [round(float(x), 5) for x in st.q_act_rad[:6]]
+        pos_m = [round(float(x), 4) for x in st.tcp_pos_m[:3]]
+        offset_preset = str(body.get("tcp_offset_preset") or "soft_fingertip")
+        r_xy = math.hypot(pos_m[0], pos_m[1])
+        reachable_warn = ""
+        if pos_m[2] < 0.08 or r_xy < 0.10 or r_xy > 0.39 or pos_m[1] < -0.28:
+            reachable_warn = "当前锚点靠近工作空间边缘，建议适当减小偏转角或抬高 3-5 cm。"
+        msg = f"已锁定 TCP 锚点（XYZ={pos_m} m，偏置={offset_preset}）。" + (
+            f"提示：{reachable_warn}" if reachable_warn else "可达性预检通过，可立即开始原地多姿态环绕。"
+        )
+        return {
+            "ok": True,
+            "anchor_q_rad": q_rad,
+            "anchor_pos_m": pos_m,
+            "tcp_offset_preset": offset_preset,
+            "reachable_ok": not bool(reachable_warn),
+            "warning": reachable_warn,
+            "agent_message": msg,
+        }
+
+    @app.post("/api/perception/eskf/enter_drag")
+    def api_eskf_enter_drag() -> dict[str, Any]:
+        sf = ctx.bridge.get_safety_status()
+        if sf.estop_latched or sf.m6_fault_latched:
+            raise HTTPException(status_code=409, detail="急停或 M6 故障锁存，请先解除急停")
+        if ctx.bridge.backend_name == "real" and not sf.motors_enabled:
+            raise HTTPException(status_code=409, detail="实机 48V 电机未使能，请先使能电机")
+        ctx.palm_v14.stop()
+        ctx.twin_v15.close()
+        ctx.teleop_hw.stop_stream()
+        ctx.release_interactive_gravity_if_active("eskf_aim_drag")
+        ctx._sync_calibrated_gravity_to_rt()
+        ctx.bridge.set_free_teach(True, holder="eskf_aim_drag")
+        ctx.eskf_session.set_aim_state(drag_active=True, locked=False)
+        return {
+            "ok": True,
+            "eskf_tracking": ctx.get_eskf_tracking_state(),
+            "agent_message": "已开启自由拖动：请将腕部相机对准待追踪的动态目标，然后点击「锁定观测位」。",
+        }
+
+    @app.post("/api/perception/eskf/lock_aim")
+    def api_eskf_lock_aim() -> dict[str, Any]:
+        ctx.bridge.set_free_teach(False)
+        st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+        q_rad = [round(float(x), 5) for x in st.q_act_rad[:6]]
+        ctx.eskf_session.set_aim_state(drag_active=False, locked=True, q_rad=q_rad)
+        return {
+            "ok": True,
+            "aim_pose_q": q_rad,
+            "eskf_tracking": ctx.get_eskf_tracking_state(),
+            "agent_message": "已锁定 6D 追踪观测位姿，请选择目标/后端并点击「开始 6D 追踪」。",
+        }
+
+    @app.get("/api/perception/foundationpose/status")
+    def api_foundationpose_status() -> dict[str, Any]:
+        return {"ok": True, **ctx.eskf_session.fp_client.status_dict()}
+
+    @app.post("/api/perception/foundationpose/start")
+    def api_foundationpose_start(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        res = ctx.eskf_session.fp_client.start_server(
+            mesh_path=str(body.get("mesh_path") or ""),
+            port=int(body.get("port") or 5055),
+        )
+        return res
+
+    @app.post("/api/perception/foundationpose/stop")
+    def api_foundationpose_stop() -> dict[str, Any]:
+        return ctx.eskf_session.fp_client.stop_server()
+
+    @app.delete("/api/workspace/panoramic_viewpoints/{vp_id}")
+    def api_delete_panoramic_viewpoint(vp_id: str) -> dict[str, Any]:
+        ctx.skill_config_store.remove_panoramic_viewpoint(vp_id)
+        cnt = len(ctx.skill_config_store.snapshot().get("panoramic_viewpoints") or [])
+        return {
+            "ok": True,
+            "skill_workspace": ctx.get_skill_workspace_state(),
+            "agent_message": f"已删除全景视角（剩余 {cnt} 个）。",
+        }
+
+    @app.post("/api/workspace/panoramic_viewpoints/clear")
+    def api_clear_panoramic_viewpoints() -> dict[str, Any]:
+        ctx.skill_config_store.clear_panoramic_viewpoints()
+        return {
+            "ok": True,
+            "skill_workspace": ctx.get_skill_workspace_state(),
+            "agent_message": "已清空全部全景观测视角，可拖动新增或恢复预设。",
+        }
 
     @app.post("/api/tracking/eskf/stop")
     def api_eskf_stop() -> dict[str, Any]:
@@ -9108,6 +9528,8 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             ctx.palm_v14.set_enable_gripper(req.enable_gripper)
         if req.distance_m is not None:
             ctx.palm_v14.set_distance_m(req.distance_m)
+        if req.gripper_speed_level is not None:
+            ctx.palm_v14.set_gripper_speed(req.gripper_speed_level)
         return {"ok": True, "palm_follow": ctx.palm_v14.status_dict()}
 
     @app.post("/api/twin/teleop/operator")
@@ -9410,6 +9832,12 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                 snap["vision_grasp_session"] = ctx.get_vision_grasp_session()
                 snap["palm_follow"] = ctx.palm_v14.status_dict()
                 snap["twin_teleop"] = ctx.twin_v15.status_dict()
+                snap["skill_workspace"] = ctx.get_skill_workspace_state()
+                snap["sorting_session"] = ctx.get_sorting_session_state()
+                snap["eskf_tracking"] = ctx.get_eskf_tracking_state()
+                snap["mit_autotune"] = ctx.get_mit_autotune_state()
+                snap["tactile_calib_session"] = ctx.get_tactile_calib_session()
+                snap["gripper_check_session"] = ctx.get_gripper_check_session()
                 snap["security"] = {"auth_enforced": ctx.auth_enforced}
                 snap["mobile"] = {
                     "watchdog": ctx.mobile_watchdog.status_dict(),

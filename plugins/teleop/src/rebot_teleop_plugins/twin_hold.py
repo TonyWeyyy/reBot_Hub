@@ -182,7 +182,7 @@ class TwinHold:
             q = self.feedback(st)
             self.token = secrets.token_hex(24)
             if s._mode == "MONITOR":
-                s._mode = "JOINT"
+                s._mode = "IK_3D"
             s._q_des_rad = q.copy()
             s._gripper_des_deg = float(st.gripper_deg)
             pos, rot, _ = s._fk(q)
@@ -194,6 +194,35 @@ class TwinHold:
             self.anchor = q
             s._cmd_seq += 1
             return {"session": self.token}
+        if action == "arm_live":
+            if s._lease_id:
+                raise ValueError("控制权尚未释放")
+            if s._armed:
+                return {"armed": True, "live": True}
+            if s._mode == "MONITOR":
+                s._mode = "IK_3D"
+            self._load_checker()
+            # Auto-align target to current feedback pose so ARM live never jumps
+            s._q_des_rad = q.copy()
+            s._gripper_des_deg = float(st.gripper_deg)
+            pos, rot, _ = s._fk(q)
+            s._ik_target_xyz = pos.tolist()
+            s._R_ik_ref = rot.copy()
+            s._capture_pivot_anchor(q)
+            self.anchor = q.copy()
+            self.checked = True
+            self.live = True
+            self.run_to_target = False
+            self.sent = q.copy()
+            self.vel[:] = 0.
+            self._initial_sent_mono = 0.
+            self.grip = float(st.gripper_deg)
+            self.deadline = time.monotonic() + self.TIMEOUT
+            self.last_tick = time.monotonic()
+            s._armed = True
+            s._arm_reason = "LIVE"
+            s._last_error = ""
+            return {"armed": True, "live": True}
         if action in ("start", "run"):
             want_run = action == "run"
             if s._lease_id:
@@ -237,8 +266,8 @@ class TwinHold:
             raise ValueError("旋转目标超出范围")
         if "ik_target_xyz" in payload:
             x, y, z = payload["ik_target_xyz"]
-            if math.hypot(x,y) > .42 or not .05 <= z <= .62:
-                raise ValueError("IK 目标超出遥控范围")
+            if x < 0.08 or y < -0.30 or math.hypot(x, y) > .42 or not .05 <= z <= .62:
+                raise ValueError("IK 目标超出安全工作范围 (x≥0.08, y≥-0.30, r≤0.42, z∈[0.05,0.62])")
         snap = (
             s._mode,
             s._q_des_rad.copy(),
@@ -299,7 +328,17 @@ class TwinHold:
         step_vec = self.vel * dt
         # Clamp per-axis overshoot to target without sign reversal.
         target = np.where(np.abs(step_vec) >= np.abs(delta), s._q_des_rad, self.sent + step_vec)
-        self.check_path(q, target)
+        # v2.0 fix Bug #2: Do NOT run a 30-75 ms full MuJoCo collision sweep under _lock every 20 ms tick!
+        # Full path collision pre-check already ran during preview/start. Here we enforce fast RightWall & joint limits.
+        if self.checker is not None:
+            wall = getattr(self.checker, "wall", None)
+            if wall is not None and not wall.segment_safe(q, target):
+                raise ValueError("路径靠近右侧墙安全边界，已暂停")
+            dyn = getattr(self.checker, "dyn", None)
+            q_min = getattr(dyn, "q_min", None)
+            q_max = getattr(dyn, "q_max", None)
+            if q_min is not None and q_max is not None:
+                target = np.clip(target, np.minimum(q_min, q), np.maximum(q_max, q))
         self.grip += float(np.clip(s._gripper_des_deg - self.grip, -60 * dt, 60 * dt))
         closing = (
             s.profile.assembly.end_effector == "tactile_gripper_v13"
@@ -317,6 +356,10 @@ class TwinHold:
             lease = s.bridge.acquire_motion_lease("digital_twin_v15", ControlMode.TELEOP_STREAM,
                                                   auto_enable_in_sim=not self.real)
             s._lease_id = lease.lease_id
+            # v2.0 fix Bug #1: Invalidate cached SafetyStatus immediately after acquiring lease
+            # so Tick #2 never reads stale lease_id="" inside the 0.12s cache TTL!
+            self._last_sf = None
+            self._last_sf_mono = 0.0
         if time.monotonic() >= self.deadline:
             raise ValueError("WATCHDOG_TIMEOUT")
         s.bridge.send_rt_command(RTCommandPacket(

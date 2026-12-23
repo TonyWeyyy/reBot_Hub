@@ -556,6 +556,18 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                   {imgDims.w}×{imgDims.h}
                 </span>
                 <span className="rb-pill rb-pill-accent rb-mono">{objs.length} Objects</span>
+                <button
+                  type="button"
+                  className="rb-mini-btn"
+                  title="一键打开夹爪"
+                  onClick={() => {
+                    if (typeof window !== "undefined") {
+                      window.dispatchEvent(new CustomEvent("rebot:open-gripper"));
+                    }
+                  }}
+                >
+                  打开夹爪
+                </button>
                 {(snapshot?.eskf_tracking?.running || (snapshot?.eskf_tracking?.tracks?.length ?? 0) > 0) && (
                   <span className="rb-pill rb-pill-ok rb-mono">
                     ESKF {snapshot?.eskf_tracking?.tracks?.length ?? 0} 追踪

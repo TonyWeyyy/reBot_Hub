@@ -172,11 +172,11 @@ def test_gateway_eth_calibration_usb_camera_assign_and_v1_version(tmp_path: Path
         app = create_gateway_app(ctx)
         client = TestClient(app)
 
-        # 1. Version 1.0 exposed consistently
+        # 1. Version 2.0 exposed consistently
         h = client.get("/api/health").json()
-        assert h["version"] == "1.0"
+        assert h["version"] == "2.0"
         st = client.get("/api/state").json()
-        assert st["app_version"] == "1.0"
+        assert st["app_version"] == "2.0"
 
         # 2. Eye-to-Hand capture, solve (T_cam2base), and clear
         cap = client.post(

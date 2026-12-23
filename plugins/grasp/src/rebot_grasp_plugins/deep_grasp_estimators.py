@@ -674,8 +674,8 @@ def estimate_sidecup_grasps(
     min_grasp_z: float = 0.02,
     obstacle_clear_fn: Any = None,
     allow_synthetic_fallback: bool = False,
-    sensor_pad_offset_m: float = 0.0171,
-    radial_bias_m: float = -0.010,
+    sensor_pad_offset_m: float = 0.01156,
+    radial_bias_m: float = 0.0,
     diag_out: dict[str, Any] | None = None,
 ) -> list[GraspCandidate]:
     """Full point-cloud oblique side-body grasp planner for upright hollow cups (ported from cup_grasp_utils)."""
@@ -993,7 +993,7 @@ def estimate_graspnet_grasps(
             tcp_rot_cam,
             T_cam2base,
             pregrasp_offset_m=0.080,
-            insertion_depth_m=max(0.002, 0.020 - max(0.0, float(v13_pad_offset_m))),
+            insertion_depth_m=max(0.004, float(getattr(g, "depth", 0.020)) - max(0.0, float(v13_pad_offset_m))),
             retreat_dz_m=0.100,
             min_grasp_z=min_grasp_z,
         )
@@ -1274,7 +1274,7 @@ def estimate_anygrasp_grasps(
             tcp_rot_cam,
             T_cam2base,
             pregrasp_offset_m=0.080,
-            insertion_depth_m=max(0.002, 0.020 - max(0.0, float(v13_pad_offset_m))),
+            insertion_depth_m=max(0.004, float(getattr(g, "depth", 0.020)) - max(0.0, float(v13_pad_offset_m))),
             retreat_dz_m=0.100,
             min_grasp_z=min_grasp_z,
         )

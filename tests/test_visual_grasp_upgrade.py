@@ -101,7 +101,7 @@ def test_vision_grasp_config_store_persistence_and_crud(tmp_path: Path) -> None:
     assert snap0["grasp_algorithm"] == "obb"
     assert snap0["use_sidecup"] is True
     assert snap0["classes"] == DEFAULT_VISION_GRASP_CLASSES
-    assert len(snap0["classes"]) == 18
+    assert len(snap0["classes"]) == 22
 
     # Clamping & invalid algorithm rejection
     snap1 = store.update(

@@ -32,6 +32,11 @@ const SPEED_OPTIONS: Array<{ level: "low" | "medium" | "high" | "full"; label: s
   { level: "high", label: "高速" },
   { level: "full", label: "全速" },
 ];
+const GRIPPER_SPEED_OPTIONS: Array<{ level: "slow" | "medium" | "fast"; label: string; title: string }> = [
+  { level: "slow", label: "慢 90°/s", title: "慢速防抖 (90°/s)" },
+  { level: "medium", label: "中 180°/s", title: "默认均衡 (180°/s)" },
+  { level: "fast", label: "快 280°/s", title: "快速响应 (280°/s，受反馈超前<=22°保护)" },
+];
 
 export const PalmTrackingWindow: React.FC<PalmTrackingWindowProps> = ({
   client,
@@ -264,6 +269,25 @@ export const PalmTrackingWindow: React.FC<PalmTrackingWindowProps> = ({
             <SlidersHorizontal size={12} />
             捏合夹爪: {gripperOn ? "ON" : "OFF"}
           </button>
+
+          <div className="rb-seg" role="group" aria-label="夹爪开合速度档位">
+            {GRIPPER_SPEED_OPTIONS.map((opt) => (
+              <button
+                key={opt.level}
+                type="button"
+                title={opt.title}
+                className={(palm.gripper_speed_level || "medium") === opt.level ? "active" : ""}
+                onClick={() =>
+                  void runSafe("切换夹爪速度", async () => {
+                    const res = await client.setPalmOptions({ gripper_speed_level: opt.level });
+                    if (res?.palm_follow && onStateChange) onStateChange(res.palm_follow);
+                  })
+                }
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
 
           <label className="rb-palm-dist-ctrl rb-mono">
             <span>距离 {distanceDraft.toFixed(2)}m</span>

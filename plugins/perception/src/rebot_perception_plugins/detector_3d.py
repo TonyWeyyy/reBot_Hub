@@ -483,7 +483,7 @@ def panoramic_scan_and_fuse(
             prev = q_vp
         ctx.belief.set_shadow_trajectory(shadow_q, [])
         # Still run a single read-only scan + obstacle field build in dry-run so user sees 3D obstacles immediately
-        det = detect_scene_objects(ctx, {"cam_id": cam_id})
+        det = detect_scene_objects(ctx, {"cam_id": cam_id, "use_depth_fusion": True})
         obs = update_obstacle_field(ctx, {"exclude_label": ""})
         return PluginResult(
             ok=True,
@@ -506,31 +506,46 @@ def panoramic_scan_and_fuse(
 
     raw_groups: list[list[DetectedObject]] = []
     vp_reports: list[dict[str, Any]] = []
-    for idx, vp in enumerate(viewpoints, start=1):
-        if ctx.cancel_event.is_set():
-            return PluginResult(ok=False, summary="全景桌面扫描已被中止。", error="cancelled")
-        vp_name = str(vp.get("name") or f"视点{idx}")
-        ctx.log_fn("info", f"[全景扫描] 正在前往 {idx}/{len(viewpoints)}：{vp_name}")
-        mv = teleop_move_ready(
-            ctx,
-            {
-                "q_target_rad": list(vp["q_rad"]),
-                "max_speed_rad_s": float(params.get("max_speed_rad_s", 0.35)),
-                "settle_s": settle_s,
-            },
-        )
-        if not mv.ok:
-            return PluginResult(
-                ok=False,
-                summary=f"全景扫描前往「{vp_name}」失败：{mv.summary}",
-                error=mv.error or "viewpoint_move_failed",
-                data={"viewpoint_reports": vp_reports},
+    ww = getattr(ctx, "world_watcher", None)
+    ww_was_paused = False
+    if ww is not None and hasattr(ww, "pause"):
+        try:
+            ww.pause("panoramic_scan_fuse")
+            ww_was_paused = True
+        except Exception:
+            pass
+    try:
+        for idx, vp in enumerate(viewpoints, start=1):
+            if ctx.cancel_event.is_set():
+                return PluginResult(ok=False, summary="全景桌面扫描已被中止。", error="cancelled")
+            vp_name = str(vp.get("name") or f"视点{idx}")
+            ctx.log_fn("info", f"[全景扫描] 正在前往 {idx}/{len(viewpoints)}：{vp_name}")
+            mv = teleop_move_ready(
+                ctx,
+                {
+                    "q_target_rad": list(vp["q_rad"]),
+                    "max_speed_rad_s": float(params.get("max_speed_rad_s", 0.35)),
+                    "settle_s": settle_s,
+                },
             )
-        det = detect_scene_objects(ctx, {"cam_id": cam_id})
-        found = list(ctx.belief.detected_objects)
-        raw_groups.append(found)
-        vp_reports.append({"name": vp_name, "detected": len(found)})
-        ctx.log_fn("info", f"[全景扫描] {vp_name} 检出 {len(found)} 个物体")
+            if not mv.ok:
+                return PluginResult(
+                    ok=False,
+                    summary=f"全景扫描前往「{vp_name}」失败：{mv.summary}",
+                    error=mv.error or "viewpoint_move_failed",
+                    data={"viewpoint_reports": vp_reports},
+                )
+            det = detect_scene_objects(ctx, {"cam_id": cam_id, "use_depth_fusion": True})
+            found = list(ctx.belief.detected_objects)
+            raw_groups.append(found)
+            vp_reports.append({"name": vp_name, "detected": len(found)})
+            ctx.log_fn("info", f"[全景扫描] {vp_name} 检出 {len(found)} 个物体")
+    finally:
+        if ww_was_paused and ww is not None and hasattr(ww, "resume"):
+            try:
+                ww.resume()
+            except Exception:
+                pass
 
     fused = _fuse_multiview_objects(raw_groups, cluster_radius_m=float(params.get("cluster_radius_m", 0.065)))
     ctx.belief.update_detections(fused)

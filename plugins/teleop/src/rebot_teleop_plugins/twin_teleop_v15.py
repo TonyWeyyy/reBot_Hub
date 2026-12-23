@@ -189,8 +189,10 @@ class DigitalTwinTeleopV15Service:
         lock_orientation: bool = True,
         R_ref: np.ndarray | None = None,
     ) -> tuple[np.ndarray, float]:
-        """Solve workspace-clamped 3D Pinocchio DLS IK respecting q_min/q_max and r <= 0.42m, z >= 0.05m."""
+        """Solve workspace-clamped 3D Pinocchio DLS IK respecting q_min/q_max, x >= 0.08, y >= -0.30, r <= 0.42m, z >= 0.05m."""
         tgt = np.asarray(target_xyz, dtype=np.float64).reshape(3).copy()
+        tgt[0] = max(0.08, float(tgt[0]))
+        tgt[1] = max(-0.30, float(tgt[1]))
         r_xy = math.hypot(float(tgt[0]), float(tgt[1]))
         if r_xy > 0.42:
             scale = 0.42 / r_xy
@@ -310,11 +312,15 @@ class DigitalTwinTeleopV15Service:
     def operator_action(self, **req):
         with self._lock:
             tok = str(req.get("token") or "")
+            action = str(req.get("action") or "")
             was_holder = bool(self.operator.token and tok and secrets.compare_digest(self.operator.token, tok))
             try:
                 result = self.operator.request(**req)
                 return {"ok": True, **result}
             except Exception as exc:
+                # v2.0 fix: preview rejections are non-destructive (keep checked/anchor intact and emit preview_warning).
+                if action == "preview":
+                    return {"ok": False, "preview_warning": str(exc), "error": str(exc), "summary": str(exc)}
                 # A second browser cannot interrupt the holder by sending bogus tokens.
                 if was_holder:
                     self.operator.halt(str(exc))

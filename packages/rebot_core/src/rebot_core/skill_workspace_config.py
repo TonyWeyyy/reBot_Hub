@@ -109,6 +109,18 @@ class SkillWorkspaceConfigStore:
                 "wait_timeout_s": 15.0,
                 "has_taught_pose": False,
             },
+            "handover_points": [
+                {
+                    "id": "hp_default",
+                    "name": "默认递物点",
+                    "pos_m": [0.32, 0.0, 0.28],
+                    "q_rad": None,
+                    "q_deg": None,
+                    "source": "preset",
+                    "is_default": True,
+                }
+            ],
+            "default_handover_point_id": "hp_default",
             "panoramic_viewpoints": _build_default_panoramic_viewpoints(),
             "updated_at": time.time(),
         }
@@ -126,7 +138,7 @@ class SkillWorkspaceConfigStore:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     return
-                for key in ("patrol_waypoints", "patrol_collision_torque_nm", "wipe_patch", "place_spot", "handover_pose", "panoramic_viewpoints"):
+                for key in ("patrol_waypoints", "patrol_collision_torque_nm", "wipe_patch", "place_spot", "handover_pose", "handover_points", "default_handover_point_id", "panoramic_viewpoints"):
                     if key in raw and raw[key] is not None:
                         if isinstance(self._data.get(key), dict) and isinstance(raw[key], dict):
                             self._data[key].update(raw[key])
@@ -265,6 +277,104 @@ class SkillWorkspaceConfigStore:
             self._save_unlocked()
             return self.snapshot()
 
+    def list_handover_points(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(list(self._data.get("handover_points") or []))
+
+    def add_handover_point(
+        self,
+        *,
+        name: str,
+        pos_m: list[float],
+        q_rad: list[float] | None = None,
+        set_default: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            pts = list(self._data.get("handover_points") or [])
+            clean_name = (name or f"递物点{len(pts) + 1}").strip()[:24]
+            q_ok = _validate_q6(q_rad) if q_rad is not None else None
+            p_ok = _clamp_vec3(pos_m, [0.32, 0.0, 0.28])
+            entry = {
+                "id": f"hp_{uuid.uuid4().hex[:5]}",
+                "name": clean_name,
+                "pos_m": p_ok,
+                "q_rad": q_ok,
+                "q_deg": [round(math.degrees(v), 1) for v in q_ok] if q_ok is not None else None,
+                "source": "taught",
+                "is_default": bool(set_default),
+            }
+            if set_default:
+                for pt in pts:
+                    pt["is_default"] = False
+                self._data["default_handover_point_id"] = entry["id"]
+                self._data["handover_pose"]["pos_m"] = list(p_ok)
+                if q_ok is not None:
+                    self._data["handover_pose"]["q_rad"] = list(q_ok)
+                    self._data["handover_pose"]["q_deg"] = list(entry["q_deg"])
+                    self._data["handover_pose"]["has_taught_pose"] = True
+            # Replace existing with same name if present
+            pts = [pt for pt in pts if pt.get("name") != clean_name]
+            pts.append(entry)
+            self._data["handover_points"] = pts[-10:]
+            self._save_unlocked()
+            return copy.deepcopy(entry)
+
+    def remove_handover_point(self, hp_id: str) -> dict[str, Any]:
+        with self._lock:
+            pts = [pt for pt in (self._data.get("handover_points") or []) if pt.get("id") != hp_id]
+            self._data["handover_points"] = pts
+            if self._data.get("default_handover_point_id") == hp_id:
+                if pts:
+                    pts[0]["is_default"] = True
+                    self._data["default_handover_point_id"] = pts[0]["id"]
+                else:
+                    self._data["default_handover_point_id"] = ""
+            self._save_unlocked()
+            return self.snapshot()
+
+    def set_default_handover_point(self, hp_id_or_name: str) -> dict[str, Any] | None:
+        with self._lock:
+            key = str(hp_id_or_name or "").strip().lower()
+            target = None
+            for pt in (self._data.get("handover_points") or []):
+                if str(pt.get("id", "")).lower() == key or str(pt.get("name", "")).lower() == key:
+                    target = pt
+                    break
+            if target is None:
+                return None
+            for pt in (self._data.get("handover_points") or []):
+                pt["is_default"] = pt.get("id") == target.get("id")
+            self._data["default_handover_point_id"] = target["id"]
+            self._data["handover_pose"]["pos_m"] = list(target["pos_m"])
+            if target.get("q_rad") is not None:
+                self._data["handover_pose"]["q_rad"] = list(target["q_rad"])
+                self._data["handover_pose"]["q_deg"] = list(target.get("q_deg") or [])
+                self._data["handover_pose"]["has_taught_pose"] = True
+            self._save_unlocked()
+            return copy.deepcopy(target)
+
+    def resolve_handover_point(self, name_or_id: str = "") -> dict[str, Any]:
+        with self._lock:
+            pts = list(self._data.get("handover_points") or [])
+            key = str(name_or_id or "").strip().lower()
+            if key:
+                for pt in pts:
+                    if str(pt.get("id", "")).lower() == key or key in str(pt.get("name", "")).lower():
+                        return copy.deepcopy(pt)
+            def_id = self._data.get("default_handover_point_id")
+            for pt in pts:
+                if pt.get("id") == def_id or pt.get("is_default"):
+                    return copy.deepcopy(pt)
+            hp = self._data.get("handover_pose") or {}
+            return {
+                "id": "hp_default",
+                "name": "默认递物点",
+                "pos_m": list(hp.get("pos_m") or [0.32, 0.0, 0.28]),
+                "q_rad": copy.deepcopy(hp.get("q_rad")),
+                "q_deg": copy.deepcopy(hp.get("q_deg")),
+                "is_default": True,
+            }
+
     # ── Panoramic Viewpoints ──────────────────────────────────────────────
     def list_panoramic_viewpoints(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
         with self._lock:
@@ -277,26 +387,33 @@ class SkillWorkspaceConfigStore:
         with self._lock:
             q_ok = _validate_q6(q_rad)
             vps = list(self._data.get("panoramic_viewpoints") or [])
-            if len(vps) >= 5:
-                raise ValueError("全景扫描视点最多保存 5 个，请先删除不需要的视点")
-            vps.append(
-                {
-                    "id": f"vp_{uuid.uuid4().hex[:5]}",
-                    "name": (name or f"视角{len(vps) + 1}").strip()[:24],
-                    "q_rad": q_ok,
-                    "q_deg": [round(math.degrees(v), 1) for v in q_ok],
-                    "enabled": True,
-                    "source": "taught",
-                }
-            )
+            if len(vps) >= 8:
+                raise ValueError("全景扫描视点最多保存 8 个，请先删除不需要的视点")
+            entry = {
+                "id": f"vp_{uuid.uuid4().hex[:5]}",
+                "name": (name or f"自定义视角 #{len(vps) + 1}").strip()[:24],
+                "q_rad": q_ok,
+                "q_deg": [round(math.degrees(v), 1) for v in q_ok],
+                "enabled": True,
+                "source": "taught",
+            }
+            vps.append(entry)
+            self._data["panoramic_viewpoints"] = vps
+            self._save_unlocked()
+            return copy.deepcopy(entry)
+
+    def remove_panoramic_viewpoint(self, vp_id: str) -> dict[str, Any]:
+        with self._lock:
+            vps = [v for v in (self._data.get("panoramic_viewpoints") or []) if v.get("id") != vp_id and v.get("vp_id") != vp_id]
             self._data["panoramic_viewpoints"] = vps
             self._save_unlocked()
             return self.snapshot()
 
-    def remove_panoramic_viewpoint(self, vp_id: str) -> dict[str, Any]:
+    delete_panoramic_viewpoint = remove_panoramic_viewpoint
+
+    def clear_panoramic_viewpoints(self) -> dict[str, Any]:
         with self._lock:
-            vps = [v for v in (self._data.get("panoramic_viewpoints") or []) if v.get("id") != vp_id]
-            self._data["panoramic_viewpoints"] = vps
+            self._data["panoramic_viewpoints"] = []
             self._save_unlocked()
             return self.snapshot()
 

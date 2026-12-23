@@ -122,7 +122,11 @@ class ChainedPinocchioIK:
     def _dock_unfold_clear(self, a: np.ndarray, b: np.ndarray) -> bool:
         """Allow unfolding straight up from the mechanical folded dock when initial dock steps have
         only the sub-2 mm link2/link5 convex-hull graze and all subsequent steps are fully clear."""
-        if not (abs(float(a[1])) < 0.05 and abs(float(a[2])) < 0.05 and float(b[1]) > 0.06 and float(b[2]) > 0.06):
+        if not (abs(float(a[1])) < 0.05 and abs(float(a[2])) < 0.05):
+            return False
+        # v2.0 fix: allow micro-steps unfolding upward/outward from folded cradle zero (b >= a)
+        # as well as full unfolding moves to b[1], b[2] > 0.06, exempting only sub-2 mm link2/link5 graze.
+        if not ((float(b[1]) > 0.06 and float(b[2]) > 0.06) or (float(b[1]) >= float(a[1]) - 1e-4 and float(b[2]) >= float(a[2]) - 1e-4 and (float(b[1]) > float(a[1]) + 1e-5 or float(b[2]) > float(a[2]) + 1e-5))):
             return False
         n = max(1, int(np.ceil(np.max(np.abs(b - a)) / 0.02)))
         m, d = self._model, self._data
@@ -143,7 +147,9 @@ class ChainedPinocchioIK:
                             if pair != {"link2", "link5"} or float(contact.dist) < -0.002:
                                 return False
         if first_clear_idx is None:
-            return False
+            # Pure upward/outward micro-step still inside the cradle zone with only sub-2 mm link2/link5 graze.
+            self.last_collision = ""
+            return True
         if self.self_collision_free(pts[first_clear_idx], b):
             self.last_collision = ""
             return True

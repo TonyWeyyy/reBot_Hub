@@ -65,6 +65,11 @@ _SPEED_SCALES: dict[str, float] = {
     "high": 0.75,
     "full": 1.0,
 }
+_GRIPPER_SPEED_RATES: dict[str, float] = {
+    "slow": 90.0,
+    "medium": 180.0,
+    "fast": 280.0,
+}
 _WIN_NAME = "ReBot v14 Palm Follow [60FPS Native]"
 
 _stdout_lock = threading.Lock()
@@ -239,6 +244,7 @@ class _ShmWorkerBackend:
             q_des_rad=[float(x) for x in q_des[:6]],
             dq_des_rad_s=[float(x) for x in dq_des[:6]],
             gripper_deg=float(np.clip(gripper_deg, self.gripper_closed_deg, self.gripper_open_deg)),
+            gripper_max_rate_deg_s=float(getattr(self, "gripper_max_rate_deg_s", 180.0)),
             max_speed_rad_s=float(self.max_joint_speed_cap),
             tactile_guard_enabled=True,
             tactile_force_tier="L4_standard",
@@ -387,9 +393,13 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
     open_cv_window = bool(startup.get("open_cv_window", (not headless and not preview_shm_name)))
     enable_gripper = bool(startup.get("enable_gripper", True))
     distance_m = float(np.clip(float(startup.get("distance_m", 0.35)), 0.15, 0.58))
-    speed_level = str(startup.get("speed_level", "full"))
+    speed_level = str(startup.get("speed_level", "low"))
     if speed_level not in _SPEED_SCALES:
-        speed_level = "full"
+        speed_level = "low"
+    gripper_speed_level = str(startup.get("gripper_speed_level", "medium"))
+    if gripper_speed_level not in _GRIPPER_SPEED_RATES:
+        gripper_speed_level = "medium"
+    gripper_max_rate_deg_s = float(startup.get("gripper_max_rate_deg_s", _GRIPPER_SPEED_RATES[gripper_speed_level]))
 
     shared: dict[str, Any] = {
         "following": bool(startup.get("start_following", False)),
@@ -397,6 +407,8 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
         "distance_m": distance_m,
         "speed_level": speed_level,
         "speed_scale": _SPEED_SCALES[speed_level],
+        "gripper_speed_level": gripper_speed_level,
+        "gripper_max_rate_deg_s": gripper_max_rate_deg_s,
         "obs": Observation(seq=0, meas_time_s=0.0, host_time_s=0.0, visible=False, frozen=False, p_cam=None),
         "joint_speed": 0.0,
         "fsm_mode": FSMMode.IDLE,
@@ -487,6 +499,16 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
             elif cmd == "set_enable_gripper":
                 with state_lock:
                     shared["enable_gripper"] = bool(msg.get("enable_gripper", True))
+            elif cmd == "set_gripper_speed":
+                glvl = str(msg.get("level") or "")
+                rate = float(msg.get("rate_deg_s", _GRIPPER_SPEED_RATES.get(glvl, 180.0)))
+                rate = float(np.clip(rate, 30.0, 280.0))
+                with state_lock:
+                    if glvl in _GRIPPER_SPEED_RATES:
+                        shared["gripper_speed_level"] = glvl
+                    shared["gripper_max_rate_deg_s"] = rate
+                if backend is not None:
+                    backend.gripper_max_rate_deg_s = rate
             elif cmd == "set_distance_m":
                 val = float(np.clip(float(msg.get("distance_m", 0.35)), 0.15, 0.58))
                 with state_lock:
@@ -494,6 +516,11 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
                 if pipeline is not None:
                     try:
                         pipeline.cfg = replace(pipeline.cfg, pbvs=replace(pipeline.cfg.pbvs, distance=val))
+                    except Exception:
+                        pass
+                if "depth_guard" in locals() and depth_guard is not None:
+                    try:
+                        depth_guard.target_distance_m = val
                     except Exception:
                         pass
             elif cmd in ("stop", "estop"):
@@ -875,7 +902,12 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
             pinch_ratio_val: float | None = None
             if landmarks is not None:
                 pinch_ratio_val, pinch_px_val, pinch_p1, pinch_p2 = pinch_ratio_and_px(landmarks, color_bgr.shape)
+                with state_lock:
+                    gripper_mapper.max_rate_deg_s = float(shared.get("gripper_max_rate_deg_s", 180.0))
                 if cur_enable_gripper and cur_following and src == "det":
+                    was_frozen = bool(gripper_mapper.frozen_by_motion)
+                    if was_frozen and cur_js <= gripper_mapper.move_speed_threshold:
+                        gripper_mapper.seed(backend.get_gripper_deg())
                     g_deg = gripper_mapper.update(
                         pinch_px_val,
                         host_t,

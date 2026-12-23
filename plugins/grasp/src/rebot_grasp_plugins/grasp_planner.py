@@ -42,6 +42,13 @@ def _obstacle_clearance_score(
     return float(np.clip(min_clear / 0.15, 0.0, 1.0))
 
 
+# Authoritative V13.1 SEN0705 fingertip pad geometry (along +TCP_X from gripper_end)
+V13_PAD_MIN_X = 0.00006
+V13_PAD_CENTER_X = 0.01156
+V13_PAD_MAX_X = 0.02306
+V13_TIP_X = 0.02406
+
+
 def _select_target_object(
     ctx: PluginExecutionContext,
     target_query: str,
@@ -68,6 +75,13 @@ def plan_grasp_candidates(
     cfg_snap = cfg_store.snapshot() if cfg_store is not None and hasattr(cfg_store, "snapshot") else {}
 
     target_query = str(params.get("target", "")).strip()
+    is_mock_sensors = bool(getattr(ctx.bridge, "mock_sensors", True))
+    if not target_query and not is_mock_sensors and not bool(params.get("allow_auto_select", False)):
+        return PluginResult(
+            ok=False,
+            summary="请先手动输入或点选抓取目标标签（系统不会自动填选目标）",
+            error="target_required",
+        )
     exclude_dest = str(params.get("exclude_destination") or "").strip().lower()
     if not exclude_dest and cfg_snap.get("action_mode") == "pick_and_place":
         exclude_dest = str(cfg_snap.get("destination") or "").strip().lower()
@@ -105,7 +119,10 @@ def plan_grasp_candidates(
 
     ik = ChainedPinocchioIK(ctx.profile)
     shield_cfg = ctx.profile.primary_robot().safety_shield
-    min_grasp_z = max(0.015, float(shield_cfg.table_z_m) + float(shield_cfg.table_clearance_m))
+    table_clearance_m = float(params.get("table_clearance_m", cfg_snap.get("table_clearance_m", shield_cfg.table_clearance_m)))
+    min_grasp_z = max(0.012, float(shield_cfg.table_z_m) + table_clearance_m)
+    grasp_xyz_off = np.asarray(params.get("grasp_xyz_offset_m", cfg_snap.get("grasp_xyz_offset_m", [0.0, 0.0, 0.0])), dtype=np.float64).reshape(3)
+    grasp_depth_bias_m = float(params.get("grasp_depth_bias_m", cfg_snap.get("grasp_depth_bias_m", 0.0)))
 
     cam_id = str(params.get("cam_id", "wrist_rgbd"))
     use_fusion = bool(params.get("use_depth_fusion", False))
@@ -117,9 +134,10 @@ def plan_grasp_candidates(
     depth_m = frame[1] if frame is not None else None
     meta = frame[2] if frame is not None else ctx.belief.camera_metas.get(cam_id)
     seg_mask = ctx.belief.get_detection_mask(target_obj.obj_id)
-    is_mock_sensors = bool(getattr(ctx.bridge, "mock_sensors", True))
     from rebot_contracts import v13 as _v13
-    v13_pad_offset_m = 0.0171 if _v13.installed(ctx.profile) else 0.0
+    has_v13 = bool(_v13.installed(ctx.profile))
+    # Align object midpoint onto SEN0705 fingertip pad center (+11.56 mm from gripper_end)
+    v13_pad_offset_m = V13_PAD_CENTER_X if has_v13 else 0.0
 
     raw_candidates: list[GraspCandidate] = []
     sidecup_diag: dict[str, Any] = {}
@@ -134,6 +152,8 @@ def plan_grasp_candidates(
                 min_grasp_z=min_grasp_z,
                 obstacle_clear_fn=lambda p: _obstacle_clearance_score(p, ctx),
                 allow_synthetic_fallback=is_mock_sensors,
+                sensor_pad_offset_m=v13_pad_offset_m,
+                radial_bias_m=0.0,
                 diag_out=sidecup_diag,
             )
         )
@@ -195,6 +215,42 @@ def plan_grasp_candidates(
         alg_cands = []
 
     raw_candidates.extend(alg_cands)
+    # Apply user interactive XYZ compensation + depth bias + tip-aware table clearance
+    if float(np.linalg.norm(grasp_xyz_off)) > 1e-6 or abs(grasp_depth_bias_m) > 1e-6 or has_v13:
+        adjusted_cands: list[GraspCandidate] = []
+        table_floor_tip = float(shield_cfg.table_z_m) + table_clearance_m
+        for cand in raw_candidates:
+            w, x, y, z = cand.quat_wxyz
+            # TCP_X axis (first column of rotation matrix from quaternion)
+            tcp_x = np.array(
+                [
+                    1.0 - 2.0 * (y * y + z * z),
+                    2.0 * (x * y + z * w),
+                    2.0 * (x * z - y * w),
+                ],
+                dtype=np.float64,
+            )
+            delta = grasp_xyz_off + tcp_x * grasp_depth_bias_m
+            gp = np.asarray(cand.grasp_pos_m, dtype=np.float64) + delta
+            # Tip-aware clearance: p_tcp.z + V13_TIP_X * tcp_x.z >= table_z + table_clearance_m
+            tip_ext = V13_TIP_X if has_v13 else 0.0
+            tip_z = float(gp[2] + tip_ext * tcp_x[2])
+            if tip_z < table_floor_tip:
+                lift = table_floor_tip - tip_z
+                gp[2] += lift
+                delta[2] += lift
+            pp = np.asarray(cand.pregrasp_pos_m, dtype=np.float64) + delta
+            rp = np.asarray(cand.retreat_pos_m, dtype=np.float64) + delta
+            adjusted_cands.append(
+                cand.model_copy(
+                    update={
+                        "pregrasp_pos_m": tuple(round(float(v), 4) for v in pp),
+                        "grasp_pos_m": tuple(round(float(v), 4) for v in gp),
+                        "retreat_pos_m": tuple(round(float(v), 4) for v in rp),
+                    }
+                )
+            )
+        raw_candidates = adjusted_cands
     raw_count = len(raw_candidates)
     if not raw_candidates:
         if vis_out:

@@ -1772,7 +1772,7 @@ export class ReBotClient {
     return this.req("/api/palm_follow/speed", {method:"POST", body:JSON.stringify({level})});
   }
 
-  setPalmOptions(payload: { enable_gripper?: boolean; distance_m?: number }): Promise<{ ok: boolean; palm_follow: PalmFollowV14Status }> {
+  setPalmOptions(payload: { enable_gripper?: boolean; distance_m?: number; gripper_speed_level?: "slow" | "medium" | "fast" }): Promise<{ ok: boolean; palm_follow: PalmFollowV14Status }> {
     return this.req("/api/palm_follow/options", { method: "POST", body: JSON.stringify(payload) });
   }
 
@@ -1806,7 +1806,7 @@ export class ReBotClient {
     reject: (e: unknown) => void;
   } | null = null;
   private twinQueue: Array<{
-    action: "sync" | "preview" | "start" | "run" | "pulse" | "release" | "leave" | "home";
+    action: "sync" | "preview" | "start" | "run" | "arm_live" | "pulse" | "release" | "leave" | "home";
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0];
     live: boolean;
     resolve: (v: {ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}) => void;
@@ -1839,7 +1839,7 @@ export class ReBotClient {
   }
 
   private async _execTwinOperator(
-    action: "sync" | "preview" | "start" | "run" | "pulse" | "release" | "leave" | "home",
+    action: "sync" | "preview" | "start" | "run" | "arm_live" | "pulse" | "release" | "leave" | "home",
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0],
     live: boolean,
   ) {
@@ -1913,7 +1913,7 @@ export class ReBotClient {
     }
   }
 
-  twinOperator(action: "sync" | "preview" | "start" | "run" | "pulse" | "release" | "leave" | "home",
+  twinOperator(action: "sync" | "preview" | "start" | "run" | "arm_live" | "pulse" | "release" | "leave" | "home",
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0] = {}, live = false) {
     if (action === "pulse") {
       // Heartbeat bypasses preview queue so 60 ms MuJoCo path checks never starve the deadman timer.
@@ -1948,6 +1948,25 @@ export class ReBotClient {
       this.twinQueue.push({ action, payload, live, resolve, reject });
       void this._drainTwinQueue();
     });
+  }
+
+  apiPost<T = Record<string, unknown>>(path: string, body: Record<string, unknown> = {}): Promise<T> {
+    return this.req(path, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  apiDelete<T = Record<string, unknown>>(path: string): Promise<T> {
+    return this.req(path, { method: "DELETE" });
+  }
+
+  deletePanoramicViewpoint(vpId: string): Promise<{ ok: boolean; skill_workspace?: Record<string, unknown>; agent_message?: string }> {
+    return this.req(`/api/workspace/panoramic_viewpoints/${encodeURIComponent(vpId)}`, { method: "DELETE" });
+  }
+
+  clearPanoramicViewpoints(): Promise<{ ok: boolean; skill_workspace?: Record<string, unknown>; agent_message?: string }> {
+    return this.req("/api/workspace/panoramic_viewpoints/clear", { method: "POST", body: "{}" });
   }
 
   openTwinTeleopV15(payload?: {

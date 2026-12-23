@@ -80,6 +80,7 @@ class MultiStreamVideoRenderer:
         self._pc_yaw_deg: float = -35.0
         self._pc_pitch_deg: float = 28.0
         self._live_anygrasp: bool = True
+        self._eskf_overlay_getter: Callable[[str], dict[str, Any] | None] | None = None
         self._pc_renderer = PointCloudGraspRenderer(width=800, height=450)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -155,6 +156,88 @@ class MultiStreamVideoRenderer:
 
     def set_palm_overlay_getter(self, getter: Callable[[str], dict[str, Any] | None] | None) -> None:
         self._palm_overlay_getter = getter
+
+    def set_eskf_overlay_getter(self, getter: Callable[[str], dict[str, Any] | None] | None) -> None:
+        self._eskf_overlay_getter = getter
+
+    @staticmethod
+    def _draw_eskf_6d_overlay(bgr: np.ndarray, ov: dict[str, Any]) -> np.ndarray:
+        """Render 6D ESKF tracking overlay matching original 04_dynamic_6d_cbf_grasping hud.py."""
+        out = bgr.copy()
+        h, w = out.shape[:2]
+        _EDGES = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+
+        # 1. Obstacle 3D OBB wireframes (amber dashed-feel thin lines)
+        for ob in ov.get("obstacles_3d") or []:
+            pts = ob.get("corners_uv") or []
+            if len(pts) == 8:
+                for i, j in _EDGES:
+                    cv2.line(out, tuple(pts[i]), tuple(pts[j]), (0, 165, 255), 1, cv2.LINE_AA)
+
+        # 2. YOLOE 2D detection boxes + subtle translucent tint for locked target
+        for b in ov.get("boxes_2d") or []:
+            bb = b.get("bbox_xyxy") or []
+            if len(bb) != 4:
+                continue
+            x1, y1, x2, y2 = [int(round(float(v))) for v in bb]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w - 1, x2), min(h - 1, y2)
+            locked = bool(b.get("locked"))
+            col = (120, 230, 80) if locked else (180, 210, 180)
+            if locked and x2 > x1 and y2 > y1:
+                roi = out[y1:y2, x1:x2]
+                tint = np.full_like(roi, (70, 180, 50))
+                cv2.addWeighted(tint, 0.14, roi, 0.86, 0, roi)
+            cv2.rectangle(out, (x1, y1), (x2, y2), col, 2 if locked else 1, cv2.LINE_AA)
+            tag = f"#{b.get('track_id', '')} {b.get('label', '')} {float(b.get('speed_m_s', 0.0))*100:.1f}cm/s"
+            if b.get("coasting"):
+                tag += " [COAST]"
+            cv2.putText(out, tag, (x1, max(16, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
+
+        # 3. 3D cyan OBB wireframe
+        for obb in ov.get("obbs_3d") or []:
+            pts = obb.get("corners_uv") or []
+            if len(pts) == 8:
+                col = (255, 240, 40) if obb.get("locked") else (180, 180, 60)
+                th = 2 if obb.get("locked") else 1
+                for i, j in _EDGES:
+                    cv2.line(out, tuple(pts[i]), tuple(pts[j]), col, th, cv2.LINE_AA)
+
+        # 4. 5.5 cm RGB XYZ 6D axes (BGR order: X=Red, Y=Green, Z=Blue)
+        for ax in ov.get("axes_6d") or []:
+            o = tuple(ax["origin"])
+            cv2.line(out, o, tuple(ax["x"]), (0, 0, 255), 2, cv2.LINE_AA)
+            cv2.line(out, o, tuple(ax["y"]), (0, 255, 0), 2, cv2.LINE_AA)
+            cv2.line(out, o, tuple(ax["z"]), (255, 110, 0), 2, cv2.LINE_AA)
+            cv2.circle(out, o, 3, (255, 255, 255), -1, cv2.LINE_AA)
+
+        # 5. Magenta ESKF lead prediction arrow + crosshair
+        for arr in ov.get("lead_arrows") or []:
+            p0 = tuple(arr["start"])
+            p1 = tuple(arr["end"])
+            cv2.arrowedLine(out, p0, p1, (255, 0, 255), 2, cv2.LINE_AA, tipLength=0.25)
+            cv2.drawMarker(out, p1, (255, 0, 255), cv2.MARKER_CROSS, 12, 2, cv2.LINE_AA)
+
+        # 6. Bottom-right 224x126 Turbo depth PiP
+        pip = ov.get("depth_pip_bgr")
+        if pip is not None and isinstance(pip, np.ndarray) and pip.ndim == 3:
+            ph, pw = min(pip.shape[0], max(1, h - 16)), min(pip.shape[1], max(1, w - 16))
+            if ph > 20 and pw > 20:
+                pip_r = cv2.resize(pip, (pw, ph)) if (pip.shape[0] != ph or pip.shape[1] != pw) else pip
+                x0, y0 = w - pw - 10, h - ph - 10
+                out[y0:y0 + ph, x0:x0 + pw] = pip_r
+                cv2.rectangle(out, (x0, y0), (x0 + pw, y0 + ph), (220, 220, 220), 1)
+                cv2.putText(out, "DEPTH TURBO", (x0 + 6, y0 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # 7. Top 2-line translucent status HUD
+        band_h = min(46, h)
+        if band_h > 0:
+            band = out[:band_h, :]
+            dark = np.zeros_like(band)
+            cv2.addWeighted(dark, 0.56, band, 0.44, 0, band)
+            cv2.putText(out, str(ov.get("hud_line1") or "ESKF 6D"), (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (90, 245, 165), 1, cv2.LINE_AA)
+            cv2.putText(out, str(ov.get("hud_line2") or ""), (10, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 240, 245), 1, cv2.LINE_AA)
+        return out
 
     def set_palm_dedicated_getter(self, getter: Callable[[], bool] | None) -> None:
         self._palm_dedicated_getter = getter
@@ -401,16 +484,27 @@ class MultiStreamVideoRenderer:
             rgb, depth_m, meta = frm
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             ov = self._palm_overlay_getter(cam_id) if self._palm_overlay_getter is not None else None
+            eskf_ov = None
             if ov is not None:
                 bgr = self._draw_palm_mediapipe_overlay(bgr, ov)
             else:
-                bgr = self._apply_handeye_overlay(cam_id, rgb, depth_m, meta, bgr, force_overlay=force_handeye_overlay)
+                eskf_ov = self._eskf_overlay_getter(cam_id) if self._eskf_overlay_getter is not None else None
+                if eskf_ov is not None:
+                    bgr = self._draw_eskf_6d_overlay(bgr, eskf_ov)
+                else:
+                    bgr = self._apply_handeye_overlay(cam_id, rgb, depth_m, meta, bgr, force_overlay=force_handeye_overlay)
         else:
+            eskf_ov = None
             bgr = self._render_offline_banner(
                 f"CAMERA OFFLINE: {cam_id}",
                 "No live frames in SHM — check USB cable or camera assignment",
             )
-        active_overlay = self.is_palm_overlay_active(cam_id) or force_handeye_overlay or self.is_handeye_overlay_active(cam_id)
+        active_overlay = (
+            self.is_palm_overlay_active(cam_id)
+            or bool(eskf_ov)
+            or force_handeye_overlay
+            or self.is_handeye_overlay_active(cam_id)
+        )
         jpg = self._encode_jpeg(bgr, quality=86 if active_overlay else 92)
         valid_cams = {c.cam_id for c in getattr(getattr(self.bridge, "profile", None), "cameras", ())}
         if cam_id in valid_cams:
@@ -428,7 +522,11 @@ class MultiStreamVideoRenderer:
             if ov is not None:
                 bgr = self._draw_palm_mediapipe_overlay(bgr, ov)
             else:
-                bgr = self._apply_handeye_overlay("wrist_rgbd", rgb, depth_m, meta, bgr, force_overlay=False)
+                eskf_ov = self._eskf_overlay_getter("wrist_rgbd") if self._eskf_overlay_getter is not None else None
+                if eskf_ov is not None:
+                    bgr = self._draw_eskf_6d_overlay(bgr, eskf_ov)
+                else:
+                    bgr = self._apply_handeye_overlay("wrist_rgbd", rgb, depth_m, meta, bgr, force_overlay=False)
         else:
             bgr = self._render_offline_banner(
                 "CAMERA OFFLINE / NO SIGNAL",

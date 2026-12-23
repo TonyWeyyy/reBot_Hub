@@ -82,7 +82,9 @@ class RealB601RSBackend(ArmBackend):
         self._last_status_codes = [0] * 7
         self._trusted_positions = None
         self._trusted_time = 0.
+        self._trusted_times_by_id: dict[int, float] = {}
         self._jump_ids: set[int] = set()
+        self._j7_jump_count: int = 0
         self.can_ifindex: int | None = None
         self._last_complete_poll = 0.0
         self._poll_stop = threading.Event()
@@ -156,6 +158,7 @@ class RealB601RSBackend(ArmBackend):
         self._poll_generation += 1
         self._feedback_ids = ()
         self._last_complete_poll = 0.
+        self._trusted_times_by_id.clear()
         self._passive = self._snapshot(False, {})
 
     def _passive_loop(self, stop: threading.Event) -> None:
@@ -327,6 +330,7 @@ class RealB601RSBackend(ArmBackend):
                         raise RuntimeError("跳变后七轴位置复读不一致，已中止使能，请核实现场姿态")
                 self._trusted_positions = measured
                 self._trusted_time = time.monotonic()
+                self._trusted_times_by_id.clear()
                 self._jump_ids.clear()
                 self._watch = FeedbackWatch(self.cfg)
                 # 3. Enable motors sequentially with guaranteed rollback on partial failure
@@ -436,19 +440,49 @@ class RealB601RSBackend(ArmBackend):
             extra["incoherent_feedback"] = True
             valid = False
         anchor = self._trusted_positions
+        j7_id = ids[6] if len(ids) >= 7 else 7
+        arm_jumps: list[int] = []
+        j7_jumped = False
         if anchor is not None:
-            # The bound stops growing during dropout. A long gap is not permission
-            # to rebase on an arbitrary encoder value when communication resumes.
-            elapsed = min(.035, max(.005, now - self._trusted_time))
-            bound = .015 + elapsed * np.array([5., 4., 4., 6., 6., 5., 24.])
-            jumps = np.flatnonzero((np.abs(pos - anchor) > bound) | ~np.isfinite(pos))
-            self._jump_ids.update(ids[i] for i in jumps)
+            # Per-motor CAN frame interval prevents inter-axis age skew from tripping false speed jumps.
+            rates = np.array([5., 4., 4., 6., 6., 5., 24.])
+            bounds = np.zeros(len(ids), dtype=np.float64)
+            for i, mid in enumerate(ids):
+                sample_t_i = now - max(0.0, float(ages[mid])) if (mid in ages and np.isfinite(ages[mid])) else now
+                prev_t_i = self._trusted_times_by_id.get(mid, self._trusted_time)
+                dt_i = min(.035, max(.005, sample_t_i - prev_t_i))
+                bounds[i] = .015 + dt_i * rates[i]
+            jumps = np.flatnonzero((np.abs(pos - anchor) > bounds) | ~np.isfinite(pos))
+            for idx in jumps:
+                mid = ids[idx]
+                if idx == 6 or mid == j7_id:
+                    j7_jumped = True
+                else:
+                    arm_jumps.append(mid)
+            self._jump_ids.update(arm_jumps)
+        if j7_jumped:
+            # v2.0 safety: J7 gripper anomaly MUST be isolated locally (clamp J7 rate only),
+            # never escalating to full-arm ESTOP_LATCHED (kp=0 drop risk on J1-J6) and never freezing J7 forever.
+            self._j7_jump_count += 1
+            extra["gripper_jump_isolated"] = True
+            extra["gripper_jump_count"] = self._j7_jump_count
+            if anchor is not None:
+                raw_j7 = float(pos[6])
+                if np.isfinite(raw_j7) and np.isfinite(bounds[6]):
+                    clamped_j7 = float(anchor[6]) + math.copysign(float(bounds[6]), raw_j7 - float(anchor[6]))
+                else:
+                    clamped_j7 = float(anchor[6])
+                sample = replace(sample, gripper_deg=float(np.rad2deg(clamped_j7)), gripper_vel_rad_s=0.)
+                pos[6] = clamped_j7
         if self._jump_ids:
             extra["jump_ids"] = sorted(self._jump_ids)
             valid = False
         if valid:
             self._trusted_positions = pos
             self._trusted_time = now
+            for mid in ids:
+                if mid in ages and np.isfinite(ages[mid]):
+                    self._trusted_times_by_id[mid] = now - max(0.0, float(ages[mid]))
             return sample
         self._last_complete_poll = 0.
         extra["raw_positions_rad"] = [float(x) if np.isfinite(x) else None for x in pos]

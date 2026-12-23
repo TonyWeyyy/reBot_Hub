@@ -9,22 +9,61 @@ import time
 
 from .types import ForceTier
 
-_raw = Path(__file__).with_name("v13_20261218.json").read_bytes()
+_DEFAULT_REPORT_PATH = Path(__file__).with_name("v13_20261218.json")
+_raw = _DEFAULT_REPORT_PATH.read_bytes()
 DIGEST = hashlib.sha256(_raw).hexdigest()
 if DIGEST != "963648c61f963a5d7604a67efe5e28142abbf1f0db5e9878c316452418aa4d56":
-    raise ValueError("V13 标定报告校验失败")
+    raise ValueError("V13 默认标定报告校验失败")
 REPORT = json.loads(_raw)
 GAINS = tuple(REPORT["gain_balance"][f"{side}_gain"] for side in ("left", "right"))
 SERIALS = ("5CE5028172", "5CE5027223")
-LEVELS = {}
-for i, tier in enumerate(ForceTier):
-    row = REPORT["recommended_six_levels"][tier.value[3:]]
-    raw = (row["target_force"], row["max_peak_taxel"], row["max_hold_force"])
-    effective = tuple(min(x, cap) for x, cap in zip(raw, (8000., 1300., 12800.)))
-    LEVELS[tier.value] = dict(raw=raw, effective=effective, limited=raw != effective,
-                              touch=(55,75,100,150,180,220)[i],
-                              kp=(.60,.70,.85,1.,1.,1.)[i],
-                              torque=(2.2,3.,4.2,5.5,6.8,8.)[i])
+ACTIVE_CALIB_PATH = str(_DEFAULT_REPORT_PATH)
+LEVELS: dict = {}
+
+
+def _apply_report(report_dict: dict, source_path: str) -> None:
+    global REPORT, GAINS, SERIALS, ACTIVE_CALIB_PATH
+    REPORT = report_dict
+    gb = report_dict.get("gain_balance") or {}
+    GAINS = (float(gb.get("left_gain", 1.0)), float(gb.get("right_gain", 1.0)))
+    if isinstance(report_dict.get("serials"), (list, tuple)) and len(report_dict["serials"]) == 2:
+        SERIALS = (str(report_dict["serials"][0]), str(report_dict["serials"][1]))
+    rec = report_dict.get("recommended_six_levels") or {}
+    LEVELS.clear()
+    for i, tier in enumerate(ForceTier):
+        row = rec.get(tier.value[3:]) or {}
+        raw = (float(row.get("target_force", 600.0)), float(row.get("max_peak_taxel", 300.0)), float(row.get("max_hold_force", 1200.0)))
+        effective = tuple(min(x, cap) for x, cap in zip(raw, (8000., 1300., 12800.)))
+        LEVELS[tier.value] = dict(
+            raw=raw,
+            effective=effective,
+            limited=raw != effective,
+            touch=float(row.get("touch", (55, 75, 100, 150, 180, 220)[i])),
+            kp=float(row.get("kp", (.60, .70, .85, 1., 1., 1.)[i])),
+            torque=float(row.get("torque", (2.2, 3., 4.2, 5.5, 6.8, 8.)[i])),
+        )
+    ACTIVE_CALIB_PATH = str(source_path)
+
+
+def reload_calibration(robot_id: str = "b601_rs_primary") -> str:
+    """Dynamically load latest user tactile_v13_calib.json or fall back to bundled v13_20261218.json."""
+    try:
+        from .workspace import get_assets_root
+
+        custom_path = Path(get_assets_root()) / "calibrations" / str(robot_id) / "tactile_v13_calib.json"
+        if custom_path.is_file():
+            data = json.loads(custom_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "recommended_six_levels" in data:
+                _apply_report(data, str(custom_path))
+                return str(custom_path)
+    except Exception:
+        pass
+    _apply_report(json.loads(_raw), str(_DEFAULT_REPORT_PATH))
+    return str(_DEFAULT_REPORT_PATH)
+
+
+_apply_report(REPORT, str(_DEFAULT_REPORT_PATH))
+reload_calibration()
 
 
 def installed(profile):

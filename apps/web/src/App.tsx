@@ -892,6 +892,22 @@ export const App: React.FC = () => {
           snap.tcp_pivot?.active,
           snap.tcp_pivot?.telemetry?.state,
           snap.tcp_pivot?.telemetry?.stage_label,
+          (snap.skill_workspace?.config?.panoramic_viewpoints ?? []).length,
+          snap.skill_workspace?.teach_state?.active,
+          snap.skill_workspace?.handover_waiting,
+          snap.sorting_session?.status,
+          (snap.sorting_session?.config?.zones ?? []).length,
+          (snap.sorting_session?.plan as { plan_items?: unknown[]; items?: unknown[] } | null | undefined)?.plan_items?.length ??
+            snap.sorting_session?.plan?.items?.length ??
+            0,
+          snap.eskf_tracking?.running,
+          snap.eskf_tracking?.tracks?.length,
+          snap.mit_autotune?.running,
+          snap.mit_autotune?.applied,
+          snap.tactile_calib_session?.active,
+          snap.tactile_calib_session?.step,
+          snap.gripper_check_session?.running,
+          snap.gripper_check_session?.ok,
           (snap.cameras ?? [])
             .map((c) => `${c.cam_id}:${c.active ? 1 : 0}:${c.awaiting_selection ? 1 : 0}:${c.device ?? ""}`)
             .join("|"),
@@ -900,7 +916,20 @@ export const App: React.FC = () => {
         if (criticalKey !== lastCriticalKey || now - lastCommit >= 140) {
           lastCriticalKey = criticalKey;
           lastCommit = now;
-          setSnapshot(snap);
+          setSnapshot((prev) => {
+            if (!prev) return snap;
+            return {
+              ...snap,
+              skill_workspace: snap.skill_workspace !== undefined ? snap.skill_workspace : prev.skill_workspace,
+              sorting_session: snap.sorting_session !== undefined ? snap.sorting_session : prev.sorting_session,
+              eskf_tracking: snap.eskf_tracking !== undefined ? snap.eskf_tracking : prev.eskf_tracking,
+              mit_autotune: snap.mit_autotune !== undefined ? snap.mit_autotune : prev.mit_autotune,
+              tactile_calib_session:
+                snap.tactile_calib_session !== undefined ? snap.tactile_calib_session : prev.tactile_calib_session,
+              gripper_check_session:
+                snap.gripper_check_session !== undefined ? snap.gripper_check_session : prev.gripper_check_session,
+            };
+          });
         }
       },
       (ok) => {
@@ -913,6 +942,14 @@ export const App: React.FC = () => {
     );
     return unsub;
   }, [client, refreshMetadata]);
+
+  useEffect(() => {
+    const onOpenGrip = () => {
+      void runSafe("打开夹爪", () => client.apiPost("/api/robot/gripper", { action: "open" }));
+    };
+    window.addEventListener("rebot:open-gripper", onOpenGrip);
+    return () => window.removeEventListener("rebot:open-gripper", onOpenGrip);
+  }, [client, runSafe]);
 
   // Never allow SIM_RUN when connected to real 48V B601-RS hardware backend
   useEffect(() => {
@@ -1420,7 +1457,9 @@ export const App: React.FC = () => {
             p === "calibration.auto_gravity_friction" ||
             p === "calibration.gravity_comp_test" ||
             p === "calibration.auto_handeye" ||
-            p === "calibration.autotune_mit"
+            p === "calibration.autotune_mit" ||
+            p === "calibration.mit_gain_autotuner" ||
+            p === "calibration.gripper_tactile_self_check"
           );
         });
       if (!hasMotion) return true;
@@ -2538,6 +2577,108 @@ export const App: React.FC = () => {
         setCardStatus(card.card_id, { tone: "ok", text: "已恢复左/中/右全景观测视角预设", busy: false });
         return;
       }
+      if (action.startsWith("pano_delete_vp:")) {
+        const vpId = action.slice("pano_delete_vp:".length);
+        const r = await client.deletePanoramicViewpoint(vpId);
+        if (r.skill_workspace) setSnapshot((prev) => (prev ? { ...prev, skill_workspace: r.skill_workspace as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: "ok", text: r.agent_message || "已删除视角", busy: false });
+        return;
+      }
+      if (action === "pano_clear_all") {
+        const r = await client.clearPanoramicViewpoints();
+        if (r.skill_workspace) setSnapshot((prev) => (prev ? { ...prev, skill_workspace: r.skill_workspace as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: "info", text: r.agent_message || "已清空视角", busy: false });
+        return;
+      }
+      if (action === "open_gripper") {
+        await client.apiPost("/api/robot/gripper", { action: "open" });
+        setCardStatus(card.card_id, { tone: "ok", text: "已发送打开夹爪指令", busy: false });
+        return;
+      }
+      if (action === "tcp_pivot_enter_drag") {
+        const r = await client.apiPost<{ agent_message?: string }>("/api/control/tcp_pivot/enter_drag", {});
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: "info", text: r.agent_message || "已开启自由拖动", busy: false });
+        return;
+      }
+      if (action === "tcp_pivot_lock_anchor") {
+        const r = await client.apiPost<{ agent_message?: string }>("/api/control/tcp_pivot/lock_anchor", { tcp_offset_preset: "soft_fingertip" });
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: "ok", text: r.agent_message || "已锁定 TCP 锚点", busy: false });
+        return;
+      }
+      if (action === "tcp_pivot_start_here") {
+        await client.startTcpPivot({ preset: "standard", move_to_home: false });
+        setCardStatus(card.card_id, { tone: "ok", text: "已从当前锁定锚点启动原地 TCP 环绕", busy: false });
+        return;
+      }
+      if (action === "eskf_enter_drag") {
+        const r = await client.apiPost<{ eskf_tracking?: Record<string, unknown>; agent_message?: string }>("/api/perception/eskf/enter_drag", {});
+        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        return;
+      }
+      if (action === "eskf_lock_aim") {
+        const r = await client.apiPost<{ eskf_tracking?: Record<string, unknown>; agent_message?: string }>("/api/perception/eskf/lock_aim", {});
+        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        return;
+      }
+      if (action === "eskf_start") {
+        const r = await client.apiPost<{ eskf_tracking?: Record<string, unknown> }>("/api/tracking/eskf/start", {});
+        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
+        setCardStatus(card.card_id, { tone: "ok", text: "已启动 6D SE(3) ESKF 追踪", busy: false });
+        return;
+      }
+      if (action === "eskf_stop") {
+        const r = await client.apiPost<{ eskf_tracking?: Record<string, unknown> }>("/api/tracking/eskf/stop", {});
+        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
+        setCardStatus(card.card_id, { tone: "info", text: "已停止 6D ESKF 追踪", busy: false });
+        return;
+      }
+      if (action === "fp_start") {
+        const r = await client.apiPost<{ ok?: boolean; error?: string }>("/api/perception/foundationpose/start", {});
+        setCardStatus(card.card_id, { tone: r.ok ? "ok" : "warn", text: r.ok ? "FoundationPose :5055 已启动/就绪" : (r.error || "启动失败"), busy: false });
+        return;
+      }
+      if (action === "vlm_start_local") {
+        const r = await client.apiPost<{ ok?: boolean; agent_message?: string; error?: string }>("/api/vlm/start", {});
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: r.ok ? "info" : "warn", text: r.agent_message || r.error || "已触发 Qwen3-VL 启动", busy: false });
+        return;
+      }
+      if (action === "gripper_check_run") {
+        setCardStatus(card.card_id, { tone: "info", text: "正在执行夹爪行程与 SEN0705 触觉闭环自检…", busy: true });
+        const r = await client.apiPost<{ gripper_check_session?: Record<string, unknown>; agent_message?: string }>("/api/calibration/gripper_check/run", { execution_mode: executionMode });
+        if (r.gripper_check_session) setSnapshot((prev) => (prev ? { ...prev, gripper_check_session: r.gripper_check_session as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: "ok", text: r.agent_message || "自检完成", busy: false });
+        return;
+      }
+      if (action.startsWith("tactile_wiz_step:")) {
+        const step = Number(action.slice("tactile_wiz_step:".length));
+        const r = await client.apiPost<{ tactile_calib_session?: Record<string, unknown>; agent_message?: string }>("/api/calibration/tactile_wizard/step", { step });
+        if (r.tactile_calib_session) setSnapshot((prev) => (prev ? { ...prev, tactile_calib_session: r.tactile_calib_session as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: "ok", text: r.agent_message || `步骤 ${step} 完成`, busy: false });
+        return;
+      }
+      if (action.startsWith("tactile_wiz_skip:")) {
+        const step = Number(action.slice("tactile_wiz_skip:".length));
+        const r = await client.apiPost<{ tactile_calib_session?: Record<string, unknown>; agent_message?: string }>("/api/calibration/tactile_wizard/skip", { step });
+        if (r.tactile_calib_session) setSnapshot((prev) => (prev ? { ...prev, tactile_calib_session: r.tactile_calib_session as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        return;
+      }
+      if (action === "mit_autotune_verify_real") {
+        setCardStatus(card.card_id, { tone: "info", text: "正在运行 ±2° 安全复核…", busy: true });
+        const r = await client.apiPost<{ mit_autotune?: Record<string, unknown>; summary?: string }>("/api/calibration/mit_autotune/verify_real", {});
+        if (r.mit_autotune) setSnapshot((prev) => (prev ? { ...prev, mit_autotune: r.mit_autotune as never } : prev));
+        setCardStatus(card.card_id, { tone: "ok", text: r.summary || "±2° 复核完成", busy: false });
+        return;
+      }
       if (action === "mit_autotune_run_sim") {
         setCardStatus(card.card_id, { tone: "info", text: "正在运行中文体检与 MuJoCo 闭环仿真调参…", busy: true });
         const r = (await client.runMitAutotune({ backend: "mujoco" })) as { mit_autotune?: Record<string, unknown>; summary?: string };
@@ -2546,8 +2687,9 @@ export const App: React.FC = () => {
         return;
       }
       if (action === "mit_autotune_apply") {
-        const r = (await client.applyMitAutotune()) as { mit_autotune?: Record<string, unknown> };
+        const r = (await client.applyMitAutotune()) as { mit_autotune?: Record<string, unknown>; agent_message?: string };
         if (r.mit_autotune) setSnapshot((prev) => (prev ? { ...prev, mit_autotune: r.mit_autotune as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
         setCardStatus(card.card_id, { tone: "ok", text: "已确认应用并持久化 MIT kp/kd 增益", busy: false });
         return;
       }
@@ -3808,6 +3950,8 @@ export const App: React.FC = () => {
       sortingSession: snapshot.sorting_session as Record<string, unknown> | undefined,
       eskfTracking: snapshot.eskf_tracking as Record<string, unknown> | undefined,
       mitAutotune: snapshot.mit_autotune as Record<string, unknown> | undefined,
+      tactileCalibSession: snapshot.tactile_calib_session as Record<string, unknown> | undefined,
+      gripperCheckSession: snapshot.gripper_check_session as Record<string, unknown> | undefined,
       tauExtNormNm,
       rightWallVerified: snapshot.safety?.right_wall_verified,
       rightWallReason: snapshot.safety?.right_wall_reason,
@@ -4099,7 +4243,7 @@ export const App: React.FC = () => {
                 title="ReBot Hub Studio 软件版本"
               >
                 <span>Version</span>
-                <span>v{snapshot?.app_version || "1.0"}</span>
+                <span>v{snapshot?.app_version || "2.0"}</span>
               </div>
             </div>
           )}
@@ -4109,7 +4253,7 @@ export const App: React.FC = () => {
               style={{ marginTop: 8, paddingTop: 2, fontSize: 10, textAlign: "center", width: "100%" }}
               title="ReBot Hub Studio 软件版本"
             >
-              v{snapshot?.app_version || "1.0"}
+              v{snapshot?.app_version || "2.0"}
             </div>
           )}
         </nav>
@@ -5465,12 +5609,12 @@ export const App: React.FC = () => {
                                 if (!accepted) return;
                               }
                               void runSafe("启动 L0 200Hz TCP 定点环绕", () =>
-                                client.startTcpPivot({ preset: "standard", move_to_home: true })
+                                client.startTcpPivot({ preset: "standard", move_to_home: false })
                               );
                             }
                           }}
                         >
-                          {snapshot?.tcp_pivot?.active ? "退出 TCP 定点 (Esc)" : "回 HOME → TCP 定点环绕"}
+                          {snapshot?.tcp_pivot?.active ? "退出 TCP 定点 (Esc)" : "当前位 → TCP 定点环绕"}
                         </button>
                         {snapshot?.tcp_pivot?.active &&
                           snapshot.tcp_pivot.config?.pattern !== "manual" &&

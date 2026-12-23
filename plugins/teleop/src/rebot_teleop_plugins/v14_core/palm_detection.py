@@ -43,8 +43,8 @@ from .servo_timing import compute_roi_box, remap_roi_landmarks
 # ── 配置 ──────────────────────────────────────────────────
 PALM_LANDMARK_ID = 9        # MediaPipe 21 点中的 9 号点（中指根部 MCP），作为掌心代表点
 PINCH_TIP_IDS = (4, 8)      # 捏合手势：拇指尖(4)—食指尖(8)，用于夹爪开合控制
-MIN_DEPTH_M = 0.07          # 深度有效下限（米）：Gemini 305 理想近距下限 7cm
-MAX_DEPTH_M = 1.20          # 深度有效上限（米）：跟随工作场景用不到更远距离，兼防背景误入
+MIN_DEPTH_M = 0.15          # 深度有效下限（米）：Gemini 2 标称近距下限 15cm
+MAX_DEPTH_M = 1.50          # 深度有效上限（米）：Gemini 2 跟随工作场景有效上限
 DEPTH_PATCH = 3             # 深度采样初始半窗口（像素），对应 (2*3+1)=7x7 窗口
 
 MAX_LOST_FRAMES = 8         # 短时丢失保持上限（帧）：与原项目一致，超限后清空轨迹

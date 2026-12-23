@@ -1,5 +1,5 @@
 graph_id: "skill_safe_handover_to_human"
-version: "1.0"
+version: "2.0"
 robot_id: "b601_rs_primary"
 execution_mode: "REAL_DRY_RUN"
 global_safety:
@@ -7,12 +7,40 @@ global_safety:
   tactile_guard: true
   max_speed_rad_s: 0.35
 nodes:
+  - id: "detect"
+    kind: "action"
+    plugin: "perception.detect_scene"
+    params:
+      cam_id: "wrist_rgbd"
+      use_depth_fusion: true
+    next: "update_obstacles"
+  - id: "update_obstacles"
+    kind: "action"
+    plugin: "perception.update_obstacles"
+    params:
+      exclude_label: ""
+    next: "cbf_on"
   - id: "cbf_on"
     kind: "action"
     plugin: "force.cbf_filter_toggle"
     params:
       enabled: true
       margin_m: 0.045
+    next: "plan_grasp"
+  - id: "plan_grasp"
+    kind: "action"
+    plugin: "grasp.plan_candidates"
+    params:
+      target: ""
+      algorithm: "obb"
+      use_sidecup: true
+    next: "pick_tactile"
+  - id: "pick_tactile"
+    kind: "action"
+    plugin: "grasp.execute_pick"
+    params:
+      target: ""
+      force_tier: "auto"
     next: "handover"
   - id: "handover"
     kind: "action"

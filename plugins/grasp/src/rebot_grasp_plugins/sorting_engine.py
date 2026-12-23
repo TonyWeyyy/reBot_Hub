@@ -128,6 +128,19 @@ def sorting_plan_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
             rules = nl_rules + rules
 
     candidates = [o for o in objects if int(o.obj_id) not in container_ids]
+    # Zone-exclusion ROI: skip objects already resting inside any target zone (< 5.5 cm XY)
+    filtered_candidates: list[DetectedObject] = []
+    for o in candidates:
+        in_zone = False
+        for z in zones_map.values():
+            zp = z.get("pos_m")
+            if isinstance(zp, (list, tuple)) and len(zp) >= 2:
+                if math.hypot(float(o.position_base_m[0]) - float(zp[0]), float(o.position_base_m[1]) - float(zp[1])) < 0.055:
+                    in_zone = True
+                    break
+        if not in_zone:
+            filtered_candidates.append(o)
+    candidates = filtered_candidates
     # Collision-aware pick order: taller and outer/farther-right-clear items first
     candidates.sort(
         key=lambda o: (
@@ -136,17 +149,61 @@ def sorting_plan_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
         )
     )
 
+    # Optional VLM Set-of-Mark semantic & fragility classification (graceful rule fallback)
+    vlm_map: dict[int, dict[str, Any]] = {}
+    vlm_source = "rules"
+    if bool(params.get("use_vlm", True)) and candidates:
+        try:
+            from rebot_core.vlm_service import VLMService
+
+            vlm_res = VLMService().classify_sorting_som(
+                objects=[
+                    {"obj_id": int(o.obj_id), "label": o.label, "color_tag": o.color_tag, "fragility_hint": o.fragility_hint}
+                    for o in candidates
+                ],
+                zones=list(zones_map.values()),
+                instruction=nl_inst,
+            )
+            vlm_source = str(vlm_res.get("source") or "rule_fallback")
+            for a in vlm_res.get("assignments") or []:
+                if isinstance(a, dict) and a.get("obj_id") is not None:
+                    vlm_map[int(a["obj_id"])] = a
+        except Exception:
+            vlm_source = "rules"
+
+    zone_slot_counts: dict[str, int] = {}
     plan_items: list[dict[str, Any]] = []
     for idx, obj in enumerate(candidates, start=1):
-        zone, force_tier, use_comp, rule_reason = _pick_rule_for_object(
+        zone, _rule_tier, use_comp, rule_reason = _pick_rule_for_object(
             obj,
             rules,
             rule_mode,
             zones_map,
             compliant_fragile=bool(cfg.get("compliant_fragile_place", True)),
         )
+        vlm_a = vlm_map.get(int(obj.obj_id))
+        if vlm_a is not None:
+            vz_id = str(vlm_a.get("target_zone_id") or "")
+            if vz_id in zones_map:
+                zone = zones_map[vz_id]
+            if vlm_a.get("use_compliant_place") or vlm_a.get("fragile"):
+                use_comp = True
+            if vlm_a.get("reason"):
+                rule_reason = str(vlm_a["reason"])
         if zone is None:
             continue
+        zid = str(zone["zone_id"])
+        slot_idx = zone_slot_counts.get(zid, 0)
+        zone_slot_counts[zid] = slot_idx + 1
+        # Deterministic 2xN slot-grid packing so items never stack onto the exact same [px, py, pz]
+        col_i = slot_idx % 2
+        row_i = slot_idx // 2
+        base_pos = zone.get("pos_m") or [0.24, 0.14, 0.055]
+        slot_pos = [
+            round(float(base_pos[0]) + (row_i - 0.5) * 0.055 if slot_idx > 0 else float(base_pos[0]), 4),
+            round(float(base_pos[1]) + (col_i - 0.5) * 0.055 if slot_idx > 0 else float(base_pos[1]), 4),
+            round(float(base_pos[2]), 4),
+        ]
         plan_items.append(
             {
                 "item_idx": idx,
@@ -155,14 +212,16 @@ def sorting_plan_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
                 "color_tag": obj.color_tag,
                 "fragility_hint": obj.fragility_hint,
                 "position_base_m": [round(float(v), 4) for v in obj.position_base_m],
-                "target_zone_id": zone["zone_id"],
-                "target_zone_name": zone["name"],
-                "target_zone_kind": zone["kind"],
-                "target_pos_m": [round(float(v), 4) for v in (zone.get("pos_m") or [0.24, 0.14, 0.055])],
+                "target_zone_id": zid,
+                "target_zone_name": str(zone.get("name") or zone.get("label") or zid),
+                "target_zone_kind": str(zone.get("kind") or zone.get("source") or "taught"),
+                "target_pos_m": slot_pos,
+                "slot_idx": slot_idx,
                 "rim_clearance_m": float(zone.get("rim_clearance_m", 0.095)),
-                "force_tier": force_tier,
-                "use_compliant_place": use_comp,
+                "force_tier": "auto",  # Enable V13.1 real-time AUTO stiffness probe
+                "use_compliant_place": bool(use_comp),
                 "rule_reason": rule_reason,
+                "vlm_source": vlm_source,
                 "status": "pending",
             }
         )
@@ -171,10 +230,11 @@ def sorting_plan_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
         ok=True,
         summary=(
             f"分拣规划完成：识别 {len(objects)} 项（排除 {len(container_ids)} 个容器），"
-            f"已排布 {len(plan_items)} 件待分拣队列（规则={rule_mode}）。"
+            f"已排布 {len(plan_items)} 件待分拣队列（规则={rule_mode} · 语义引擎={vlm_source}）。"
         ),
         data={
             "rule_mode": rule_mode,
+            "vlm_source": vlm_source,
             "zones": list(zones_map.values()),
             "container_obj_ids": sorted(container_ids),
             "plan_items": plan_items,
@@ -263,17 +323,18 @@ def sorting_execute_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -
 
             update_obstacle_field(ctx, {"exclude_label": item["label"]})
             ctx.belief.update_grasps([])
+            target_ref = f"#{item['obj_id']}" if item.get("obj_id") is not None else item["label"]
             pick_res = execute_tactile_pick(
                 ctx,
                 {
-                    "target": item["label"],
-                    "force_tier": item.get("force_tier", "L4_standard"),
+                    "target": target_ref,
+                    "force_tier": item.get("force_tier", "auto"),
                     "return_to_observe": False,
                 },
             )
             if not pick_res.ok:
                 last_err = pick_res.summary or pick_res.error
-                if pick_res.error in ("estop_or_m6_latched", "safety_latched", "tactile_aborted", "cancelled"):
+                if pick_res.error in ("estop_or_m6_latched", "safety_latched", "cancelled"):
                     return PluginResult(
                         ok=False,
                         summary=f"分拣安全中止（{item['label']}）：{last_err}",
@@ -282,8 +343,11 @@ def sorting_execute_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -
                     )
                 ctx.log_fn("warn", f"[多物分拣] {item['label']} 第 {attempts} 次抓取未成功：{last_err}")
                 continue
+            # Dynamic soft->fragile reroute based on V13.1 real-time AUTO stiffness probe
+            probed_tier = str((pick_res.data or {}).get("force_tier") or "")
+            use_compliant_now = bool(item.get("use_compliant_place")) or probed_tier in ("L1_ultra_soft", "L2_soft", "L3_gentle")
 
-            if item.get("use_compliant_place"):
+            if use_compliant_now:
                 place_res = force_compliant_place(
                     ctx,
                     {

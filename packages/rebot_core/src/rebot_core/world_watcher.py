@@ -226,10 +226,8 @@ class WorldWatcher:
                             far_target_diag = f"目标 {matched_obj.label} 距离基座 {r_xy:.2f}m，超出机械臂工作半径 (0.58m)"
                         else:
                             primary_target = f"#{matched_obj.obj_id}"
-                if not primary_target and not far_target_diag and pool_default:
+                if not primary_target and not far_target_diag and chosen_target and pool_default:
                     primary_target = f"#{pool_default[0].obj_id}"
-                elif not primary_target and not far_target_diag and getattr(self.bridge, "mock_sensors", True):
-                    primary_target = f"#{objs[0].obj_id}" if objs else "blue_cup"
 
                 if primary_target:
                     if not force:

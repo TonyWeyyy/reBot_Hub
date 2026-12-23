@@ -208,7 +208,7 @@ class PinchGripperMapper:
     def __init__(self, *, closed_deg: float | None = None, open_deg: float | None = None) -> None:
         self.enabled = True
         self.hold_while_moving = True
-        self.move_speed_threshold = 0.45
+        self.move_speed_threshold = 0.25
         self.closed_ratio = 0.25
         self.open_ratio = 0.92
         self.closed_px = 20.0
@@ -219,26 +219,9 @@ class PinchGripperMapper:
         self._oe = OneEuroFilter(min_cutoff=3.0, beta=0.02, d_cutoff=1.5)
         self._last_deg: float | None = None
         self._last_ts: float | None = None
-        self.max_rate_deg_s = 360.0
+        self.max_rate_deg_s = 180.0
         self.frozen_by_motion = False
 
-        grasp_yaml = Path(
-            "/home/tony/wey/rebot_developer/rebot_CV_control/rebot_B601_rs_palm_follow_grasp/config/grasp.yaml"
-        )
-        if grasp_yaml.is_file():
-            try:
-                raw = yaml.safe_load(grasp_yaml.read_text(encoding="utf-8")) or {}
-                pinch = raw.get("pinch") or {}
-                grip = raw.get("gripper") or {}
-                self.closed_px = float(pinch.get("closed_px", self.closed_px))
-                self.open_px = float(pinch.get("open_px", self.open_px))
-                self.deadband_deg = float(pinch.get("deadband_deg", self.deadband_deg))
-                self.hold_while_moving = bool(grip.get("hold_while_moving", True))
-                self.move_speed_threshold = max(0.45, float(grip.get("move_speed_threshold", 0.45)))
-                self.closed_deg = float(grip.get("closed_deg", self.closed_deg))
-                self.open_deg = float(grip.get("open_deg", self.open_deg))
-            except Exception:
-                pass
         if closed_deg is not None and open_deg is not None and float(closed_deg) < float(open_deg):
             self.closed_deg = float(closed_deg)
             self.open_deg = float(open_deg)
@@ -261,6 +244,10 @@ class PinchGripperMapper:
         if self.hold_while_moving and arm_joint_speed > self.move_speed_threshold:
             self.frozen_by_motion = True
             return None
+        if self.frozen_by_motion:
+            # Reset OneEuro & timestamp on unfreeze so gripper never jumps across the frozen interval.
+            self._last_ts = None
+            self._oe.reset()
         self.frozen_by_motion = False
         if pinch_ratio is not None and math.isfinite(float(pinch_ratio)):
             span_r = max(0.05, self.open_ratio - self.closed_ratio)
@@ -512,6 +499,7 @@ class _HubV14RobotBackend:
                 q_des_rad=[float(x) for x in self._q_cmd],
                 dq_des_rad_s=dq_send,
                 gripper_deg=g_cmd,
+                gripper_max_rate_deg_s=float(getattr(self, "gripper_max_rate_deg_s", 180.0)),
                 max_speed_rad_s=self.max_joint_speed_cap,
                 tactile_guard_enabled=True,
                 tactile_force_tier="L4_standard",
@@ -642,8 +630,11 @@ class PalmFollowV14Service:
         self._visible = False
         self._frames_processed = 0
         self._servo_ticks = 0
-        self._speed_level = "full"
-        self._speed_scale = 1.0
+        self._speed_level = "low"
+        self._speed_scale = 0.25
+        self._gripper_speed_level = "medium"
+        self._gripper_max_rate_deg_s = 180.0
+        self._depth_guard: Any = None
         self._vision_fps = 0.0
         self._last_vision_sample = 0.
         self._servo_hz = 0.0
@@ -900,6 +891,8 @@ class PalmFollowV14Service:
             "enable_gripper": bool(enable_gripper),
             "start_following": bool(start_following),
             "speed_level": self._speed_level,
+            "gripper_speed_level": self._gripper_speed_level,
+            "gripper_max_rate_deg_s": float(self._gripper_max_rate_deg_s),
             "home_joints": [float(x) for x in backend.home_joints[:6]],
             "gripper_closed_deg": float(backend.gripper_closed_deg),
             "gripper_open_deg": float(backend.gripper_open_deg),
@@ -1463,6 +1456,23 @@ class PalmFollowV14Service:
         return {"ok": True, "summary": summary, "moved_home": moved_home, "state": self.status_dict()}
 
     SPEEDS = {"low": .25, "medium": .50, "high": .75, "full": 1.0}
+    GRIPPER_SPEEDS = {"slow": 90.0, "medium": 180.0, "fast": 280.0}
+
+    def set_gripper_speed(self, level: str) -> dict[str, Any]:
+        lvl = str(level or "").strip().lower()
+        if lvl not in self.GRIPPER_SPEEDS:
+            raise ValueError(f"未知夹爪速度档位: {level}（可选 slow/medium/fast）")
+        rate = float(self.GRIPPER_SPEEDS[lvl])
+        with self._lock:
+            self._gripper_speed_level = lvl
+            self._gripper_max_rate_deg_s = rate
+            is_dedicated = self._active and self._dedicated_window
+            be = self._backend
+        if be is not None:
+            be.gripper_max_rate_deg_s = rate
+        if is_dedicated:
+            self._send_worker_cmd({"cmd": "set_gripper_speed", "level": lvl, "rate_deg_s": rate})
+        return {"ok": True, "gripper_speed_level": lvl, "gripper_max_rate_deg_s": rate, "state": self.status_dict()}
 
     def set_speed(self, level):
         if level not in self.SPEEDS:
@@ -1489,9 +1499,15 @@ class PalmFollowV14Service:
             self._distance_m = clamped
             is_dedicated = self._active and self._dedicated_window
             pipe = self._pipeline
+            dg = self._depth_guard
         if pipe is not None:
             try:
                 pipe.cfg = replace(pipe.cfg, pbvs=replace(pipe.cfg.pbvs, distance=clamped))
+            except Exception:
+                pass
+        if dg is not None:
+            try:
+                dg.target_distance_m = clamped
             except Exception:
                 pass
         if is_dedicated:
@@ -1751,14 +1767,19 @@ class PalmFollowV14Service:
         )
         tracker = PalmTracker()
         depth_guard = DepthProtectionChain(cfg.depth, target_distance_m=cfg.pbvs.distance)
+        self._depth_guard = depth_guard
         ts_cal = CameraTimestampCalibrator(max_transport_s=cfg.camera.hw_max_transport_s)
         ee_cfg = self.profile.primary_robot().end_effector
         gripper_mapper = PinchGripperMapper(closed_deg=ee_cfg.closed_deg, open_deg=ee_cfg.open_deg)
+        gripper_mapper.max_rate_deg_s = float(self._gripper_max_rate_deg_s)
         if backend is not None:
+            backend.gripper_max_rate_deg_s = float(self._gripper_max_rate_deg_s)
             gripper_mapper.seed(backend.get_gripper_deg())
 
         seq = 0
         lost_streak = 0
+        last_valid_pcam: np.ndarray | None = None
+        reacq_confirm = 0
         last_cam_seq = -1
         prev_following = bool(self._following)
         vis_fps_t0 = time.monotonic()
@@ -1842,7 +1863,11 @@ class PalmFollowV14Service:
                 pinch_ratio_val = None
                 if landmarks is not None:
                     pinch_ratio_val, pinch_px_val, pinch_p1, pinch_p2 = pinch_ratio_and_px(landmarks, rgb.shape)
+                    gripper_mapper.max_rate_deg_s = float(self._gripper_max_rate_deg_s)
                     if self._enable_gripper and cur_following and backend is not None and src == "det":
+                        was_frozen = bool(gripper_mapper.frozen_by_motion)
+                        if was_frozen and self._joint_speed <= gripper_mapper.move_speed_threshold:
+                            gripper_mapper.seed(backend.get_gripper_deg())
                         g_deg = gripper_mapper.update(
                             pinch_px_val,
                             host_t,
@@ -1872,6 +1897,23 @@ class PalmFollowV14Service:
                             pixel_to_3d(float(track["u"]), float(track["v"]), d_res.z_m, meta.fx, meta.fy, meta.cx, meta.cy),
                             dtype=np.float64,
                         )
+                        if last_valid_pcam is not None and float(np.linalg.norm(p_cam - last_valid_pcam)) > 0.22 and lost_streak >= 3:
+                            reacq_confirm += 1
+                            if reacq_confirm < 3:
+                                obs_new = Observation(
+                                    seq=seq, meas_time_s=meas_t, host_time_s=host_t,
+                                    visible=False, frozen=False, p_cam=None,
+                                    processing_s=proc_s, hw_time_used=hw_used,
+                                )
+                                self._frozen = False
+                                d_res = None
+                            else:
+                                reacq_confirm = 0
+                                last_valid_pcam = p_cam.copy()
+                        else:
+                            reacq_confirm = 0
+                            last_valid_pcam = p_cam.copy()
+                    if d_res is not None and d_res.valid:
                         p_cam_vis = (float(p_cam[0]), float(p_cam[1]), float(p_cam[2]))
                         seq += 1
                         obs_new = Observation(
@@ -1886,7 +1928,7 @@ class PalmFollowV14Service:
                         )
                         self._target_depth_m = float(d_res.z_m)
                         self._frozen = bool(d_res.frozen)
-                    else:
+                    elif d_res is not None:
                         obs_new = Observation(
                             seq=seq,
                             meas_time_s=meas_t,
@@ -2251,6 +2293,8 @@ class PalmFollowV14Service:
                 "preview_fps": 0.0 if self._dedicated_window else (getattr(self.bridge, "palm_preview_fps", 0.) if time.monotonic() - getattr(self.bridge, "palm_preview_at", 0.) < 2 else 0.),
                 "speed_level": self._speed_level,
                 "speed_cap_rad_s": round(2.50 * self._speed_scale, 3),
+                "gripper_speed_level": self._gripper_speed_level,
+                "gripper_max_rate_deg_s": float(self._gripper_max_rate_deg_s),
                 "fsm_mode": self._fsm_mode.value,
                 "visible": self._visible,
                 "frozen": self._frozen,
