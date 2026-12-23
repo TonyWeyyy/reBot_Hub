@@ -16,3 +16,7 @@ risk_tier: L0_READONLY
 1. 可选填入目标关键词（留空则追踪全部桌面物体），调整滤波参数 `alpha / beta / lead_s`；
 2. 点击 **「启动追踪」**，右侧 **五联监控** 的 RGB 画面和 **3D 数字孪生**（勾选 `6D 追踪`）会实时画出速度箭头与预测落点；
 3. 无需时点击 **「停止追踪」** 立即释放后台线程。
+
+## v2.0 更新说明
+
+升级 12-DoF `SE3ESKF` 与双后端（FoundationPose `:5055` 托管服务 + YOLOE/Open3D PCA-ICP 回退），`/stream/rgb` 与 `/stream/cam/{cam_id}` 渲染完整 6D HUD（2D 框、3D OBB、5.5 cm RGB XYZ 轴、品红前瞻箭头、Turbo 深度 PiP），支持拖动对准。

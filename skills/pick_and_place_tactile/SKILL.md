@@ -15,3 +15,7 @@ risk_tier: L2_REAL_MOTION
 3. 调用 `grasp.plan_candidates` 优先为直立空心杯规划斜侧抱抓（SideCup），否则 OBB 几何规划并校验链式 IK；
 4. 调用 `grasp.execute_pick` 执行 L1–L6 触觉防捏爆抓取与 2 cm 微试抬；
 5. 调用 `grasp.execute_place` 执行容器杯口避让放置与垂直退回。
+
+## v2.0 更新说明
+
+修正 V13.1 SEN0705 指尖中心常量（`+11.56 mm`）与指尖感知桌面间隙；彻底禁止自动填写或持久化 `selected_target`；新增可折叠参数微调抽屉、Agent `update_visual_grasp_params` / `open_gripper` 工具与多处打开夹爪按钮。

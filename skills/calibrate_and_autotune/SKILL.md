@@ -18,3 +18,7 @@ risk_tier: L3_CONTACT_OR_CALIB
 1. 点击 **「运行体检与仿真调参」**（默认 `backend: mujoco`、`apply_immediately: false`，**绝不自动改实机**）；
 2. 检查中文体检清单中的异常项（红/黄提示）与 6 轴前后对比表；
 3. 确认指标改善后，再显式点击 **「确认应用至配置/实机」**；如手感不佳可随时点击 **「一键回滚」** 恢复旧增益。
+
+## v2.0 更新说明
+
+`set_mit_gains(..., update_nominal=True)` 同步 `_nominal_*` 防 Safe Home 覆盖；双向近远双构型验证；原子更新与完整回滚；支持单轴微调 `/tweak` 与 `±2°` 复核；Agent 输出 6 轴 Before→After→Δ% 报告；修复 Doctor `OK` 大小写。

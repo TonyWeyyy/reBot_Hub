@@ -12,3 +12,7 @@ risk_tier: L2_REAL_MOTION
 1. 调用 `teleop.gripper_set` 全开夹爪；
 2. 调用 `teleop.gripper_set` 轻度闭合验证行程；
 3. 调用 `teleop.gripper_set` 恢复全开待命。
+
+## v2.0 更新说明
+
+替换为 `calibration.gripper_tactile_self_check` 闭环自检（全开→半开→近闭合→复位全开），诊断误差/时延/峰值力矩/卡滞及 SEN0705 噪声/空程误触发，弹出 `GripperCheckCard`。

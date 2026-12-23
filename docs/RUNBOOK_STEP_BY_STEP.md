@@ -3,7 +3,7 @@
 [查看 340 mm 专项边界、V14 手掌追踪、V15 遥控与 V13.1 触觉验收手册](WORKCELL_SAFETY_V13.md)
 
 > **适用项目**：ReBot Hub (`/home/tony/wey/rebot_developer/rebot_hub`) — Seeed Studio reBot Arm B601-RS 具身智能统一平台  
-> **当前状态**：Phase 0 已全部完成并通过 21/21 自动化验证；本文档记录从 **Phase 0 实机验收** 到 **Phase 1 / 2 / 3 开发落地** 的全部可逐步执行清单。  
+> **当前状态**：**v2.0（2026-12-23）已完成 10 大功能全面修复与离线/仿真回归验证**；真机 48V 操作前请仍按本手册安全检查清单逐项确认。  
 > **配套参考文档**：
 > - 总体架构规范：`rebot_hub_master_spec.md`（已锁定 D01–D18 全部架构决策）
 > - Phase 0 实施与实测报告：`walkthrough.md`

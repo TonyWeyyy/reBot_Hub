@@ -11,3 +11,7 @@ risk_tier: L2_REAL_MOTION
 
 1. 调用 `perception.detect_scene` 刷新数字孪生工作空间物体与环境观测；
 2. 调用 `teleop.digital_twin_v15` 打开安全待命的双向 3D 数字孪生控制台（<=8° 对齐门禁、5–60°/s 限速与看门狗保护）。
+
+## v2.0 更新说明
+
+修复 `TwinHold` 获租约后 `_last_sf` 缓存致死 Bug #1 与 20 ms 持锁碰撞扫描 Bug #2；修复收纳零位微步擦边；升级双模式（预演执行 + `arm_live` 实时联动 + 顶部红条 `Space/Esc` + 姿态锁定 + 一键抬至工作位 + 打开夹爪）。

@@ -14,3 +14,7 @@ risk_tier: L2_REAL_MOTION
 2. 调用 `perception.update_obstacles` 发布非目标障碍球至 L0 100 Hz CBF-QP；
 3. 调用 `grasp.plan_candidates` 计算 6-DoF IK 抓姿；
 4. 执行 `grasp.execute_pick` 与 `grasp.execute_place` 完成闭环抓放。
+
+## v2.0 更新说明
+
+对齐 V13.1 指尖触觉区几何，禁止自动填写/持久化目标标签，支持参数微调工具与打开夹爪按钮。

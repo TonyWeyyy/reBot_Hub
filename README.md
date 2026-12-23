@@ -1,4 +1,6 @@
-# ReBot Hub — B601-RS 具身智能统一平台
+# ReBot Hub v2.0 — B601-RS 具身智能统一平台
+
+> **v2.0（2026-12-23）重点升级**：完成 10 大核心功能全面排查与重构——**手掌追踪 J7 安全隔离 + 3 档夹爪速度 + L0 无条件右墙屏障**、**数字孪生 V15 双模式（预演执行 + ARM 实时联动）**、**TCP 定点拖动引导锚点向导**、**12-DoF SE(3) ESKF + 完整 6D 相机 HUD 叠加 + FoundationPose :5055 托管客户端**、**全景桌面扫描修复（上限 8 视角/删清/深度融合）**、**人机柔顺递物完整闭环（多命名递物点 + CBF/触觉 + 松手前 `gripper_force_release`）**、**视触觉抓放 V13.1 指尖对中（`+11.56 mm`）+ 清零全部自动填目标 + 参数微调工具 + 全局打开夹爪**、**多物智能分拣（VLM Qwen3-VL SoM + 规则兜底 + 2×N 槽位网格 + `force_tier="auto"` 动态柔顺重路由）**、**MIT `kp/kd` 双向近远位验证与 `_nominal_*` 原子应用/6 轴报告**、**夹爪触觉闭环自检与渐进式 6 步触觉标定向导（热重载 `tactile_v13_calib.json`）**。
 
 面向 **Seeed Studio reBot Arm B601-RS**（6-DoF 无抱闸 RobStride MIT 力控机械臂 + 双指 4×8 DFRobot SEN0705 触觉阵列 + Orbbec Gemini 2 / Gemini 305 或 RealSense D435i / D405 腕部 RGB-D 相机）的独立、插件化全栈机器人平台。
 

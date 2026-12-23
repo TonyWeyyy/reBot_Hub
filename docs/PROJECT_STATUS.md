@@ -1,6 +1,19 @@
 # ReBot Hub 当前阶段状态与架构总览
 
-> 快照日期：2026-12-21 · 基于提交 `51d6787` 之后的阶段汇总（默认工作站装配模型：`6ef3290d0bf0`）
+> 快照日期：2026-12-23 · **v2.0 发布**（基于 Phase 6 基线 `e11228a`，默认工作站装配模型：`6ef3290d0bf0`）
+
+## 0. v2.0 十项全面修复与升级摘要
+
+1. **TCP 定点多姿态环绕 (`tcp_pivot_multi_pose`)**：新增拖动引导锚点→锁定预检→原地启动 3 步向导（`/api/control/tcp_pivot/{enter_drag,lock_anchor}`、`TcpPivotWizardCard`），默认 `soft_fingertip` 与 `move_to_home=false`。
+2. **动态目标 6D 位姿追踪 (`track_moving_target_6d`)**：新增 12-DoF `SE3ESKF`（`rebot_core/se3_eskf.py`）与 `FoundationPoseClient`（`:5055` 托管启停 + Mesh 扫描），在 `/stream/rgb` 与 `/stream/cam/{cam_id}` 恢复完整 6D HUD（2D 框、3D 青色 OBB、5.5 cm RGB XYZ 轴、品红前瞻箭头、障碍物框、224×126 Turbo 深度 PiP、双行 HUD），支持拖动对准流程。
+3. **桌面多物分类收纳 (`tabletop_bin_sorting`)**：修复 `SortingCard` 字段错配，补齐 `tray/plate/container/basket` 类别，新增 `VLMService`（本地 `Qwen3-VL` SoM + 规则兜底 + 一键启停），启用 `force_tier="auto"` 刚度探测动态重路由、`2×N` 槽位网格排布、ROI 区域排除与异步完成同步。
+4. **全景桌面扫描 (`scene_scan_and_obstacle_map`)**：补齐 `ws_telemetry` 6 大缺失状态切片防止 140 ms 覆写；统一 `id`/`vp_id`/`wp_id` 兼容；视角上限提升至 8，支持单个删除与清空全部；默认 `use_depth_fusion=True` 并暂停 `world_watcher`。
+5. **人机柔顺递物 (`safe_handover_to_human`)**：支持多命名递物点 `handover_points`；升级工作流为 检测→规划→V13.1 触觉抓取→`cbf_enabled=True` + `tactile_guard_enabled=True` 递送→三重触发释放（松爪前必调 `gripper_force_release()`）→安全退回。
+6. **视触觉闭环抓放 (`pick_and_place_tactile`)**：修正 V13.1 SEN0705 指尖常量（`V13_PAD_CENTER_X=0.01156`、`V13_TIP_X=0.02406`），移除 SideCup `-0.010` 短停，GraspNet/AnyGrasp 保留 `g.depth`，升级指尖感知桌面间隙；**彻底禁止持久化/自动填写 `selected_target`**；新增可折叠参数微调抽屉、Agent `update_visual_grasp_params` / `open_gripper` 工具及 5 处全局 `打开夹爪` 按钮。
+7. **手掌追踪 (`palm_vision_tracking`)**：J7 跳变本地限幅隔离绝不触发全臂急停；`kd7 >= 1.8`、反馈超前 `<= 22°`；`TELEOP_STREAM` & `VISUAL_SERVO` 无条件启用 L0 `RightWall` 屏障；默认臂速 `low`，新增 3 档夹爪速度（`slow 90 / medium 180 / fast 280 deg/s`，经 POSIX SHM `gripper_max_rate_deg_s` 透传）；Gemini 2 深度范围 `[0.15, 1.50]`；解冻重置 `OneEuro` + 3 帧空间重捕获门控。
+8. **MIT `kp`/`kd` 自动调参 (`calibrate_and_autotune`)**：`set_mit_gains(..., update_nominal=True)` 同步 `_nominal_*` 防 Safe Home 覆盖；双向 + `q_near`/`q_far` 双构型验证；原子更新与完整 `previous_gains` 回滚；`/tweak` 单轴微调与 `/verify_real` `±2°` 复核；Doctor `"OK"` 大小写修复；Agent 输出 6 轴 Before→After→Δ% Markdown 报告。
+9. **夹爪自检与触觉标定 (`gripper_cycle_check`, `auto_tactile_zero_calib`)**：解除 `v13.py` 硬编码支持动态 `reload_calibration()`；新增 `calibration.gripper_tactile_self_check` 插件与 `GripperCheckCard`；修复 `tactile_calib.py` 原始基线噪声计算与 `motors_enabled` 死锁；新增渐进式 6 步 `TactileCalibCard`（1–3 必做解锁热重载，4–6 可选可跳过）。
+10. **双向 3D 数字孪生控制 (`digital_twin_teleop_v15`)**：修复 `TwinHold` Tick #1 获租约后未清空 `_last_sf` 致命 Bug #1 与每 20 ms 持锁全量 MuJoCo 扫描 Bug #2；修复收纳零位展开微步擦边误判；升级双模式交互（默认预演确认执行 + `arm_live` 实时联动跟随 + 顶部红条 `Space/Esc` 解除 + `锁定末端姿态` + `一键抬至工作位` + `打开夹爪`）。
 
 本文档记录 ReBot Hub 当前阶段的系统架构、模块清单、近期里程碑变更、API / Agent 扩展及待完成的真机验收边界。分步操作见 [RUNBOOK_STEP_BY_STEP.md](RUNBOOK_STEP_BY_STEP.md)，专项说明见各对应文档。
 

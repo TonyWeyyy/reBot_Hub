@@ -14,3 +14,7 @@ risk_tier: L3_CONTACT_OR_CALIB
 2. 规划无碰撞侧抓/顶抓姿态；
 3. 以 `L1_ultra_fragile` 超轻触觉档位与 `0.25 rad/s` 低速微试抬防捏碎；
 4. 通过 `force.compliant_place` 触桌面瞬间卸力柔顺轻放，开爪退回准备位。
+
+## v2.0 更新说明
+
+对齐 V13.1 指尖触觉区几何，禁止自动填写/持久化目标标签，默认开启 CBF 避障与预演确认。

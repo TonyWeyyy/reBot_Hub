@@ -1,6 +1,11 @@
 # ReBot Agent 使用与开发指南
 
-> 适用范围：ReBot Hub 硬件装配升级与智能 Agent 重构阶段（默认本地模型：`qwen3:14b`）。
+> 适用范围：ReBot Hub **v2.0** 硬件装配升级与智能 Agent 重构阶段（默认本地模型：`qwen3:14b`）。
+
+> **v2.0 新增 Agent 交互能力**：
+> - 新增工具：`update_visual_grasp_params`（对话调整工作空间半径、抓/放 XYZ 补偿、下探偏置、桌面间隙、力度档位与 CBF 开关）、`open_gripper`（一键打开夹爪）。
+> - 新增向导卡片：`TcpPivotWizardCard`（TCP 拖动引导→锁定锚点→原地环绕）、`GripperCheckCard`（夹爪行程/力矩/SEN0705 自检）、`TactileCalibCard`（渐进式 6 步触觉标定向导，1–3 必做热重载、4–6 可跳过）、`ParameterTunerCard`。
+> - 卡片 REST 响应统一支持 `agent_message` 回执自动写入对话流；`MIT 自动调参` 应用后自动输出 6 轴 Before→After→Δ% Markdown 表格；视觉抓取**绝不自动填写或持久化目标标签**。
 
 ReBot Agent 是面向 B601-RS 工作站的统一工程智能体，支持**系统问答、只读诊断、机器人操作编排、授权联网研究、隔离代码开发**五类能力。默认全部走本地推理与离线知识检索，**云端推理、联网搜索和代码合入分别独立授权**。
 
