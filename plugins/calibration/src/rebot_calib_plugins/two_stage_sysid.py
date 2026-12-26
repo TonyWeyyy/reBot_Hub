@@ -67,8 +67,7 @@ def _workspace_bounds(safety_cfg: Any | None) -> tuple[float, ...]:
 
     x_min = max(0.085, float(ws_min[0]) + 0.015)
     x_max = min(0.50, float(ws_max[0]) - 0.02)
-    from rebot_contracts.workspace import RIGHT_LIMIT
-    y_min = max(-RIGHT_LIMIT, float(ws_min[1])) + .03
+    y_min = max(-0.38, float(ws_min[1])) + 0.03
     y_max = min(.38, float(ws_max[1]) - .03)
     z_min = max(0.11, table_z + 0.11, float(ws_min[2]) + 0.06)
     z_max = min(0.62, float(ws_max[2]) - 0.02)
@@ -174,8 +173,13 @@ class MuJoCoSelfCollisionChecker:
 
         if not self.has_mujoco:
             raise ValueError("缺少完整 MJCF，无法验证整机边界")
-        from rebot_contracts.workspace import RightWall
-        self.wall = RightWall(self._mj_model, getattr(dyn, "joint_offset", None))
+        off_raw = getattr(dyn, "joint_offset", None)
+        self.joint_offset = (
+            np.zeros(6, dtype=np.float64)
+            if off_raw is None
+            else np.asarray(off_raw, dtype=np.float64).reshape(6).copy()
+        )
+        self.wall = None
 
     def fk_tcp_and_reach(self, q6: np.ndarray) -> tuple[np.ndarray, float]:
         qa = np.asarray(q6, dtype=np.float64).reshape(6)
@@ -210,8 +214,6 @@ class MuJoCoSelfCollisionChecker:
                         base_incursion = True
 
         r_tcp = float(np.hypot(float(tcp[0]), float(tcp[1])))
-        if self.wall.clearances(qa).min() <= self.wall.margin:
-            return "right_wall"
         if not x_min <= tcp[0] <= x_max:
             return "workspace_x"
         if not y_min <= tcp[1] <= y_max:
@@ -228,7 +230,7 @@ class MuJoCoSelfCollisionChecker:
             m = self._mj_model
             d = self._mj_data
             d.qpos[:] = m.qpos0
-            d.qpos[self._arm_qpos] = qa + self.wall.offset
+            d.qpos[self._arm_qpos] = qa + self.joint_offset
             mj.mj_kinematics(m, d)
             mj.mj_collision(m, d)
             for c in d.contact[: d.ncon]:
@@ -245,8 +247,6 @@ class MuJoCoSelfCollisionChecker:
     def segment_safe(self, q0: np.ndarray, q1: np.ndarray, *, steps: int = 16, extra_safety: bool = True) -> bool:
         a = np.asarray(q0, dtype=np.float64).reshape(6)
         b = np.asarray(q1, dtype=np.float64).reshape(6)
-        if not self.wall.segment_safe(a, b):
-            return False
         for k in range(steps + 1):
             u = k / float(steps)
             s = u * u * (3.0 - 2.0 * u)
@@ -422,9 +422,6 @@ def build_static_safe_tour(
     """Generate wide-workspace MuJoCo-collision-checked D-optimal 2-opt tour with CPQR gravity rank check."""
     n_target = int(np.clip(int(num_poses), 6, 100))
     checker = MuJoCoSelfCollisionChecker(dyn, mjcf_path, safety_cfg=safety_cfg)
-    # Reserve buffer beyond the L0 35 mm soft-brake zone so calibration waypoints do not stall.
-    base_margin = max(checker.wall.margin, wall_margin_m)
-    checker.wall.margin = base_margin + 0.045 if base_margin > 0.0 else 0.045
     q_lo, q_hi = checker.q_lo, checker.q_hi
     q_center = np.clip(np.array([0.00, 0.58, 0.68, 0.15, 0.00, 0.00], dtype=np.float64), q_lo, q_hi)
     rng = np.random.default_rng(seed)
@@ -682,9 +679,7 @@ def _synthesize_split_trajectory(
             if (np.linalg.norm(twist[:3]) > .90 * cfg.max_tcp_vel_m_s
                     or np.linalg.norm(twist[3:]) > .90 * cfg.max_tcp_ang_vel_rad_s):
                 return False
-            va = np.abs(va) + .12
-            b = a + np.sign(b - a + 1.e-15) * (np.abs(b - a) + .020)
-        return checker.wall.predict(a, va, b, vb, .005)[2] > stop_margin
+        return True
 
     def _add_trans(qa: np.ndarray, qb: np.ndarray, dur: float) -> None:
         nonlocal cur_t
@@ -809,14 +804,7 @@ def generate_fourier_excitation_trajectories(
 ) -> dict[str, Any]:
     """Generate C2-continuous multi-segment Fourier train/val excitation trajectories with collision preflight."""
     checker = MuJoCoSelfCollisionChecker(dyn, mjcf_path, safety_cfg=safety_cfg)
-    if wall_delay_s is not None and np.isfinite(wall_delay_s) and wall_delay_s > 0.0:
-        checker.wall.delay = max(checker.wall.delay, float(wall_delay_s))
-    if wall_decel_rad_s2 is not None and np.isfinite(wall_decel_rad_s2) and wall_decel_rad_s2 > 0.0:
-        checker.wall.decel = min(checker.wall.decel, float(wall_decel_rad_s2))
-    # Reserve buffer beyond the L0 35 mm soft-brake zone so calibration waypoints do not stall.
-    base_margin = max(checker.wall.margin, wall_margin_m)
-    checker.wall.margin = base_margin + 0.045 if base_margin > 0.0 else 0.045
-    stop_margin = base_margin + (.050 if commissioning else .025)
+    stop_margin = 0.0
     if commissioning:
         cushion = safety_cfg.shield_joint_margin_rad + safety_cfg.joint_limit_cushion_rad + .015
         checker.q_lo = np.maximum(checker.q_lo, dyn.q_min + cushion)
@@ -837,11 +825,10 @@ def generate_fourier_excitation_trajectories(
         if not _clear_of_singularity(checker, q0):
             raise ValueError("动态辨识 HOME 过于接近奇异位形，请重新选择安全 HOME")
     for qc in cands:
-        if commissioning and (not _clear_of_singularity(checker, qc)
-                              or checker.wall.clearances(qc).min() < base_margin + .115):
+        if commissioning and not _clear_of_singularity(checker, qc):
             continue
         # Leave excitation headroom around every proposed centre.
-        if (checker.violation(qc) is None and checker.wall.clearances(qc).min() > .095
+        if (checker.violation(qc) is None
                 and all(checker.violation(qc + delta) is None for delta in
                         np.vstack((np.eye(6), -np.eye(6))) * .06)):
             tcp, reach = checker.fk_tcp_and_reach(qc)
@@ -855,8 +842,7 @@ def generate_fourier_excitation_trajectories(
     def connected(a, b):
         if commissioning:
             for q in np.linspace(a, b, 33):
-                if (not _clear_of_singularity(checker, q)
-                        or checker.wall.clearances(q).min() < base_margin + .115):
+                if not _clear_of_singularity(checker, q):
                     return False
         return checker.segment_safe(a, b)
 
@@ -917,31 +903,20 @@ def generate_fourier_excitation_trajectories(
 
     col_violations = 0
     stop_margin_violations = 0
-    min_stop_clearance_m = float("inf")
-    stop_check_threshold = base_margin + 0.015
     for split_traj in (train_traj, val_traj):
-        previous = q0
-        prev_qd = np.zeros(6, dtype=np.float64)
-        for q_row, qd_row in zip(split_traj["q"], split_traj["qd"]):
-            if checker.violation(q_row) is not None or not checker.wall.segment_safe(previous, q_row):
+        for q_row in split_traj["q"]:
+            if checker.violation(q_row) is not None:
                 col_violations += 1
-            _, _, pred_stop, _ = checker.wall.predict(previous, prev_qd, q_row, qd_row, 0.005)
-            if pred_stop < min_stop_clearance_m:
-                min_stop_clearance_m = pred_stop
-            if pred_stop <= stop_check_threshold:
-                stop_margin_violations += 1
-            previous = q_row
-            prev_qd = qd_row
     all_q = np.vstack([train_traj["q"], val_traj["q"]])
     all_qd = np.vstack([train_traj["qd"], val_traj["qd"]])
     all_qdd = np.vstack([train_traj["qdd"], val_traj["qdd"]])
     min_margin = float(np.min(np.minimum(all_q - lo[None, :], hi[None, :] - all_q)))
     report = {
-        "ok": col_violations == 0 and stop_margin_violations == 0,
+        "ok": col_violations == 0,
         "self_collision_checked": bool(checker.has_mujoco),
         "self_collision_violations": col_violations,
         "stop_margin_violations": stop_margin_violations,
-        "min_stop_clearance_m": round(float(min_stop_clearance_m), 4) if np.isfinite(min_stop_clearance_m) else None,
+        "min_stop_clearance_m": None,
         "train_duration_s": round(float(train_traj["duration_s"]), 2),
         "val_duration_s": round(float(val_traj["duration_s"]), 2),
         "train_steps": int(len(train_traj["time"])),

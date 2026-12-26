@@ -286,8 +286,11 @@ def test_task_graph_rapid_start_async_does_not_deadlock() -> None:
         nodes=[TaskNodeSpec(id="n1", kind="action", plugin="test.noop", params={})],
     )
     t0 = time.monotonic()
-    for _ in range(4):
-        engine.start_async(g)
+    first = engine.start_async(g)
+    for _ in range(3):
+        with pytest.raises(ValueError, match="尚未结束"):
+            engine.start_async(g)
+        assert engine.snapshot()["run_id"] == first
     deadline = time.monotonic() + 3.0
     while engine.snapshot().get("status") == "running" and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -457,7 +460,8 @@ def test_chat_autonomous_calibration_skills_and_execution() -> None:
             json={"graph_id": g_body["proposed_graph"]["graph_id"], "execution_mode": "SIM_RUN"},
         )
         assert r_app.status_code == 200
-        deadline = time.monotonic() + 8.0
+        # Bound the whole 80-stop simulation, independently of the per-command watchdog.
+        deadline = time.monotonic() + 30.0
         while ctx.engine.snapshot().get("status") == "running" and time.monotonic() < deadline:
             time.sleep(0.05)
         snap = ctx.engine.snapshot()

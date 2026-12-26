@@ -570,3 +570,26 @@ body,
   border-radius: 50%;
   background: var(--danger);
 }
+
+.rm-notice {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  margin: 6px 0 12px; padding: 10px 12px; border-radius: 10px;
+  background: var(--bg-card); color: var(--text); border: 1px solid var(--border);
+  font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.rm-notice button { background: var(--bg-page); border: 1px solid var(--border); color: var(--text); border-radius: 9px; min-height: 40px; padding: 6px 12px; }
+.rm-swipe-track { touch-action: pan-y; user-select: none; }
+.rm-shell :is(.rm-kv, .rm-btn, .rm-stat-v) { font-size: 13px; }
+.rm-main, .rm-card, .rm-grid-2 > *, .rm-kv-v { min-width: 0; overflow-wrap: anywhere; }
+.rm-kv-v { text-align: right; }
+.rm-estop-btn { min-height: 44px; }
+@media (max-width: 380px) {
+  .rm-main { padding-inline: 10px; }
+  .rm-card { padding-inline: 12px; }
+  .rm-seg { flex-wrap: wrap; }
+}
+
+.rm-stream-status {
+  position: absolute; inset: 0; display: grid; place-content: center;
+  gap: 12px; font-size: 14px; color: var(--muted);
+}

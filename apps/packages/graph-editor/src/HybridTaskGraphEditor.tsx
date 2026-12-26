@@ -31,6 +31,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import type {
   ExecutionMode,
+  GraphParamFieldSchema,
   GraphRunState,
   GraphValidationResult,
   HybridTaskGraphSpec,
@@ -41,6 +42,7 @@ import type {
 } from "@rebot/protocol-sdk";
 
 interface HybridTaskGraphEditorProps {
+  connected?: boolean;
   graph: HybridTaskGraphSpec;
   runState?: GraphRunState | null;
   plugins: PluginManifest[];
@@ -70,17 +72,39 @@ const STATUS_BORDER: Record<string, string> = {
 };
 
 const CONTROL_BLOCKS: Array<{ kind: TaskNodeSpec["kind"]; label: string; desc: string }> = [
-  { kind: "condition", label: "条件分支", desc: "按 $node.field 与阈值分流" },
-  { kind: "loop", label: "循环节点", desc: "重复子段直至满足条件" },
-  { kind: "human_gate", label: "人工确认", desc: "执行到此处暂停等待放行" },
-  { kind: "agent_replan", label: "Agent 重规划", desc: "预留智能体动态修正点" },
+  { kind: "condition", label: "条件分支", desc: "按 $node.field 与阈值分流 (是/否)" },
+  { kind: "loop", label: "循环节点", desc: "重复循环体分支直至到达次数上限" },
+  { kind: "human_gate", label: "人工确认", desc: "执行到此处暂停等待人工放行" },
+  { kind: "agent_replan", label: "暂停检查点", desc: "暂停等待人工/Agent 介入检查或调参" },
 ];
+
+const CATEGORY_ORDER = ["感知检测", "抓取规划", "抓放与分拣", "运动与夹爪", "安全与自检", "延时与工具"];
+
+function defaultsFromSchema(schema?: Record<string, GraphParamFieldSchema>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!schema) return out;
+  Object.entries(schema).forEach(([k, spec]) => {
+    if (spec && "default" in spec && spec.default !== undefined) {
+      out[k] = spec.default;
+    }
+  });
+  return out;
+}
+
+function parseTypedLiteral(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed !== "" && !Number.isNaN(Number(trimmed))) return Number(trimmed);
+  return raw;
+}
 
 const SAVE_CATEGORIES = ["自定义组合", "抓取搬运", "力控作业", "感知巡检", "安全动作", "标定运维"];
 const SAVE_RISKS = ["L0_READONLY", "L1_SIM_OR_FILTER", "L2_REAL_MOTION", "L3_CONTACT_OR_CALIB"];
 
 export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
   graph,
+  connected = true,
   runState,
   plugins,
   skills = [],
@@ -94,7 +118,27 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
   onExpandGraph,
   onSaveSkill,
 }) => {
+  const running = runState?.status === "running";
+  const paused = runState?.status === "paused";
+  const busy = running || paused;
   const isDark = themePreset === "obsidian";
+  const editor = React.useRef<HTMLDivElement>(null);
+  const [paletteOpen, setPaletteOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  useEffect(() => {
+    const node = editor.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    let narrow: boolean | undefined;
+    const observer = new ResizeObserver(([entry]) => {
+      const next = entry.contentRect.width <= 970;
+      if (narrow === next) return;
+      narrow = next;
+      setPaletteOpen(!next);
+      setInspectorOpen(!next);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   const [selectedId, setSelectedId] = useState<string>(graph.nodes[0]?.id ?? "");
   const [paletteTab, setPaletteTab] = useState<"skills" | "plugins" | "control">("skills");
   const [paletteQuery, setPaletteQuery] = useState<string>("");
@@ -102,6 +146,7 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
   const [paramText, setParamText] = useState<string>("");
   const [validation, setValidation] = useState<GraphValidationResult | null>(null);
   const [validating, setValidating] = useState(false);
+  const [activeRefField, setActiveRefField] = useState<string>("");
 
   const [skillName, setSkillName] = useState<string>("");
   const [skillTitle, setSkillTitle] = useState<string>("");
@@ -138,13 +183,39 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
 
   const filteredSkills = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
-    return skills.filter((s) => !q || `${s.name} ${s.title} ${s.category || ""}`.toLowerCase().includes(q));
+    return skills.filter(
+      (s) =>
+        s.composable !== false &&
+        (!q || `${s.name} ${s.title} ${s.category || ""}`.toLowerCase().includes(q))
+    );
   }, [skills, paletteQuery]);
 
-  const filteredPlugins = useMemo(() => {
+  const composablePlugins = useMemo(
+    () => plugins.filter((p) => p.composable !== false),
+    [plugins]
+  );
+
+  const groupedPlugins = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
-    return plugins.filter((p) => !q || `${p.id} ${p.domain} ${p.description}`.toLowerCase().includes(q));
-  }, [plugins, paletteQuery]);
+    const matched = composablePlugins.filter(
+      (p) =>
+        !q ||
+        `${p.id} ${p.label_cn || ""} ${p.category_cn || ""} ${p.domain} ${p.description}`
+          .toLowerCase()
+          .includes(q)
+    );
+    const groups = new Map<string, PluginManifest[]>();
+    matched.forEach((p) => {
+      const cat = p.category_cn || p.domain || "其他";
+      if (!groups.has(cat)) groups.set(cat, []);
+      groups.get(cat)!.push(p);
+    });
+    return Array.from(groups.entries()).sort(([a], [b]) => {
+      const ia = CATEGORY_ORDER.indexOf(a);
+      const ib = CATEGORY_ORDER.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+  }, [composablePlugins, paletteQuery]);
 
   const flowNodes: Node[] = useMemo(() => {
     const statusMap: Record<string, string> = {};
@@ -213,7 +284,55 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
     const edgeColor = themePreset === "alabaster" ? "#b44a32" : isDark ? "#60a5fa" : "#2563eb";
     const edges: Edge[] = [];
     graph.nodes.forEach((n, idx) => {
-      const target = n.next || n.on_success || (n.kind !== "condition" ? graph.nodes[idx + 1]?.id : undefined);
+      const nextTarget = n.next || undefined;
+      const succTarget = n.on_success || undefined;
+      const failTarget = n.on_failure || undefined;
+      if (n.kind === "condition") {
+        if (succTarget) {
+          edges.push({
+            id: `es_${n.id}_${succTarget}`,
+            source: n.id,
+            target: succTarget,
+            label: "是",
+            animated: currentNodeId === n.id || isRunning,
+            style: { stroke: "#0d7a6b", strokeWidth: 2 },
+          });
+        }
+        if (failTarget) {
+          edges.push({
+            id: `ef_${n.id}_${failTarget}`,
+            source: n.id,
+            target: failTarget,
+            label: "否",
+            style: { stroke: "#dc2626", strokeDasharray: "4 4", strokeWidth: 1.8 },
+          });
+        }
+        return;
+      }
+      if (n.kind === "loop") {
+        if (succTarget) {
+          edges.push({
+            id: `es_${n.id}_${succTarget}`,
+            source: n.id,
+            target: succTarget,
+            label: "循环体",
+            animated: currentNodeId === n.id || isRunning,
+            style: { stroke: "#0891b2", strokeWidth: 2 },
+          });
+        }
+        const exitTarget = nextTarget || (!succTarget ? graph.nodes[idx + 1]?.id : undefined);
+        if (exitTarget) {
+          edges.push({
+            id: `e_${n.id}_${exitTarget}`,
+            source: n.id,
+            target: exitTarget,
+            label: "结束后",
+            style: { stroke: "#64748b", strokeWidth: 1.8 },
+          });
+        }
+        return;
+      }
+      const target = nextTarget || succTarget || graph.nodes[idx + 1]?.id;
       if (target) {
         edges.push({
           id: `e_${n.id}_${target}`,
@@ -223,11 +342,11 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
           style: { stroke: edgeColor, strokeWidth: 2 },
         });
       }
-      if (n.on_failure) {
+      if (failTarget) {
         edges.push({
-          id: `ef_${n.id}_${n.on_failure}`,
+          id: `ef_${n.id}_${failTarget}`,
           source: n.id,
-          target: n.on_failure,
+          target: failTarget,
           label: "失败",
           style: { stroke: "#dc2626", strokeDasharray: "4 4" },
         });
@@ -267,19 +386,21 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
       skill_name: sk.name,
       label: sk.title,
       plugin: sk.name,
-      params: {},
+      params: defaultsFromSchema(sk.block_params_schema),
       breakpoint: false,
       streaming_nodes: [],
     });
   };
 
   const addPluginBlock = (pluginId: string) => {
+    const pMeta = plugins.find((p) => p.id === pluginId);
     const safe = pluginId.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 18);
     appendBlock({
       id: `${safe}_${graph.nodes.length + 1}`,
       kind: "action",
+      label: pMeta?.label_cn || pluginId,
       plugin: pluginId,
-      params: {},
+      params: defaultsFromSchema(pMeta?.ui_schema?.params),
       breakpoint: false,
       streaming_nodes: [],
     });
@@ -292,7 +413,8 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
       label,
       plugin: "",
       params: kind === "condition" ? { key: "", op: "equals", value: true } : {},
-      breakpoint: kind === "human_gate",
+      max_iter: kind === "loop" ? 3 : undefined,
+      breakpoint: kind === "human_gate" || kind === "agent_replan",
       streaming_nodes: [],
     });
   };
@@ -311,9 +433,17 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
 
   const handleConnect = (conn: Connection) => {
     if (!conn.source || !conn.target || conn.source === conn.target) return;
-    patchNode(conn.source, (n) =>
-      n.kind === "condition" && n.on_success ? { ...n, on_failure: conn.target } : { ...n, next: conn.target }
-    );
+    patchNode(conn.source, (n) => {
+      if (n.kind === "condition") {
+        if (!n.on_success) return { ...n, on_success: conn.target, next: null };
+        return { ...n, on_failure: conn.target, next: null };
+      }
+      if (n.kind === "loop") {
+        if (!n.on_success) return { ...n, on_success: conn.target };
+        return { ...n, next: conn.target };
+      }
+      return { ...n, next: conn.target };
+    });
   };
 
   const handleEdgesDelete = (deleted: Edge[]) => {
@@ -323,6 +453,7 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
       nodes = nodes.map((n) => {
         if (n.id !== ed.source) return n;
         if (ed.id.startsWith("ef_") && n.on_failure === ed.target) return { ...n, on_failure: null };
+        if (ed.id.startsWith("es_") && n.on_success === ed.target) return { ...n, on_success: null };
         if (n.next === ed.target) return { ...n, next: null };
         if (n.on_success === ed.target) return { ...n, on_success: null };
         return n;
@@ -413,15 +544,37 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
     });
   };
 
+  const activeSchema = useMemo<Record<string, GraphParamFieldSchema>>(() => {
+    if (!selectedNode) return {};
+    if (selectedNode.kind === "skill") {
+      const sk = skills.find((s) => s.name === (selectedNode.skill_name || selectedNode.plugin));
+      return sk?.block_params_schema || {};
+    }
+    if (selectedNode.kind === "action" || selectedNode.kind === "pipeline_stage") {
+      const pl = plugins.find((p) => p.id === selectedNode.plugin);
+      return pl?.ui_schema?.params || {};
+    }
+    return {};
+  }, [selectedNode, skills, plugins]);
+
   const upstreamChips = useMemo(() => {
-    if (!selectedNode) return [];
+    if (!selectedNode) return [] as Array<{ ref: string; label: string }>;
     const idx = graph.nodes.findIndex((n) => n.id === selectedNode.id);
     if (idx <= 0) return [];
-    return graph.nodes.slice(0, idx).flatMap((n) => [`$${n.id}.ok`, `$${n.id}.summary`]);
-  }, [graph.nodes, selectedNode]);
+    const chips: Array<{ ref: string; label: string }> = [];
+    graph.nodes.slice(0, idx).forEach((n) => {
+      chips.push({ ref: `${n.id}.ok`, label: `$${n.id}.ok` });
+      chips.push({ ref: `${n.id}.summary`, label: `$${n.id}.summary` });
+      const pl = plugins.find((p) => p.id === n.plugin);
+      (pl?.outputs || []).slice(0, 4).forEach((outKey) => {
+        chips.push({ ref: `${n.id}.${outKey}`, label: `$${n.id}.${outKey}` });
+      });
+    });
+    return chips;
+  }, [graph.nodes, selectedNode, plugins]);
 
   return (
-    <div className="rb-graph-studio">
+    <div ref={editor} className="rb-graph-studio" data-palette={paletteOpen} data-inspector={inspectorOpen}>
       {/* Left Categorized Building-Block Palette */}
       <aside className="rb-block-palette">
         <div className="rb-palette-tabs">
@@ -502,22 +655,27 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
             </>
           )}
           {paletteTab === "plugins" &&
-            filteredPlugins.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className="rb-palette-item"
-                onClick={() => addPluginBlock(p.id)}
-                title={p.description}
-              >
-                <div className="rb-palette-item-top">
-                  <Plus size={12} />
-                  <strong className="rb-mono" style={{ fontSize: 11 }}>{p.id}</strong>
-                </div>
-                <span className="rb-muted" style={{ fontSize: 10.5 }}>
-                  {p.risk_tier} · {p.domain}
-                </span>
-              </button>
+            groupedPlugins.map(([cat, items]) => (
+              <React.Fragment key={cat}>
+                <div className="rb-palette-sec">{cat} ({items.length})</div>
+                {items.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="rb-palette-item"
+                    onClick={() => addPluginBlock(p.id)}
+                    title={p.description}
+                  >
+                    <div className="rb-palette-item-top">
+                      <Plus size={12} />
+                      <strong style={{ fontSize: 11.5 }}>{p.label_cn || p.id}</strong>
+                    </div>
+                    <span className="rb-muted rb-mono" style={{ fontSize: 10 }}>
+                      {p.id} · {p.risk_tier.slice(0, 2)}
+                    </span>
+                  </button>
+                ))}
+              </React.Fragment>
             ))}
           {paletteTab === "control" &&
             CONTROL_BLOCKS.map((cb) => (
@@ -540,25 +698,27 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
       {/* Center Canvas */}
       <div className="rb-graph-main">
         <div className="rb-graph-toolbar">
+          <button className="rb-btn" aria-pressed={paletteOpen} onClick={() => setPaletteOpen(v => !v)}>积木库</button>
+          <button className="rb-btn" aria-pressed={inspectorOpen} onClick={() => setInspectorOpen(v => !v)}>检查器</button>
           <button
             className="rb-btn rb-btn-primary"
-            onClick={() => onRun({ ...graph, execution_mode: executionMode })}
+            disabled={!connected || busy || !graph.nodes.length} onClick={() => onRun({ ...graph, execution_mode: executionMode })}
           >
             <Play size={13} />
             运行 ({executionMode})
           </button>
-          <button className="rb-btn rb-btn-warn" onClick={() => onControl("step")}>
+          <button className="rb-btn rb-btn-warn" disabled={!connected || !paused} onClick={() => onControl("step")}>
             <StepForward size={13} />
             单步
           </button>
-          <button className="rb-btn rb-btn-ghost" onClick={() => onControl("pause")}>
+          <button className="rb-btn rb-btn-ghost" disabled={!connected || !running || runState?.pause_requested || runState?.cancel_requested} onClick={() => onControl("pause")}>
             <Pause size={13} />
             暂停
           </button>
-          <button className="rb-btn rb-btn-ghost" onClick={() => onControl("resume")}>
+          <button className="rb-btn rb-btn-ghost" disabled={!connected || !paused} onClick={() => onControl("resume")}>
             继续
           </button>
-          <button className="rb-btn rb-btn-danger" onClick={() => onControl("cancel")}>
+          <button className="rb-btn rb-btn-danger" disabled={!connected || !busy || runState?.cancel_requested} onClick={() => onControl("cancel")}>
             <Square size={12} />
             中止
           </button>
@@ -598,7 +758,7 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
           )}
           <button
             className="rb-mini-btn"
-            onClick={() => addPluginBlock(plugins[0]?.id || "perception.detect_scene")}
+            onClick={() => addPluginBlock(composablePlugins[0]?.id || "perception.detect_scene")}
           >
             <Plus size={12} />
             添加节点
@@ -639,15 +799,15 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
               </div>
             </div>
             <div className="rb-graph-gate-actions">
-              <button className="rb-btn rb-btn-warn" onClick={() => onControl("step")}>
+              <button className="rb-btn rb-btn-warn" disabled={!connected || !paused} onClick={() => onControl("step")}>
                 <StepForward size={13} />
                 放行当前步
               </button>
-              <button className="rb-btn rb-btn-ok" onClick={() => onControl("resume")}>
+              <button className="rb-btn rb-btn-ok" disabled={!connected || !paused} onClick={() => onControl("resume")}>
                 <Play size={13} />
                 全部继续
               </button>
-              <button className="rb-btn rb-btn-danger" onClick={() => onControl("cancel")}>
+              <button className="rb-btn rb-btn-danger" disabled={!connected || !busy || runState?.cancel_requested} onClick={() => onControl("cancel")}>
                 <Square size={12} />
                 中止
               </button>
@@ -660,18 +820,18 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
             <div className="rb-graph-gate-text">
               <Loader2 size={15} className="rb-spin" />
               <div>
-                <strong>正在执行节点「{runState.current_node_id || "初始化"}」</strong>
+                <strong>{runState.cancel_requested ? "正在中止" : runState.pause_requested ? "正在请求暂停" : "正在执行节点"}「{runState.current_node_id || "初始化"}」</strong>
                 <div className="rb-graph-gate-sub rb-mono">
                   {runState.logs?.length ? runState.logs[runState.logs.length - 1].message : "正在下发安全轨迹并采集实时遥测..."}
                 </div>
               </div>
             </div>
             <div className="rb-graph-gate-actions">
-              <button className="rb-btn rb-btn-ghost" onClick={() => onControl("pause")}>
+              <button className="rb-btn rb-btn-ghost" disabled={!connected || !running || runState?.pause_requested || runState?.cancel_requested} onClick={() => onControl("pause")}>
                 <Pause size={13} />
                 暂停
               </button>
-              <button className="rb-btn rb-btn-danger" onClick={() => onControl("cancel")}>
+              <button className="rb-btn rb-btn-danger" disabled={!connected || !busy || runState?.cancel_requested} onClick={() => onControl("cancel")}>
                 <Square size={12} />
                 中止
               </button>
@@ -695,7 +855,7 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
               <div className="rb-graph-gate-actions">
                 <button
                   className="rb-btn rb-btn-primary"
-                  onClick={() => onRun({ ...graph, execution_mode: executionMode })}
+                  disabled={!connected || busy || !graph.nodes.length} onClick={() => onRun({ ...graph, execution_mode: executionMode })}
                 >
                   <RotateCcw size={13} />
                   重新执行
@@ -711,6 +871,8 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
             edges={flowEdges}
             colorMode={isDark ? "dark" : "light"}
             fitView
+            minZoom={0.14}
+            fitViewOptions={{ padding: 0.12, maxZoom: 1.15 }}
             onConnect={handleConnect}
             onEdgesDelete={handleEdgesDelete}
             onNodeDragStop={handleNodeDragStop}
@@ -778,26 +940,30 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
                 <select
                   className="rb-select full"
                   value={selectedNode.skill_name || selectedNode.plugin}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextSkill = skills.find((s) => s.name === e.target.value);
                     patchNode(selectedNode.id, (n) => ({
                       ...n,
                       skill_name: e.target.value,
                       plugin: e.target.value,
-                      label: skills.find((s) => s.name === e.target.value)?.title || e.target.value,
-                    }))
-                  }
+                      label: nextSkill?.title || e.target.value,
+                      params: defaultsFromSchema(nextSkill?.block_params_schema),
+                    }));
+                  }}
                 >
-                  {skills.map((s) => (
-                    <option key={s.name} value={s.name}>
-                      {s.title} ({s.name})
-                    </option>
-                  ))}
+                  {skills
+                    .filter((s) => s.composable !== false || s.name === (selectedNode.skill_name || selectedNode.plugin))
+                    .map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {s.title} ({s.name})
+                      </option>
+                    ))}
                 </select>
               </div>
             ) : selectedNode.kind === "condition" ? (
               <>
                 <div className="rb-field">
-                  <label>判断变量 (如 $step.ok)</label>
+                  <label>判断变量 (如 scan.ok 或 detect.detector_backend)</label>
                   <input
                     className="rb-input rb-mono"
                     value={String(selectedNode.params?.key ?? "")}
@@ -829,28 +995,143 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
                       className="rb-input rb-mono"
                       value={String(selectedNode.params?.value ?? "")}
                       onChange={(e) =>
-                        patchNode(selectedNode.id, (n) => ({ ...n, params: { ...n.params, value: e.target.value } }))
+                        patchNode(selectedNode.id, (n) => ({
+                          ...n,
+                          params: { ...n.params, value: parseTypedLiteral(e.target.value) },
+                        }))
                       }
                     />
                   </div>
                 </div>
               </>
+            ) : selectedNode.kind === "loop" ? (
+              <div className="rb-field">
+                <label>最大循环次数 (max_iter)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  className="rb-input rb-mono"
+                  value={selectedNode.max_iter ?? 3}
+                  onChange={(e) =>
+                    patchNode(selectedNode.id, (n) => ({
+                      ...n,
+                      max_iter: Math.max(1, Math.min(200, Number(e.target.value) || 1)),
+                    }))
+                  }
+                />
+              </div>
+            ) : selectedNode.kind === "human_gate" || selectedNode.kind === "agent_replan" ? (
+              <div className="rb-muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                {selectedNode.kind === "human_gate"
+                  ? "执行到此处会暂停，等待操作员确认后放行。"
+                  : "执行到此处会暂停并弹出检查点卡片，便于人工或 Agent 核验/调整参数后继续。"}
+              </div>
             ) : (
               <div className="rb-field">
-                <label>绑定插件</label>
+                <label>绑定原子插件</label>
                 <select
                   className="rb-select full"
                   value={selectedNode.plugin}
-                  onChange={(e) => patchNode(selectedNode.id, (n) => ({ ...n, plugin: e.target.value }))}
+                  onChange={(e) => {
+                    const nextPlug = plugins.find((p) => p.id === e.target.value);
+                    patchNode(selectedNode.id, (n) => ({
+                      ...n,
+                      plugin: e.target.value,
+                      label: nextPlug?.label_cn || e.target.value,
+                      params: defaultsFromSchema(nextPlug?.ui_schema?.params),
+                    }));
+                  }}
                 >
-                  {plugins.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id} [{p.risk_tier}]
-                    </option>
-                  ))}
+                  {plugins
+                    .filter((p) => p.composable !== false || p.id === selectedNode.plugin)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label_cn || p.id} ({p.id}) [{p.risk_tier.slice(0, 2)}]
+                      </option>
+                    ))}
                 </select>
               </div>
             )}
+
+            {/* Explicit Branch / Edge Wiring Controls */}
+            <div className="rb-field">
+              <label>流向连接</label>
+              <div style={{ display: "grid", gap: 4 }}>
+                {selectedNode.kind !== "condition" && (
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <span className="rb-muted" style={{ fontSize: 10.5, minWidth: 68 }}>
+                      {selectedNode.kind === "loop" ? "结束后" : "下一节点"}
+                    </span>
+                    <select
+                      className="rb-select"
+                      style={{ flex: 1 }}
+                      value={selectedNode.next || ""}
+                      onChange={(e) =>
+                        patchNode(selectedNode.id, (n) => ({ ...n, next: e.target.value || null }))
+                      }
+                    >
+                      <option value="">（按顺序 / 结束）</option>
+                      {graph.nodes
+                        .filter((n) => n.id !== selectedNode.id)
+                        .map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.label || n.id}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+                {(selectedNode.kind === "condition" || selectedNode.kind === "loop") && (
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <span className="rb-muted" style={{ fontSize: 10.5, minWidth: 68 }}>
+                      {selectedNode.kind === "loop" ? "循环体" : "成立分支"}
+                    </span>
+                    <select
+                      className="rb-select"
+                      style={{ flex: 1 }}
+                      value={selectedNode.on_success || ""}
+                      onChange={(e) =>
+                        patchNode(selectedNode.id, (n) => ({ ...n, on_success: e.target.value || null }))
+                      }
+                    >
+                      <option value="">（未连接）</option>
+                      {graph.nodes
+                        .filter((n) => n.id !== selectedNode.id)
+                        .map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.label || n.id}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+                {selectedNode.kind !== "loop" && (
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <span className="rb-muted" style={{ fontSize: 10.5, minWidth: 68 }}>
+                      {selectedNode.kind === "condition" ? "否分支" : "失败跳转"}
+                    </span>
+                    <select
+                      className="rb-select"
+                      style={{ flex: 1 }}
+                      value={selectedNode.on_failure || ""}
+                      onChange={(e) =>
+                        patchNode(selectedNode.id, (n) => ({ ...n, on_failure: e.target.value || null }))
+                      }
+                    >
+                      <option value="">（终止任务图）</option>
+                      {graph.nodes
+                        .filter((n) => n.id !== selectedNode.id)
+                        .map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.label || n.id}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            </div>
 
             <label className="rb-check">
               <input
@@ -861,45 +1142,174 @@ export const HybridTaskGraphEditor: React.FC<HybridTaskGraphEditorProps> = ({
               在此节点前设置断点 (Breakpoint)
             </label>
 
-            {inspectorMode === "form" && Object.keys(selectedNode.params || {}).length > 0 && selectedNode.kind !== "condition" && (
-              <div className="rb-field">
-                <label>快速参数表单</label>
-                {Object.entries(selectedNode.params || {}).map(([k, v]) => (
-                  <div key={k} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-                    <span className="rb-mono rb-muted" style={{ fontSize: 10.5, minWidth: 92 }}>{k}</span>
-                    <input
-                      className="rb-input rb-mono"
-                      style={{ flex: 1 }}
-                      value={typeof v === "object" ? JSON.stringify(v) : String(v)}
-                      onChange={(e) => {
-                        let parsed: unknown = e.target.value;
-                        if (parsed === "true") parsed = true;
-                        else if (parsed === "false") parsed = false;
-                        else if (!Number.isNaN(Number(parsed)) && e.target.value.trim() !== "") parsed = Number(parsed);
-                        patchNode(selectedNode.id, (n) => ({ ...n, params: { ...n.params, [k]: parsed } }));
-                      }}
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
+            {inspectorMode === "form" &&
+              selectedNode.kind !== "condition" &&
+              selectedNode.kind !== "loop" &&
+              selectedNode.kind !== "human_gate" &&
+              selectedNode.kind !== "agent_replan" &&
+              (Object.keys(activeSchema).length > 0 || Object.keys(selectedNode.params || {}).length > 0) && (
+                <div className="rb-field">
+                  <label>参数配置表单</label>
+                  {Object.entries(activeSchema).map(([k, spec]) => {
+                    const curVal =
+                      selectedNode.params && k in selectedNode.params
+                        ? selectedNode.params[k]
+                        : spec.default;
+                    return (
+                      <div key={k} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 5 }}>
+                        <span
+                          className="rb-muted"
+                          style={{ fontSize: 10.5, minWidth: 88 }}
+                          title={k}
+                        >
+                          {spec.label}
+                          {(spec.required || spec.required_on_real) ? " *" : ""}
+                        </span>
+                        {spec.type === "boolean" ? (
+                          <input
+                            type="checkbox"
+                            checked={Boolean(curVal)}
+                            onChange={(e) =>
+                              patchNode(selectedNode.id, (n) => ({
+                                ...n,
+                                params: { ...n.params, [k]: e.target.checked },
+                              }))
+                            }
+                          />
+                        ) : spec.type === "select" ? (
+                          <select
+                            className="rb-select"
+                            style={{ flex: 1 }}
+                            value={String(curVal ?? "")}
+                            onChange={(e) =>
+                              patchNode(selectedNode.id, (n) => ({
+                                ...n,
+                                params: { ...n.params, [k]: e.target.value },
+                              }))
+                            }
+                          >
+                            {(spec.options || []).map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : spec.type === "taught_path" ? (
+                          <select
+                            className="rb-select"
+                            style={{ flex: 1 }}
+                            value={String(curVal ?? "")}
+                            onChange={(e) =>
+                              patchNode(selectedNode.id, (n) => ({
+                                ...n,
+                                params: { ...n.params, [k]: e.target.value },
+                              }))
+                            }
+                          >
+                            <option value="">（请选择已录制示教路径）</option>
+                            {taughtPaths.map((tp) => (
+                              <option key={tp.name} value={tp.name}>
+                                {tp.name} ({tp.duration_s.toFixed(1)}s)
+                              </option>
+                            ))}
+                          </select>
+                        ) : spec.type === "number" ? (
+                          <input
+                            type="number"
+                            min={spec.min}
+                            max={spec.max}
+                            step={spec.step ?? 0.1}
+                            className="rb-input rb-mono"
+                            style={{ flex: 1 }}
+                            value={typeof curVal === "number" ? curVal : Number(curVal ?? 0)}
+                            onChange={(e) =>
+                              patchNode(selectedNode.id, (n) => ({
+                                ...n,
+                                params: { ...n.params, [k]: Number(e.target.value) },
+                              }))
+                            }
+                          />
+                        ) : (
+                          <input
+                            className="rb-input rb-mono"
+                            style={{ flex: 1 }}
+                            placeholder={spec.placeholder}
+                            value={typeof curVal === "object" ? JSON.stringify(curVal) : String(curVal ?? "")}
+                            onFocus={() => setActiveRefField(k)}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              let val: unknown = raw;
+                              if (spec.type === "json") {
+                                try {
+                                  val = JSON.parse(raw);
+                                } catch {
+                                  val = raw;
+                                }
+                              }
+                              patchNode(selectedNode.id, (n) => ({
+                                ...n,
+                                params: { ...n.params, [k]: val },
+                              }));
+                            }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                  {Object.entries(selectedNode.params || {})
+                    .filter(([k]) => !(k in activeSchema))
+                    .map(([k, v]) => (
+                      <div key={k} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+                        <span className="rb-mono rb-muted" style={{ fontSize: 10.5, minWidth: 88 }}>{k}</span>
+                        <input
+                          className="rb-input rb-mono"
+                          style={{ flex: 1 }}
+                          value={typeof v === "object" ? JSON.stringify(v) : String(v)}
+                          onFocus={() => setActiveRefField(k)}
+                          onChange={(e) =>
+                            patchNode(selectedNode.id, (n) => ({
+                              ...n,
+                              params: { ...n.params, [k]: parseTypedLiteral(e.target.value) },
+                            }))
+                          }
+                        />
+                      </div>
+                    ))}
+                </div>
+              )}
 
             {upstreamChips.length > 0 && (
               <div className="rb-field">
-                <label>引用上游输出 ($node.field)</label>
+                <label>
+                  引用上游输出
+                  {selectedNode.kind === "condition"
+                    ? "（点击填入判断变量）"
+                    : activeRefField
+                    ? `（填入 ${activeRefField}）`
+                    : "（先点选上方输入框或条件节点）"}
+                </label>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                  {upstreamChips.slice(0, 8).map((chip) => (
+                  {upstreamChips.slice(0, 12).map((chip) => (
                     <button
-                      key={chip}
+                      key={chip.ref}
                       type="button"
                       className="rb-skill-trigger-chip rb-mono"
                       onClick={() => {
-                        const nextTxt = JSON.stringify({ ...(selectedNode.params || {}), ref_in: chip }, null, 2);
-                        setParamText(nextTxt);
-                        patchNode(selectedNode.id, (n) => ({ ...n, params: { ...n.params, ref_in: chip } }));
+                        if (selectedNode.kind === "condition") {
+                          patchNode(selectedNode.id, (n) => ({
+                            ...n,
+                            params: { ...n.params, key: chip.ref },
+                          }));
+                        } else {
+                          const tgt = activeRefField || Object.keys(activeSchema)[0] || "";
+                          if (!tgt) return;
+                          const nextParams = { ...(selectedNode.params || {}), [tgt]: `$${chip.ref}` };
+                          setParamText(JSON.stringify(nextParams, null, 2));
+                          patchNode(selectedNode.id, (n) => ({ ...n, params: nextParams }));
+                        }
                       }}
                     >
-                      {chip}
+                      {chip.label}
                     </button>
                   ))}
                 </div>

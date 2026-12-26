@@ -1,7 +1,10 @@
 bundle_id: "grasp"
-version: "0.1.0"
+version: "0.2.0"
 entrypoint: "rebot_grasp_plugins:register_plugins"
 plugins:
+  - grasp.dynamic_6d_cbf
   - grasp.plan_candidates
   - grasp.execute_pick
   - grasp.execute_place
+  - sorting.plan_batch
+  - sorting.execute_batch

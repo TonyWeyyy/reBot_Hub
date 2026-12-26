@@ -7,12 +7,6 @@ global_safety:
   tactile_guard: false
   max_speed_rad_s: 0.35
 nodes:
-  - id: "move_ready"
-    kind: "action"
-    plugin: "teleop.move_ready"
-    params:
-      max_speed_rad_s: 0.35
-    next: "auto_handeye"
   - id: "auto_handeye"
     kind: "action"
     plugin: "calibration.auto_handeye"

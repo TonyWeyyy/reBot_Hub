@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from rebot_contracts.control_parameters import parameters as control_parameters
 from functools import wraps
-from rebot_contracts.camera_binding import bind_handeye, bound_handeye
+from rebot_contracts.camera_binding import bind_handeye, bound_handeye, camera_intrinsics, save_intrinsics
+from rebot_calib_plugins.camera_calibration import Checkerboard, physical_camera, check_capture
 
 import asyncio
+import uuid
+from datetime import datetime, timezone
 import base64
 import hashlib
 from contextlib import asynccontextmanager
@@ -29,10 +33,11 @@ from typing import Any, AsyncIterator, Literal
 import yaml
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
-from rebot_contracts.workspace import gravity_digest, visual_grasp_scope
+from pydantic import BaseModel, Field, field_validator
+from rebot_contracts.workspace import assembly_gravity_signature, gravity_digest, visual_grasp_scope
 from rebot_agent import (
     EpisodicRecord,
     MultiBackendLLMRouter,
@@ -70,16 +75,35 @@ from rebot_contracts import (
     ExecutionMode,
     HardwareProfile,
     HybridTaskGraphSpec,
+    IncidentManager,
+    PhaseTimer,
+    allocate_op_id,
+    delete_log_sessions,
+    evaluate_cleanup_plan,
     get_assets_root,
     get_hub_log_root,
     get_hub_root,
+    get_log_context,
+    get_log_storage_stats,
     get_teach_paths_dir,
     list_log_sessions,
     load_profile,
+    load_retention_policy,
+    log_context,
+    log_health_sample,
     log_hub_event,
+    log_operation,
+    mark_session_clean_shutdown,
+    new_trace_id,
     read_log_tail,
+    run_log_cleanup,
     save_profile_snapshot,
+    save_retention_policy,
+    set_session_pinned,
+    update_session_meta,
+    v13,
 )
+from rebot_core.dynamic_scene import DynamicSettings
 from rebot_core import (
     BeliefStore,
     EskfTrackerSession,
@@ -93,7 +117,10 @@ from rebot_core import (
     SkillWorkspaceConfigStore,
     SortingConfigStore,
     VisionGraspConfigStore,
+    get_plugin_composability,
+    get_skill_composability,
     VramSlotManager,
+    VisionModelLifecycleManager,
     WorkerManager,
     WorldWatcher,
     resolve_motion_speed_profile,
@@ -128,7 +155,10 @@ from .urdf_meshes import extract_urdf_mesh_manifest
 from .video_renderer import MultiStreamVideoRenderer
 
 
-APP_VERSION = "2.0"
+APP_VERSION = "3.0.0"
+# Live camera streams forward each exposure once, newest first, capped at 30 FPS.
+STREAM_MIN_FRAME_S = 1.0 / 30.0
+STREAM_POLL_S = 0.004
 
 _VIRTUAL_IFACE_PREFIXES = (
     "lo",
@@ -293,6 +323,8 @@ class GraphRunRequest(BaseModel):
 
 
 class ApproveGraphRequest(BaseModel):
+    force_tier: str | None = None
+    force_control_mode: Literal["tiered","stepless"] | None = None
     graph_id: str
     execution_mode: ExecutionMode | None = None
 
@@ -344,15 +376,38 @@ class SortingExecuteRequest(BaseModel):
 
 class EskfConfigRequest(BaseModel):
     cam_id: str | None = None
+    tracking_mode: Literal["model_free", "foundationpose"] | None = None
     target_label: str | None = None
     target_query: str | None = None
-    backend: Literal["auto", "pca_icp", "foundationpose"] | None = None
+    backend: Literal["auto", "pca_icp", "foundationpose", "aruco", "icp", "yoloe_icp"] | None = None
     mesh_path: str | None = None
     alpha: float | None = None
     beta: float | None = None
-    lead_s: float | None = None
-    hz: float | None = None
+    lead_s: float | None = Field(None, ge=0, le=0.6)
+    hz: float | None = Field(None, ge=1, le=30)
     preplan_grasp: bool | None = None
+    display_mode: Literal["simple", "full", "debug"] | None = None
+    detection_conf: float | None = Field(None, ge=0.15, le=0.90)
+    marker_size_m: float | None = Field(None, ge=0.01, le=0.30)
+    marker_id: int | None = Field(None, ge=0, le=49)
+    layers: list[Literal["depth", "obstacles", "pose", "masks", "path", "tactile"]] | None = None
+    target_uv: tuple[float, float] | None = None
+
+    @field_validator("target_uv")
+    @classmethod
+    def require_image_point(cls, value):
+        return DynamicSettings.image_point(value)
+
+    def tracking_options(self):
+        cfg = self.model_dump(exclude_none=True)
+        if "target_uv" in self.model_fields_set:
+            cfg["target_uv"] = self.target_uv
+        return dict(cfg, dynamic=False)
+
+
+class EskfDisplayRequest(BaseModel):
+    display_mode: Literal["simple", "full", "debug"]
+    layers: list[Literal["depth", "obstacles", "pose", "masks", "path", "tactile"]]
 
 
 class LeaseAcquireRequest(BaseModel):
@@ -521,6 +576,16 @@ class TeleopArmRequest(BaseModel):
 class WorldWatcherRequest(BaseModel):
     enabled: bool | None = None
     scan_now: bool = False
+    clear_detections: bool = False
+
+
+class TactileConfigRequest(BaseModel, extra="forbid", allow_inf_nan=False):
+    session_id: str | None = None
+    force_control_mode: Literal["tiered", "stepless"] | None = None
+    force_tier: str | None = None
+    stepless_target_force_adc: float | None = Field(None,ge=300,le=12500)
+    gravity_feedforward_enabled: bool | None = None
+    vlm_prior_enabled: bool | None = None
 
 
 class VisionGraspConfigRequest(BaseModel):
@@ -541,12 +606,17 @@ class VisionGraspConfigRequest(BaseModel):
     workspace_min_m: list[float] | None = None
     workspace_max_m: list[float] | None = None
     grasp_xyz_offset_m: list[float] | None = None
+    cup_grasp_xyz_offset_m: list[float] | None = None
+    cup_radial_bias_m: float | None = None
     place_xyz_offset_m: list[float] | None = None
     grasp_depth_bias_m: float | None = None
     table_clearance_m: float | None = None
+    force_control_mode: Literal["tiered", "stepless"] | None = None
     force_tier: str | None = None
     cbf_enabled: bool | None = None
     confirm_rehearsal: bool | None = None
+    reset_advanced: bool = False
+    reset_cup_params: bool = False
     trigger_redetect: bool = True
 
 
@@ -574,6 +644,7 @@ class VisionGraspExecuteRequest(BaseModel):
     use_sidecup: bool | None = None
     home_first: bool = True
     move_to_observe_first: bool | None = None
+    force_control_mode: Literal["tiered", "stepless"] | None = None
     force_tier: str | None = None
     grasp_id: str | None = None
     skip_replan: bool = False
@@ -806,6 +877,8 @@ class TeleopStreamStartRequest(BaseModel):
 
 
 class PalmFollowStartRequest(BaseModel):
+    force_tier: str | None = None
+    force_control_mode: Literal["tiered","stepless"] | None = None
     cam_id: str = "wrist_rgbd"
     distance_m: float = 0.35
     enable_gripper: bool = True
@@ -836,6 +909,10 @@ class HomePoseSaveRequest(BaseModel):
 
 class HomePoseMoveRequest(BaseModel):
     speed_deg_s: float = 25.0
+
+
+class OpenGripperRequest(BaseModel, extra="forbid"):
+    action: Literal["open"]
 
 
 class GripperCalibJogRequest(BaseModel):
@@ -1103,11 +1180,13 @@ class ReBotGatewayContext:
             self.profile,
             output_dir=recordings_dir,
             camera_frame_getter=self.video.get_jpeg,
+            rgbd_getter=lambda: self.bridge.read_camera("wrist_rgbd", max_age_s=.30),
         )
         self.replayer = MCAPBlackboxReplayer(recordings_dir=self.recorder.output_dir)
 
         self.vision_grasp_config = VisionGraspConfigStore()
         self._vision_grasp_lock = threading.RLock()
+        self._gripper_action_lock = threading.Lock()
         self._vision_grasp_state: dict[str, Any] = {
             "active": False,
             "stage": "idle",
@@ -1209,6 +1288,8 @@ class ReBotGatewayContext:
         set_active_teleop_runner(self.teleop_hw)
 
         self.palm_v14 = PalmFollowV14Service(self.bridge, self.belief, self.profile)
+        self.palm_v14.force_preferences = self.vision_grasp_config.snapshot
+        self.skill_config_store.force_preferences = self.vision_grasp_config.snapshot
         self.video.set_palm_overlay_getter(self.palm_v14.get_vis_overlay)
         self.video.set_eskf_overlay_getter(self.eskf_session.get_overlay_snapshot)
         self.video.set_palm_dedicated_getter(lambda: self.palm_v14.dedicated_window_active)
@@ -1296,6 +1377,8 @@ class ReBotGatewayContext:
         set_active_teach_manager(self.teach)
         self._gripper_calib_draft: dict[str, float | None] = {"closed_deg": None, "open_deg": None}
         self._handeye_lock = threading.RLock()
+        self._checkerboards = {}
+        self.bridge.handeye_anchor = None
         self._handeye_session: dict[str, Any] = {
             "active": False,
             "stage": "idle",
@@ -1353,6 +1436,34 @@ class ReBotGatewayContext:
             hz=3.0,
             on_tick=self.video.render_once,
             vision_config_store=self.vision_grasp_config,
+            should_yield_fn=lambda: bool(
+                getattr(self.eskf_session, "_active", False)
+                or getattr(self.palm_v14, "is_active", False)
+                or bool(getattr(self, "_handeye_session", {}).get("active"))
+            ),
+        )
+        self.vision_lifecycle = VisionModelLifecycleManager(
+            idle_timeout_s=60.0,
+            poll_interval_s=5.0,
+            is_busy_fn=lambda: {
+                "yoloe": bool(
+                    self.world_watcher.status_dict().get("enabled")
+                    or getattr(self.eskf_session, "_active", False)
+                    or self._vision_grasp_state.get("stage") in ("detecting", "planning", "executing")
+                    or self.engine.snapshot().get("status") in ("running", "paused")
+                ),
+                "deep_grasp": bool(
+                    self._vision_grasp_state.get("stage") in ("detecting", "planning", "executing")
+                    or (getattr(self.eskf_session, "_dynamic", False) and getattr(self.eskf_session, "_active", False))
+                    or self.engine.snapshot().get("status") in ("running", "paused")
+                ),
+                "foundationpose": bool(
+                    getattr(self.eskf_session, "_active", False)
+                    and getattr(self.eskf_session, "_tracking_mode", "") == "foundationpose"
+                ),
+            },
+            fp_client_getter=lambda: getattr(getattr(self, "eskf_session", None), "fp_client", None),
+            vram=self.vram,
         )
         self.agent.bind_runtime_ops(
             recorder=self.recorder,
@@ -1376,6 +1487,8 @@ class ReBotGatewayContext:
         self.shutdown_event = threading.Event()
         self._stop_lock = threading.Lock()
         self._stopped = False
+        self._last_retention_sweep_mono: float = 0.0
+        self._retention_check_interval_override_s: float | None = None
         self.discovery = LanDiscoveryResponder(
             lambda: {
                 "service": "rebot_hub",
@@ -1416,6 +1529,7 @@ class ReBotGatewayContext:
                     if final_res is not None:
                         self._sorting_session_state["last_result"] = final_res
                     self._sorting_session_state["updated_at"] = time.time()
+                self.world_watcher.deactivate(clear_belief=True)
 
             parts: list[str] = []
             for nid, nd in nodes_map.items():
@@ -1445,8 +1559,12 @@ class ReBotGatewayContext:
                         f"val_rmse={val_ov.get('rmse_nm')}, val_r2={val_ov.get('r2')}, "
                         f"spd={spd_inf.get('n_spd')}/{spd_inf.get('n_poses')}"
                     )
-                elif plug == "calibration.auto_handeye" and n_out and not n_out.get("dry_run"):
+                elif plug == "calibration.auto_handeye" and not (n_out or {}).get("dry_run"):
+                    n_out = n_out or {}
                     with self._handeye_lock:
+                        if self._handeye_session.get("auto_running") and not n_out.get("evaluation"):
+                            self._handeye_session["auto_progress"] = dict(active=False,status="failed",
+                                message=n_sum or "标定预检中断，请检查初始位置和相机后重试")
                         self._handeye_session["auto_running"] = False
                         if isinstance(n_out, dict) and n_out.get("evaluation"):
                             self._handeye_session["last_result"] = n_out
@@ -1530,6 +1648,8 @@ class ReBotGatewayContext:
             raise RuntimeError(f"未能打开所选相机 {missing}: {result.get('errors')}")
         self._mesh_allowlist = {}
         self.palm_v14.refresh_profile_config()
+        if hasattr(self.twin_v15, "refresh_profile_config"):
+            self.twin_v15.refresh_profile_config()
         self._load_baseline_camera_identities()
         self._clear_gravity_test_state()
         cfg = self.profile.primary_robot().mit_v15
@@ -1555,11 +1675,21 @@ class ReBotGatewayContext:
     def apply_hardware(self, candidate: HardwareProfile, *, path=None, manual=False):
         """Prepare privately, then publish all consumers under an RT enable interlock."""
         with self._assembly_lock:
+            teach_state = str(self.teach.status_dict().get("state") or "idle")
+            teleop_active = bool(getattr(self.teleop_hw, "active_device", None))
+            imp_active = bool(self.get_cartesian_impedance_status().get("active"))
+            piv_active = bool(self.get_tcp_pivot_status().get("active"))
             if (self.engine.snapshot()["status"] in ("running", "paused") or self.recorder.is_recording
                     or self.palm_v14.is_active or self.twin_v15.is_active or self.belief.held_object
+                    or teach_state != "idle" or teleop_active or imp_active or piv_active
                     or self._vision_grasp_state["stage"] in {"detecting", "teaching_pose", "moving_observe", "planning", "executing"}
                     or self._handeye_session.get("drag_active") or self._handeye_session.get("auto_running")):
-                raise HTTPException(409, "请先结束任务、标定、遥操作和录制，释放工件后再更换装配")
+                raise HTTPException(409, "请先结束任务、示教、阻抗/定点环绕、标定、遥操作和录制，释放工件后再更换装配")
+            if getattr(self, "eskf_session", None) is not None:
+                try:
+                    self.eskf_session.stop()
+                except Exception:
+                    pass
             previous = self.profile.model_copy(deep=True)
             prev_path = self.profile_path
             prepared = False
@@ -1737,6 +1867,7 @@ class ReBotGatewayContext:
                 not is_mock_global
                 and c.mount_slot in ("front", "side")
                 and c.driver == "uvc"
+                and c.cam_id not in active_ids
                 and c.mount_slot not in self._session_bound_slots
             )
 
@@ -1751,6 +1882,10 @@ class ReBotGatewayContext:
                     "detected_model": model_name,
                     "has_depth": has_depth,
                     "active": c.cam_id in active_ids,
+                    "required": c.required,
+                    "warming": c.cam_id in getattr(self.bridge.sensor_daemon, "camera_starting", ())
+                               or c.cam_id in getattr(self.bridge.sensor_daemon, "camera_warming", ()),
+                    "camera_error": getattr(self.bridge.sensor_daemon, "camera_errors", {}).get(c.cam_id, ""),
                     "is_mock": is_mock,
                     "awaiting_selection": awaiting_selection,
                     "width": int(c.width),
@@ -1800,6 +1935,8 @@ class ReBotGatewayContext:
         snap_path = save_profile_snapshot(self.profile, tag="home_pose")
         persisted = self.persist_profile()
         self.palm_v14.refresh_profile_config()
+        if hasattr(self.twin_v15, "refresh_profile_config"):
+            self.twin_v15.refresh_profile_config()
         self.twin_v15.refresh_home_pose()
         log_hub_event(
             "calibration",
@@ -1886,7 +2023,21 @@ class ReBotGatewayContext:
             raise ValueError("请先结束交互式示教或回放")
         elif sf.active_mode == ControlMode.FREE_TEACH:
             self.bridge.set_free_teach(False)
-        js = self.bridge.read_joint_state() or self.belief.joint_state
+        js = self.bridge.read_joint_state()
+        if self.bridge.backend_name == "real":
+            if (js is None or not 0 <= time.monotonic_ns() - js.monotonic_ns <= 150_000_000
+                    or not sf.can_feedback_fresh or sf.can_error or not js.motors_enabled
+                    or not np.isfinite([*js.q_act_rad, js.gripper_deg]).all()):
+                raise RuntimeError("夹爪点动需要新鲜、有效的七轴反馈")
+            try:
+                guard = self.bridge.get_tactile_guard_status()
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("无法核实夹持状态，请检查实时服务") from exc
+            if not guard.get("ok"):
+                raise RuntimeError("无法核实夹持状态，请检查实时服务")
+            if self.belief.held_object or guard.get("session_id") or guard.get("v13_held"):
+                raise RuntimeError("请先安全释放持物，再标定夹爪行程")
+        js = js or self.belief.joint_state
         cur_g = float(js.gripper_deg)
         if target_deg is not None:
             tgt = float(np.clip(float(target_deg), 0.0, 320.0))
@@ -1905,12 +2056,13 @@ class ReBotGatewayContext:
             if not _v13.ready(tac_chk):
                 raise ValueError("SEN0705 双指触觉未通过核验或离线，L0 安全门禁禁止盲闭，请先完成触觉归零与双指核验")
         ee = self.profile.primary_robot().end_effector
-        if self.bridge.backend_name == "real":
-            tgt = float(np.clip(tgt, float(ee.closed_deg), float(ee.open_deg)))
-        elif tgt < ee.closed_deg or tgt > ee.open_deg:
+        if self.bridge.backend_name != "real" and (tgt < ee.closed_deg or tgt > ee.open_deg):
             self.bridge.set_gripper_range(min(float(ee.closed_deg), tgt), max(float(ee.open_deg), tgt))
         q_cur = [float(x) for x in js.q_act_rad[:6]]
         steps = max(2, int(np.ceil(abs(tgt - cur_g) / 10.0)))
+        if self.bridge.backend_name == "mock":
+            # Allow the rate-limited mock actuator to settle, just like the real readback.
+            steps += 8
         res = self.bridge.stream_joint_trajectory(
             [q_cur] * steps,
             gripper_deg=tgt,
@@ -1924,23 +2076,43 @@ class ReBotGatewayContext:
             wait_in_mock=True,
             require_arrival=False,
         )
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "夹爪点动中止，请检查反馈和控制权")
         status_after = self.get_gripper_calib_status()
         after_g = float(status_after["current_gripper_deg"])
-        contact_stopped = bool(
-            is_closing
-            and abs(after_g - tgt) > 2.0
-            and abs(after_g - cur_g) < max(abs(tgt - cur_g) - 1.5, 0.5)
-        )
-        note = (
-            f"双指轻触/到达限位，已安全止停于 {after_g:.1f}°（可直接点击「记录闭合位」）"
-            if contact_stopped
-            else f"已到位 {after_g:.1f}°"
-        )
+        if not np.isfinite(after_g) or status_after["estop_latched"]:
+            raise RuntimeError("点动后反馈异常或安全保护已触发")
+        arrived = bool(res.get("arrived") and abs(after_g - tgt) <= 1.0)
+        contact_stopped = False
+        open_stop_hit = False
+        if is_closing and is_v13_real and not arrived:
+            pad = self.bridge.read_tactile()
+            contact_stopped = bool(_v13.ready(pad) and not pad.slip_detected
+                                   and pad.total_force_adc >= _v13.LEVELS["L4_standard"]["touch"])
+        if not is_closing and not arrived and self.bridge.backend_name == "real":
+            js_after = self.bridge.read_joint_state()
+            if js_after is not None:
+                torq_nm = float(getattr(js_after, "gripper_torque_nm", 0.0) or 0.0)
+                vel_rad_s = float(getattr(js_after, "gripper_vel_rad_s", 0.0) or 0.0)
+                open_stop_hit = bool(
+                    (math.isfinite(torq_nm) and abs(torq_nm) >= 1.2)
+                    or (after_g >= cur_g + 1.0 and abs(vel_rad_s) < 0.08)
+                )
+        if not arrived and not contact_stopped and not open_stop_hit:
+            raise RuntimeError(f"夹爪未确认到位，目标 {tgt:.1f}°，实测 {after_g:.1f}°，请检查电机反馈和触觉保护")
+        if contact_stopped:
+            note = f"检测到接触，已停止收紧，实测 {after_g:.1f}°，请核实指尖和限位"
+        elif open_stop_hit:
+            note = f"检测到机械张开限位（力矩保护已停止），当前实测 {after_g:.1f}°，可直接点击「记录张开位」"
+        else:
+            note = f"已到位 {after_g:.1f}°"
         return {
             **status_after,
             "ok": bool(res.get("ok", True)),
             "target_deg": round(tgt, 2),
+            "arrived": arrived,
             "contact_stopped": contact_stopped,
+            "mechanical_stop": open_stop_hit,
             "note": note,
         }
 
@@ -1958,16 +2130,6 @@ class ReBotGatewayContext:
         return self.get_gripper_calib_status()
 
     def _check_real_right_wall_ready(self) -> tuple[bool, str]:
-        if self.bridge.backend_name != "real":
-            return True, ""
-        sf = self.bridge.get_safety_status()
-        wall = self._get_cached_right_wall(self.profile.primary_robot())
-        if not sf.right_wall_verified:
-            return False, str(sf.right_wall_reason or "当前工作站尚未完成右侧 340 mm 现场验收")
-        if not wall.accepted:
-            return False, str(wall.acceptance_reason or "验收记录与当前装配签名不符，换装或零偏改变后需重新验收")
-        if sf.right_wall_signature and wall.signature and sf.right_wall_signature != wall.signature:
-            return False, "Gateway 与实时服务装配签名不一致，请到「电机与总线」核对右侧边界验收"
         return True, ""
 
     def save_gripper_range(
@@ -2018,31 +2180,24 @@ class ReBotGatewayContext:
             rt_sync = {"ok": False, "error": str(exc)}
         if not (isinstance(rt_sync, dict) and rt_sync.get("ok")):
             rt_err = str((rt_sync or {}).get("error") or "RT 同步夹爪行程失败")
-            if self.bridge.backend_name == "real" and changed:
-                raise RuntimeError(
-                    f"{rt_err}（当前已验收配置为 [{old_c}°, {old_o}°]，新值 [{new_c}°, {new_o}°] 会变更整机装配签名；"
-                    "请先「失能」电机后再保存并重新核对右侧边界验收；若仅需确认当前行程有效，请点击「沿用当前行程并确认」）"
-                )
             raise RuntimeError(rt_err)
 
         robot.end_effector.closed_deg = new_c
         robot.end_effector.open_deg = new_o
         robot.calibration_status.gripper_stale = False
-        if self.bridge.backend_name == "real" and changed:
-            wall = self._get_cached_right_wall(robot)
-            if robot.calibration_status.gravity_verified_digest != gravity_digest(wall.signature, robot.mit_v15):
-                robot.calibration_status.gravity_stale = True
         self.palm_v14.refresh_profile_config()
+        if hasattr(self.twin_v15, "refresh_profile_config"):
+            self.twin_v15.refresh_profile_config()
         snap_path = save_profile_snapshot(self.profile, tag="gripper_range")
         persisted = self.persist_profile()
         self._gripper_calib_draft = {"closed_deg": None, "open_deg": None}
         self.belief.update_safety(self.bridge.get_safety_status())
-        rw_ok, rw_reason = self._check_real_right_wall_ready()
+        rw_ok, rw_reason = True, ""
         log_hub_event(
             "calibration",
             "gripper_range_saved",
             level="INFO",
-            summary=f"Saved gripper range [{robot.end_effector.closed_deg:.1f}°, {robot.end_effector.open_deg:.1f}°] (changed={changed}, right_wall_verified={rw_ok})",
+            summary=f"Saved gripper range [{robot.end_effector.closed_deg:.1f}°, {robot.end_effector.open_deg:.1f}°] (changed={changed})",
             data={
                 "closed_deg": robot.end_effector.closed_deg,
                 "open_deg": robot.end_effector.open_deg,
@@ -2109,6 +2264,8 @@ class ReBotGatewayContext:
     def _on_auto_handeye_progress(self, payload: dict[str, Any]) -> None:
         with self._handeye_lock:
             prog = dict(payload)
+            if prog.get("status") == "running" and prog.get("current") == 0 and self.bridge.backend_name == "real":
+                self.companion.clear_calib_samples(mode=prog["mode"], cam_id=prog["cam_id"])
             self._handeye_session["auto_running"] = bool(prog.get("active", False))
             self._handeye_session["auto_progress"] = prog
 
@@ -2143,6 +2300,7 @@ class ReBotGatewayContext:
             "active": True,
             "cam_id": cam_id,
             "mode": sess["mode"],
+            "intrinsics": camera_intrinsics(next((c for c in self.profile.cameras if c.cam_id == cam_id), None)),
             "marker_size_m": sess["marker_size_m"],
             "aruco_dict": sess["aruco_dict"],
             "workflow_mode": sess["workflow_mode"],
@@ -2182,6 +2340,11 @@ class ReBotGatewayContext:
         sf_grav_stale = bool(getattr(sf, "gravity_stale", prof_grav_stale))
         sess["gravity_stale"] = bool(sf_grav_stale or prof_grav_stale) if self.bridge.backend_name == "real" else sf_grav_stale
         cam_cfg = next((c for c in self.profile.cameras if c.cam_id == cam_id and c.role == mode), None)
+        anchor = self.bridge.handeye_anchor
+        sess["anchor_recorded"] = bool(anchor and anchor["expires"] > time.monotonic()
+            and anchor["key"][:2] == (mode, cam_id))
+        sess["anchor_previewed"] = bool(sess["anchor_recorded"] and anchor.get("preview"))
+        sess["intrinsics_ready"] = bool(cam_cfg and (cam_cfg.driver != "uvc" or camera_intrinsics(cam_cfg)))
         sess["assembly_bound"] = bool(cam_cfg is not None and bound_handeye(self.profile, cam_cfg) is not None)
         sess["guard_reason"] = guard_reason
         sess["guard_message"] = _format_free_teach_guard_message(guard_reason)
@@ -2210,6 +2373,10 @@ class ReBotGatewayContext:
         aruco_dict: str | None = None,
     ) -> dict[str, Any]:
         with self._handeye_lock:
+            if (active is False or any(val is not None and self._handeye_session.get(key) != val
+                 for key, val in (("mode",mode),("cam_id",cam_id),("marker_size_m",marker_size_m),
+                                  ("aruco_dict",aruco_dict),("workflow_mode",workflow_mode)))):
+                self.bridge.handeye_anchor = None
             if active is not None:
                 self._handeye_session["active"] = bool(active)
                 if not active:
@@ -2247,13 +2414,52 @@ class ReBotGatewayContext:
                     "当前装配重力补偿待复核（gravity_stale=True），L0 禁止进入自由拖动。"
                     "请先完成受保护的重力补偿验证，或先失能电机并在人工托举下摆姿后直接点击「采集样本」完成手动手眼标定。"
                 )
+        session = self.get_handeye_session()
+        if session.get("auto_running"):
+            raise ValueError("请先停止自动标定")
+        if self.bridge.backend_name == "real" and session["workflow_mode"] == "auto":
+            physical_camera(self.profile,session["cam_id"],session["mode"])
         self.enter_gravity_comp_test()
         with self._handeye_lock:
             self._handeye_session["active"] = True
             self._handeye_session["stage"] = "calibrate"
-            self._handeye_session["workflow_mode"] = "manual"
+            self.bridge.handeye_anchor = None
             self._handeye_session["drag_active"] = True
         return self.get_handeye_session()
+
+    def record_handeye_anchor(self):
+        session = self.get_handeye_session()
+        if not session["drag_active"] or session.get("auto_running"):
+            raise ValueError("先开启自由拖动并将标记放在画面中心")
+        mode, cid = session["mode"], session["cam_id"]
+        cam, intr = physical_camera(self.profile, cid, mode)
+        size, dictionary = session["marker_size_m"], session["aruco_dict"]
+        self.exit_handeye_drag()
+        deadline = time.monotonic() + 3
+        message = "未收到当前相机画面"
+        first = None
+        while time.monotonic() < deadline:
+            time.sleep(.05)
+            frm = self.bridge.read_camera(cid, max_age_s=.2)
+            if frm is None:
+                continue
+            st = self.bridge.read_joint_state()
+            det = detect_aruco_marker_pose(*frm, marker_size_m=size, dict_name=dictionary, intrinsics=intr)
+            try:
+                check_capture(det, st, frm[2])
+            except ValueError as exc:
+                message, first = str(exc), None
+                continue
+            if (not first or first[2] != det["marker_id"] or
+                np.max(np.abs(np.subtract(first[1], st.q_act_rad))) > .005):
+                first = (frm[2].monotonic_ns, st.q_act_rad, det["marker_id"])
+                continue
+            if frm[2].monotonic_ns - first[0] >= 250_000_000:
+                self.bridge.handeye_anchor = dict(key=(mode,cid,size,dictionary,cam.serial,intr),
+                    marker_id=det["marker_id"], q=list(st.q_act_rad), grip=st.gripper_deg,
+                    expires=time.monotonic()+300, preview=None, id=uuid.uuid4().hex)
+                return self.get_handeye_session()
+        raise ValueError(message + "。已结束拖动，请重新开启并记录初始位置")
 
     def exit_handeye_drag(self) -> dict[str, Any]:
         self.exit_gravity_comp_test()
@@ -2276,6 +2482,8 @@ class ReBotGatewayContext:
     def start_auto_handeye(self, req: HandEyeAutoStartRequest) -> dict[str, Any]:
         is_dry = req.execution_mode == ExecutionMode.REAL_DRY_RUN
         if self.bridge.backend_name == "real" and not is_dry:
+            if req.execution_mode not in (ExecutionMode.REAL_STEP, ExecutionMode.REAL_AUTO):
+                raise ValueError("真机标定需明确选择实机执行模式")
             safety = self.bridge.get_safety_status()
             if safety.estop_latched:
                 raise ValueError("急停已锁存，无法启动自动手眼标定")
@@ -2301,8 +2509,17 @@ class ReBotGatewayContext:
             num_poses = max(4, min(10, int(req.num_poses)))
             max_speed = min(0.45, max(0.05, float(req.max_speed_rad_s)))
 
-        self.release_interactive_gravity_if_active("auto_handeye")
-        if not is_dry and req.clear_existing:
+        anchor = self.bridge.handeye_anchor
+        if self._handeye_session.get("auto_running"):
+            raise ValueError("自动采集正在运行，请等待或停止")
+        if self.bridge.backend_name == "real" and not is_dry:
+            if self._handeye_session.get("drag_active"):
+                raise ValueError("请先结束拖动或当前标定")
+            if not anchor or not anchor.get("preview") or anchor["expires"] < time.monotonic():
+                raise ValueError("请先拖动、记录初始位置并完成本次 3D 预演")
+        if not is_dry:
+            self.release_interactive_gravity_if_active("auto_handeye")
+        if not is_dry and req.clear_existing and self.bridge.backend_name != "real":
             self.companion.clear_calib_samples(mode=mode, cam_id=cam_id)
 
         from rebot_contracts import TaskNodeSpec
@@ -2319,6 +2536,7 @@ class ReBotGatewayContext:
                     kind="action",
                     plugin="calibration.auto_handeye",
                     params={
+                        "anchor_id": anchor["id"] if anchor else "",
                         "mode": mode,
                         "cam_id": cam_id,
                         "marker_size_m": marker_size_m,
@@ -2467,7 +2685,6 @@ class ReBotGatewayContext:
                 execution_mode=ExecutionMode.REAL_AUTO,
             )
             stale_calibs = self.registry.get_stale_calibrations(pctx_check, "grasp.execute_pick")
-        rw_ok, rw_reason = self._check_real_right_wall_ready()
         cands = self.belief.grasp_candidates
         top_score = float(cands[0].score) if cands else None
         return {
@@ -2493,8 +2710,7 @@ class ReBotGatewayContext:
             "tactile_warning": str(state.get("tactile_warning") or ""),
             "stale_calibrations": stale_calibs,
             "calibration_status": robot.calibration_status.model_dump(mode="json"),
-            "right_wall_verified": rw_ok,
-            "right_wall_reason": rw_reason,
+            "requires_right_wall": False,
             "updated_at": float(state.get("updated_at") or time.time()),
         }
 
@@ -2504,7 +2720,26 @@ class ReBotGatewayContext:
         *,
         trigger_redetect: bool = True,
     ) -> dict[str, Any]:
+        if {"force_control_mode", "force_tier"} & patch.keys():
+            guard = self.bridge.get_tactile_guard_status()
+            if not guard.get("ok") or guard.get("session_id") or guard.get("v13_held") or self.belief.held_object:
+                raise ValueError("夹持过程中无法切换力控模式，请先完成放置")
         cfg = self.vision_grasp_config.update(patch)
+        if any(
+            k in patch
+            for k in (
+                "grasp_xyz_offset_m",
+                "cup_grasp_xyz_offset_m",
+                "cup_radial_bias_m",
+                "place_xyz_offset_m",
+                "grasp_depth_bias_m",
+                "table_clearance_m",
+                "workspace_max_radius_m",
+                "reset_advanced",
+                "reset_cup_params",
+            )
+        ):
+            self.belief.clear_twin_rehearsal()
         with self._vision_grasp_lock:
             self._vision_grasp_state["active"] = True
             self._vision_grasp_state["last_error"] = ""
@@ -2668,34 +2903,11 @@ class ReBotGatewayContext:
             }
 
         eff_mode = self._resolve_vg_exec_mode(execution_mode)
-        if self.bridge.backend_name == "real" and eff_mode in (ExecutionMode.REAL_STEP, ExecutionMode.REAL_AUTO):
-            rw_ok, rw_reason = self._check_real_right_wall_ready()
-            if not rw_ok:
-                msg = (
-                    f"实机视觉抓取已拦截：右侧 340 mm 安全边界未通过当前装配验收（{rw_reason}）。"
-                    "请点击「前往右侧边界现场验收」核对后重试。"
-                )
-                with self._vision_grasp_lock:
-                    self._vision_grasp_state["stage"] = "error"
-                    self._vision_grasp_state["last_error"] = msg
-                    self._vision_grasp_state["updated_at"] = time.time()
-                log_hub_event(
-                    "vision_grasp",
-                    "vision_grasp_blocked_right_wall",
-                    level="WARNING",
-                    summary=msg,
-                    data={"right_wall_reason": rw_reason, "stage": "record_pose_and_detect", "mode": eff_mode.value},
-                )
-                return {
-                    "ok": False,
-                    "error": "right_wall_unverified",
-                    "right_wall_verified": False,
-                    "right_wall_reason": rw_reason,
-                    "summary": msg,
-                    "observation_pose_rad": cfg.get("observation_pose_rad"),
-                    "observation_pose_deg": deg,
-                    "vision_grasp_session": self.get_vision_grasp_session(),
-                }
+        if eff_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
+            issue = self.bridge.camera_unavailable_reason()
+            if issue or self.belief.held_object:
+                return {"ok": False, "error": "camera_unavailable" if issue else "object_held",
+                        "summary": issue or "当前仍在持物，请先安全释放"}
         pctx = PluginExecutionContext(
             bridge=self.bridge,
             belief=self.belief,
@@ -2757,32 +2969,12 @@ class ReBotGatewayContext:
         detect: bool = True,
     ) -> dict[str, Any]:
         eff_mode = self._resolve_vg_exec_mode(execution_mode)
-        if self.bridge.backend_name == "real" and eff_mode in (ExecutionMode.REAL_STEP, ExecutionMode.REAL_AUTO):
-            rw_ok, rw_reason = self._check_real_right_wall_ready()
-            if not rw_ok:
-                msg = (
-                    f"实机视觉抓取已拦截：右侧 340 mm 安全边界未通过当前装配验收（{rw_reason}）。"
-                    "请点击「前往右侧边界现场验收」核对后重试。"
-                )
-                with self._vision_grasp_lock:
-                    self._vision_grasp_state["stage"] = "error"
-                    self._vision_grasp_state["last_error"] = msg
-                    self._vision_grasp_state["updated_at"] = time.time()
-                log_hub_event(
-                    "vision_grasp",
-                    "vision_grasp_blocked_right_wall",
-                    level="WARNING",
-                    summary=msg,
-                    data={"right_wall_reason": rw_reason, "stage": "move_observe_and_detect", "mode": eff_mode.value},
-                )
-                return {
-                    "ok": False,
-                    "error": "right_wall_unverified",
-                    "right_wall_verified": False,
-                    "right_wall_reason": rw_reason,
-                    "summary": msg,
-                    "vision_grasp_session": self.get_vision_grasp_session(),
-                }
+        if eff_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
+            issue = self.bridge.camera_unavailable_reason()
+            if issue:
+                return {"ok": False, "error": "camera_unavailable", "summary": issue, "message": issue}
+            if self.belief.held_object:
+                return {"ok": False, "error": "object_held", "summary": "当前仍在持物，请先安全释放"}
         self.release_interactive_gravity_if_active("vision_grasp_move_observe")
         cfg = self.vision_grasp_config.snapshot()
         obs_q = cfg.get("observation_pose_rad")
@@ -2922,7 +3114,15 @@ class ReBotGatewayContext:
         return self.vision_grasp_move_observe_and_detect(execution_mode=execution_mode, detect=True)
 
     @visual_grasp_scope()
-    def vision_grasp_execute(
+    def vision_grasp_execute(self, req=None, *, execution_mode=None):
+        if not self._gripper_action_lock.acquire(blocking=False):
+            return {"ok": False, "error": "gripper_busy", "summary": "夹爪动作或视觉抓取尚未完成"}
+        try:
+            return self._execute_visual_grasp(req, execution_mode=execution_mode)
+        finally:
+            self._gripper_action_lock.release()
+
+    def _execute_visual_grasp(
         self,
         req: dict[str, Any] | None = None,
         *,
@@ -2945,6 +3145,12 @@ class ReBotGatewayContext:
         cfg = self.vision_grasp_config.update(patch) if patch else self.vision_grasp_config.snapshot()
 
         eff_mode = self._resolve_vg_exec_mode(execution_mode)
+        if eff_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
+            issue = self.bridge.camera_unavailable_reason()
+            if issue:
+                return {"ok": False, "error": "camera_unavailable", "summary": issue, "message": issue}
+            if self.belief.held_object:
+                return {"ok": False, "error": "object_held", "summary": "当前仍在持物，请先安全释放"}
         move_obs_first = (
             bool(payload["move_to_observe_first"])
             if payload.get("move_to_observe_first") is not None
@@ -2978,33 +3184,8 @@ class ReBotGatewayContext:
                 vision_config_store=self.vision_grasp_config,
             )
 
-            # Fail fast BEFORE moving the arm or running perception if right-wall acceptance or required calibrations are missing.
+            # Fail fast BEFORE moving the arm or running perception if required calibrations are missing.
             if self.bridge.backend_name == "real" and eff_mode in (ExecutionMode.REAL_STEP, ExecutionMode.REAL_AUTO):
-                rw_ok, rw_reason = self._check_real_right_wall_ready()
-                if not rw_ok:
-                    msg = (
-                        f"实机视觉抓取已拦截：右侧 340 mm 安全边界未通过当前装配验收（{rw_reason}）。"
-                        "请点击「前往右侧边界现场验收」核对后重试。"
-                    )
-                    with self._vision_grasp_lock:
-                        self._vision_grasp_state["stage"] = "error"
-                        self._vision_grasp_state["last_error"] = msg
-                        self._vision_grasp_state["updated_at"] = time.time()
-                    log_hub_event(
-                        "vision_grasp",
-                        "vision_grasp_blocked_right_wall",
-                        level="WARNING",
-                        summary=msg,
-                        data={"right_wall_reason": rw_reason, "stage": "execute", "mode": eff_mode.value},
-                    )
-                    return {
-                        "ok": False,
-                        "error": "right_wall_unverified",
-                        "right_wall_verified": False,
-                        "right_wall_reason": rw_reason,
-                        "summary": msg,
-                        "vision_grasp_session": self.get_vision_grasp_session(),
-                    }
                 stale_calibs = self.registry.get_stale_calibrations(pctx, "grasp.execute_pick")
                 if stale_calibs:
                     label_map = {
@@ -3135,6 +3316,11 @@ class ReBotGatewayContext:
                         + (float(best_obj.position_base_m[1]) - sy) ** 2
                         + (float(best_obj.position_base_m[2]) - sz) ** 2
                     ) ** 0.5
+                    if (self.bridge.backend_name == "real" and eff_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP)
+                            and (not same_label or not dist <= .15)):
+                        self.belief.update_grasps([])
+                        self.belief.clear_twin_rehearsal()
+                        return {"ok": False, "error": "target_changed", "summary": "无法确认原目标，请重新选择"}
                     if dist <= 0.15 and (same_label or dist <= 0.10):
                         target_q = f"#{best_obj.obj_id}"
                     if not target_q and hasattr(self, "vision_grasp_config"):
@@ -3144,6 +3330,15 @@ class ReBotGatewayContext:
                 self.registry.execute_plugin("perception.update_obstacles", pctx, {"exclude_label": target_q})
 
             if skip_replan and preselected_grasp is not None and not need_detect_cycle:
+                if self.bridge.backend_name == "real" and eff_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP):
+                    from rebot_grasp_plugins.grasp_planner import target_position_issue
+                    issue = "抓姿与当前目标不匹配，请重新识别并规划"
+                    if snap_obj is not None and self.belief.grasp_target_id == snap_obj.obj_id:
+                        issue = target_position_issue(snap_obj, self.profile.primary_robot())
+                    if issue:
+                        self.belief.update_grasps([])
+                        self.belief.clear_twin_rehearsal()
+                        return {"ok": False, "error": "invalid_grasp_target", "summary": issue}
                 plan_res_ok = True
                 resolved_lbl = snap_obj.label if snap_obj is not None else (target_q or "target")
                 plan_res_data: dict[str, Any] = {
@@ -3198,6 +3393,8 @@ class ReBotGatewayContext:
             }
             if self.belief.selected_grasp is not None:
                 pick_params["grasp_id"] = self.belief.selected_grasp.grasp_id
+            if payload.get("force_control_mode"):
+                pick_params["force_control_mode"] = payload["force_control_mode"]
             if payload.get("force_tier"):
                 pick_params["force_tier"] = payload["force_tier"]
             pick_res = self.registry.execute_plugin("grasp.execute_pick", pctx, pick_params)
@@ -3225,6 +3422,8 @@ class ReBotGatewayContext:
                         "motion_speed": motion_speed,
                         "max_speed_rad_s": speed_prof["transit_rad_s"],
                         "cbf_enabled": cbf_enabled,
+                        "place_xyz_offset_m": cfg.get("place_xyz_offset_m", [0.0, 0.0, 0.0]),
+                        "table_clearance_m": cfg.get("table_clearance_m"),
                         "return_to_observe": bool(payload.get("return_to_observe", True)),
                     },
                 )
@@ -3240,7 +3439,9 @@ class ReBotGatewayContext:
                 final_summary = f"{pick_res.summary} -> {place_res.summary}"
 
             self.belief.clear_twin_rehearsal()
+            self.world_watcher.deactivate(clear_belief=True)
             with self._vision_grasp_lock:
+                self._vision_grasp_state["active"] = False
                 self._vision_grasp_state["stage"] = "done"
                 self._vision_grasp_state["at_observe_pose"] = returned_obs_final
                 self._vision_grasp_state["at_home"] = returned_obs_final
@@ -3256,6 +3457,17 @@ class ReBotGatewayContext:
                 "place": place_res_data,
                 "vision_grasp_session": self.get_vision_grasp_session(),
             }
+
+    def close_vision_grasp_session(self, *, clear_detections: bool = True) -> dict[str, Any]:
+        with self._vision_grasp_lock:
+            cur_stage = str(self._vision_grasp_state.get("stage") or "idle")
+            if cur_stage not in ("executing", "teaching_pose", "moving_observe"):
+                self._vision_grasp_state["active"] = False
+                self._vision_grasp_state["stage"] = "idle"
+                self._vision_grasp_state["updated_at"] = time.time()
+        if clear_detections and cur_stage not in ("executing", "teaching_pose", "moving_observe"):
+            self.world_watcher.deactivate(clear_belief=True)
+        return self.get_vision_grasp_session()
 
     @visual_grasp_scope()
     def vision_grasp_rehearse(self, req: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -3592,6 +3804,10 @@ class ReBotGatewayContext:
             self._handeye_session["stage"] = "calibrate"
             self._handeye_session["mode"] = mode
             self._handeye_session["cam_id"] = cam_id
+        physical = self.bridge.backend_name == "real" or not self.bridge.mock_sensors
+        intr = physical_camera(self.profile, cam_id, mode)[1] if physical else None
+        previous = self.companion.get_calib_samples(mode=mode, cam_id=cam_id)
+        locked_id = previous[0].get("marker_id") if physical and previous else None
         marker_info = None
         frm = self.bridge.read_camera(cam_id, max_age_s=None if self.bridge.mock_sensors else 2.0)
         if frm is not None:
@@ -3602,16 +3818,26 @@ class ReBotGatewayContext:
                     depth_m,
                     meta,
                     marker_size_m=resolved_size,
-                    dict_name=resolved_dict,
+                    dict_name=resolved_dict, intrinsics=intr, marker_id=locked_id,
                 )
             except Exception:
                 marker_info = None
+        st = self.bridge.read_joint_state() if physical else None
+        if physical:
+            if not frm:
+                raise ValueError("相机无新鲜图像")
+            check_capture(marker_info, st, frm[2], locked_id, previous)
+            if previous and (previous[0].get("marker_size_m"), previous[0].get("dict_name")) != (resolved_size, resolved_dict):
+                raise ValueError("标记参数已改变，请清空旧样本")
         self._on_handeye_live_detection(cam_id, marker_info)
         sample = self.companion.capture_calib_sample(
             label=label,
             cam_id=cam_id,
             mode=mode,
             marker_info=marker_info,
+            q_act_rad=st.q_act_rad if st else None,
+            tcp_pos_m=st.tcp_pos_m if st else None,
+            tcp_quat_wxyz=st.tcp_quat_wxyz if st else None,
             source="manual",
         )
         return {
@@ -3642,6 +3868,8 @@ class ReBotGatewayContext:
         cam_model, cam_serial = self._resolve_camera_meta(resolved_cam)
 
         is_real_mode = (self.bridge.backend_name == "real") or (not self.bridge.mock_sensors)
+        if self.bridge.backend_name == "real" and self.bridge.mock_sensors:
+            raise ValueError("真机标定禁止使用模拟相机")
         samples = self.companion.get_calib_samples(mode=resolved_mode, cam_id=resolved_cam)
         if exclude_sample_indices:
             excl = {int(x) for x in exclude_sample_indices}
@@ -3691,8 +3919,9 @@ class ReBotGatewayContext:
                 t_l6_g = None
 
         if len(aruco_samples) >= 4:
-            marker_source = "real_aruco_3d"
-            data_source = "real_aruco_3d"
+            marker_source = data_source = "real_aruco_3d" if self.bridge.backend_name=="real" else "sim_synthetic"
+            if is_real_mode:
+                force_save = False
             has_quats = all("marker_cam_quat_wxyz" in s and "tcp_quat_wxyz" in s for s in aruco_samples)
             if resolved_mode == "eye_in_hand" and has_quats:
                 try:
@@ -3711,63 +3940,15 @@ class ReBotGatewayContext:
                 except ValueError as exc:
                     raise ValueError(f"AX=XB 手眼求解失败: {exc}") from exc
             elif resolved_mode == "eye_to_hand" and has_quats:
-                try:
-                    res = solve_handeye_eth_axxb(
-                        aruco_samples,
-                        cam_id=resolved_cam,
-                        compensation_m=comp_tuple,
-                        data_source=data_source,
-                        force_save=force_save,
-                        camera_model=cam_model,
-                        camera_serial=cam_serial,
-                        marker_size_m=resolved_size,
-                        aruco_dict=resolved_dict,
-                    )
-                except ValueError:
-                    pts_cam = np.asarray([[float(v) for v in s["marker_cam_xyz"][:3]] for s in aruco_samples], dtype=np.float64)
-                    pts_target = np.asarray([[float(v) for v in s["tcp_pos_m"][:3]] for s in aruco_samples], dtype=np.float64)
-                    res = solve_handeye_eye_to_hand(
-                        pts_cam,
-                        pts_target,
-                        cam_id=resolved_cam,
-                        compensation_m=comp_tuple,
-                        data_source=data_source,
-                        force_save=force_save,
-                        camera_model=cam_model,
-                        camera_serial=cam_serial,
-                        marker_size_m=resolved_size,
-                        aruco_dict=resolved_dict,
-                    )
+                intr = physical_camera(self.profile, resolved_cam, resolved_mode)[1] if is_real_mode else None
+                if is_real_mode and any((s.get("marker_id"), s.get("marker_size_m"), s.get("dict_name"), s.get("intrinsics"))
+                    != (aruco_samples[0]["marker_id"], resolved_size, resolved_dict, intr) for s in aruco_samples):
+                    raise ValueError("标记 ID、尺寸、字典或内参不一致，请重新采集")
+                res = solve_handeye_eth_axxb(aruco_samples, cam_id=resolved_cam, compensation_m=comp_tuple,
+                    data_source=data_source, force_save=False, camera_model=cam_model, camera_serial=cam_serial,
+                    marker_size_m=resolved_size, aruco_dict=resolved_dict, intrinsics=intr)
             else:
-                pts_cam = np.asarray([[float(v) for v in s["marker_cam_xyz"][:3]] for s in aruco_samples], dtype=np.float64)
-                pts_target = np.asarray([[float(v) for v in s["tcp_pos_m"][:3]] for s in aruco_samples], dtype=np.float64)
-                if resolved_mode == "eye_to_hand":
-                    res = solve_handeye_eye_to_hand(
-                        pts_cam,
-                        pts_target,
-                        cam_id=resolved_cam,
-                        compensation_m=comp_tuple,
-                        data_source=data_source,
-                        force_save=force_save,
-                        camera_model=cam_model,
-                        camera_serial=cam_serial,
-                        marker_size_m=resolved_size,
-                        aruco_dict=resolved_dict,
-                    )
-                else:
-                    res = solve_handeye_rigid(
-                        pts_cam,
-                        pts_target,
-                        cam_id=resolved_cam,
-                        mode="eye_in_hand",
-                        compensation_m=comp_tuple,
-                        data_source=data_source,
-                        force_save=force_save,
-                        camera_model=cam_model,
-                        camera_serial=cam_serial,
-                        marker_size_m=resolved_size,
-                        aruco_dict=resolved_dict,
-                    )
+                raise ValueError("手眼标定需要完整的标记和末端旋转姿态，请重新采集")
             samples_used = len(aruco_samples)
         else:
             if is_real_mode:
@@ -4707,9 +4888,9 @@ class ReBotGatewayContext:
         base = dict(self.get_gravity_comp_test_status())
         robot = self.profile.primary_robot()
         sf = self.bridge.get_safety_status()
-        wall = self._get_cached_right_wall(robot)
-        wall_ok = bool(wall.accepted) if self.bridge.backend_name == "real" else True
-        wall_reason = "" if wall_ok else str(getattr(wall, "acceptance_reason", "") or "右墙现场验收尚未通过")
+        sig = assembly_gravity_signature(robot)
+        wall_ok = True
+        wall_reason = ""
         stage1_ready = not bool(sf.gravity_stale) if self.bridge.backend_name == "real" else True
         motors_enabled = bool(sf.motors_enabled)
         estop_or_m6 = bool(sf.estop_latched or sf.m6_fault_latched)
@@ -4723,18 +4904,16 @@ class ReBotGatewayContext:
             invalidation_reason = f"安全故障已锁存（{sf.estop_source or sf.m6_reason or 'ESTOP'}），请先排除并手动复位"
         elif not stage1_ready:
             invalidation_reason = "阶段一重力补偿待复核，请先完成静态重力辨识与悬停验证"
-        elif not wall_ok:
-            invalidation_reason = f"右墙 40mm 现场验收未通过：{wall_reason}"
         elif cand_pending:
             invalidation_reason = "已完成 ③ 1.0x 正式辨识，候选模型已暂存，请点击「④ 验证并应用候选模型」热生效至 RT"
         elif isinstance(session, dict) and session:
             sess_key = session.get("key")
-            sess_epoch = sess_key[6] if isinstance(sess_key, tuple) and len(sess_key) > 6 else None
+            sess_epoch = sess_key[3] if isinstance(sess_key, tuple) and len(sess_key) > 3 else None
             sess_sig = sess_key[2] if isinstance(sess_key, tuple) and len(sess_key) > 2 else None
             if self.bridge.backend_name == "real" and sess_epoch is not None and sess_epoch != sf.safety_fault_epoch:
                 invalidation_reason = "安全状态周期已变化（如触发急停或复位），请重新执行 ① 离线安全预检"
-            elif sess_sig is not None and sess_sig != wall.signature:
-                invalidation_reason = "装配或右墙参数已变更，请重新执行 ① 离线安全预检"
+            elif sess_sig is not None and sess_sig != sig:
+                invalidation_reason = "装配或动力学参数已变更，请重新执行 ① 离线安全预检"
             else:
                 preflight_valid = True
                 half_speed_passed = bool(session.get("passed"))
@@ -4791,10 +4970,6 @@ class ReBotGatewayContext:
             is_real = self.bridge.backend_name == "real"
             if is_real and (robot.calibration_status.gravity_stale or sf.gravity_stale):
                 raise RuntimeError("阶段一重力补偿待复核，禁止启用阶段二动力学候选模型")
-            if is_real:
-                wall = self._get_cached_right_wall(robot)
-                if not wall.accepted or (sf.right_wall_signature and sf.right_wall_signature != wall.signature):
-                    raise RuntimeError(f"右墙验收未通过或与当前装配不一致：{wall.acceptance_reason}")
 
             cand = self._read_staged_dynamics_candidate(include_pi_phys=True)
             if cand is None:
@@ -4910,7 +5085,7 @@ class ReBotGatewayContext:
         )
         persisted = self.persist_profile() if persist else False
         return {
-            **self.get_gravity_comp_test_status(),
+            **self.get_dynamics_status(),
             "applied_to_rt": bool(isinstance(rt_res, dict) and rt_res.get("ok")),
             "profile_persisted": persisted,
             "updated_fields": list(patch.keys()),
@@ -5098,7 +5273,49 @@ class ReBotGatewayContext:
 
     def get_tactile_calib_session(self) -> dict[str, Any]:
         with self._tactile_calib_lock:
-            return dict(self._tactile_calib_session)
+            snap = dict(self._tactile_calib_session)
+            slip_mon = getattr(self, "_tactile_slip_monitor_state", None)
+        if slip_mon and slip_mon.get("active"):
+            try:
+                f = self.bridge.read_tactile()
+                if f is not None and f.sensor_ok:
+                    ref = slip_mon["ref"]
+                    ref_f = max(float(ref["total_force"]), 1.0)
+                    cop_l = float(f.cop_left_rc[1]) if float(f.left_force_adc) >= 40.0 else None
+                    cop_r = float(f.cop_right_rc[1]) if float(f.right_force_adc) >= 40.0 else None
+                    cow_l = float(f.cop_left_rc[0]) if float(f.left_force_adc) >= 40.0 else None
+                    cow_r = float(f.cop_right_rc[0]) if float(f.right_force_adc) >= 40.0 else None
+                    dl = max(
+                        abs(cop_l - ref["cop_l"]) if (cop_l is not None and ref["cop_l"] is not None) else 0.0,
+                        abs(cop_r - ref["cop_r"]) if (cop_r is not None and ref["cop_r"] is not None) else 0.0,
+                    )
+                    dw = max(
+                        abs(cow_l - ref["cow_l"]) if (cow_l is not None and ref["cow_l"] is not None) else 0.0,
+                        abs(cow_r - ref["cow_r"]) if (cow_r is not None and ref["cow_r"] is not None) else 0.0,
+                    )
+                    drop = max(0.0, (ref_f - float(f.total_force_adc)) / ref_f)
+                    slip_mon["max_cop_l"] = max(slip_mon["max_cop_l"], dl)
+                    slip_mon["max_cop_w"] = max(slip_mon["max_cop_w"], dw)
+                    slip_mon["max_drop_ratio"] = max(slip_mon["max_drop_ratio"], drop)
+                    if dl >= 0.38 or dw >= 0.45 or drop >= 0.20:
+                        if not slip_mon["triggered"]:
+                            slip_mon["triggered"] = True
+                            slip_mon["first_reason"] = (
+                                "cop_length_shift" if dl >= 0.38 else ("cop_width_shift" if dw >= 0.45 else "force_drop")
+                            )
+                    snap["slip_live"] = {
+                        "active": True,
+                        "ref_force": round(ref_f, 1),
+                        "cur_force": round(float(f.total_force_adc), 1),
+                        "max_cop_l": round(float(slip_mon["max_cop_l"]), 2),
+                        "max_cop_w": round(float(slip_mon["max_cop_w"]), 2),
+                        "max_drop_ratio": round(float(slip_mon["max_drop_ratio"]), 3),
+                        "triggered": bool(slip_mon["triggered"]),
+                        "first_reason": str(slip_mon["first_reason"]),
+                    }
+            except Exception:
+                pass
+        return snap
 
     def get_gripper_check_session(self) -> dict[str, Any]:
         with self._gripper_check_lock:
@@ -5108,6 +5325,7 @@ class ReBotGatewayContext:
         with self._ws_teach_lock:
             teach = dict(self._ws_teach_state)
         return {
+            "progress":getattr(self.belief,"contact_progress",{}),
             "config": self.skill_config_store.snapshot(),
             "teach_state": teach,
             "handover_waiting": bool(getattr(self.belief, "handover_waiting", False)),
@@ -5436,11 +5654,156 @@ class ReBotGatewayContext:
         return {"ok": True, "run_id": run_id, "sorting_session": self.get_sorting_session_state(), "graph_state": self.engine.snapshot()}
 
     def get_eskf_tracking_state(self) -> dict[str, Any]:
-        return self.eskf_session.status_dict()
+        state = self.eskf_session.status_dict()
+        if state["running"]:
+            state.update(self.video.tracking_stats(state["cam_id"]))
+        return state
+
+    def _read_proc_cpu_mem(self) -> dict[str, Any]:
+        import shutil as _shutil
+
+        out: dict[str, Any] = {
+            "cpu_pct": None,
+            "mem_total_mb": None,
+            "mem_used_mb": None,
+            "mem_pct": None,
+            "rss_mb": None,
+            "disk_free_gb": None,
+            "disk_used_pct": None,
+            "gpu_util_pct": None,
+            "vram_used_mb": None,
+            "vram_total_mb": None,
+        }
+        try:
+            stat_line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+            nums = [int(x) for x in stat_line.split()[1:9]]
+            total = sum(nums)
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            prev = getattr(self, "_last_cpu_sample", None)
+            self._last_cpu_sample = (total, idle)
+            if prev is not None and total > prev[0]:
+                out["cpu_pct"] = round(100.0 * (1.0 - (idle - prev[1]) / float(total - prev[0])), 1)
+        except Exception:
+            pass
+        try:
+            mem: dict[str, int] = {}
+            for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    mem[parts[0][:-1]] = int(parts[1])
+            tot_kb = mem.get("MemTotal", 0)
+            avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
+            if tot_kb > 0:
+                used_kb = max(0, tot_kb - avail_kb)
+                out["mem_total_mb"] = round(tot_kb / 1024.0, 1)
+                out["mem_used_mb"] = round(used_kb / 1024.0, 1)
+                out["mem_pct"] = round(100.0 * used_kb / tot_kb, 1)
+        except Exception:
+            pass
+        try:
+            for ln in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("VmRSS:"):
+                    out["rss_mb"] = round(int(ln.split()[1]) / 1024.0, 1)
+                    break
+        except Exception:
+            pass
+        try:
+            du = _shutil.disk_usage(get_hub_log_root())
+            out["disk_free_gb"] = round(du.free / (1024.0 ** 3), 2)
+            out["disk_used_pct"] = round(100.0 * du.used / max(1, du.total), 1)
+        except Exception:
+            pass
+        return out
+
+    def _maybe_run_scheduled_log_cleanup(self) -> dict[str, Any] | None:
+        try:
+            policy = load_retention_policy()
+            if not policy.get("enabled", True):
+                return None
+            if self._retention_check_interval_override_s is not None:
+                interval_s = max(0.05, float(self._retention_check_interval_override_s))
+            else:
+                interval_s = max(60.0, float(policy.get("check_interval_minutes", 30)) * 60.0)
+            now_m = time.monotonic()
+            if (now_m - self._last_retention_sweep_mono) < interval_s:
+                return None
+            self._last_retention_sweep_mono = now_m
+            return run_log_cleanup(dry_run=False, trigger="scheduled")
+        except Exception as exc:
+            log_hub_event("hub_logging", "log_retention_error", level="WARNING", summary=f"Scheduled log cleanup failed: {exc}")
+            return None
+
+    def _sys_health_loop(self) -> None:
+        tick = 0
+        while not self.shutdown_event.is_set():
+            wait_s = 5.0
+            if self._retention_check_interval_override_s is not None:
+                wait_s = min(5.0, max(0.05, float(self._retention_check_interval_override_s)))
+            if self.shutdown_event.wait(timeout=wait_s):
+                break
+            tick += 1
+            if self._retention_check_interval_override_s is not None or tick % 6 == 0:
+                self._maybe_run_scheduled_log_cleanup()
+            if wait_s < 4.9 and tick % max(1, int(round(5.0 / wait_s))) != 0:
+                continue
+            try:
+                sf = self.bridge.get_safety_status()
+                cams = self.get_cameras_runtime_summary(refresh_usb=False)
+                cam_states = {
+                    c["cam_id"]: {
+                        "active": bool(c.get("active")),
+                        "warming": bool(c.get("warming")),
+                        "error": str(c.get("camera_error") or ""),
+                    }
+                    for c in cams
+                }
+                tf = None
+                try:
+                    tf = self.bridge.read_tactile()
+                except Exception:
+                    pass
+                tactile_info = {
+                    "ok": bool(tf and getattr(tf, "sensor_ok", False)),
+                    "pair_valid": bool(tf and getattr(tf, "pair_valid", False)),
+                    "total_adc": round(float(tf.total_force_adc), 1) if (tf and np.isfinite(tf.total_force_adc)) else None,
+                    "age_ms": round((time.monotonic_ns() - int(tf.monotonic_ns)) / 1e6, 2) if (tf and getattr(tf, "monotonic_ns", 0)) else None,
+                    "slip": bool(tf and getattr(tf, "slip_detected", False)),
+                } if tf is not None else {"ok": None}
+                log_health_sample(
+                    "hub_health",
+                    {
+                        "rt_connected": bool(sf.rt_connected),
+                        "motors_enabled": bool(sf.motors_enabled),
+                        "estop_latched": bool(sf.estop_latched),
+                        "m6_fault_latched": bool(sf.m6_fault_latched),
+                        "active_mode": sf.active_mode.name,
+                        "lease_holder": str(sf.active_lease.holder or ""),
+                        "cameras": cam_states,
+                        "tactile": tactile_info,
+                        "vision_lifecycle": self.vision_lifecycle.status_dict() if hasattr(self, "vision_lifecycle") else {},
+                        "eskf_active": bool(getattr(self.eskf_session, "_active", False)),
+                    },
+                    subsystem="gateway",
+                )
+            except Exception:
+                pass
+            if tick % 2 == 0:
+                try:
+                    res = self._read_proc_cpu_mem()
+                    res["mcap_recording"] = bool(self.recorder.is_recording)
+                    res["graph_status"] = str(self.engine.snapshot().get("status") or "idle")
+                    log_health_sample("system_resources", res, subsystem="system")
+                except Exception:
+                    pass
 
     def start(self) -> None:
         self._stopped = False
         self.shutdown_event.clear()
+        if not hasattr(self, "incident_mgr") or self.incident_mgr is None:
+            self.incident_mgr = IncidentManager(pre_s=5.0, post_s=3.0, coalesce_s=3.0, marker_callback=self.recorder.record_fault_marker)
+        else:
+            self.incident_mgr.set_marker_callback(self.recorder.record_fault_marker)
+        t_start = time.perf_counter()
         log_hub_event(
             "gateway",
             "context_starting",
@@ -5454,28 +5817,60 @@ class ReBotGatewayContext:
                 "port": self.port,
             },
         )
+        phase_ms: dict[str, float] = {}
         try:
+            t0 = time.perf_counter()
             self.bridge.start()
+            phase_ms["bridge_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
             active_cam_ids = set(self.bridge.active_camera_ids())
             for cam in self.profile.cameras:
                 if cam.cam_id in active_cam_ids and cam.mount_slot in ("wrist", "front", "side"):
                     self._session_bound_slots.add(cam.mount_slot)
+            t0 = time.perf_counter()
             self.video.start()
             self.mobile_watchdog.start()
             self.voice.start()
             self.world_watcher.start()
+            self.vision_lifecycle.start()
             self.discovery.start()
             if self.bridge.embedded:
                 self.motors.can_setup.start()
+            phase_ms["services_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
         except Exception as exc:
             log_hub_event("gateway", "context_start_failed", level="ERROR", summary=f"Gateway start failed: {exc}", exc=exc)
             raise
+        try:
+            rob = self.profile.primary_robot()
+            update_session_meta({
+                "app_version": APP_VERSION,
+                "assembly_hash": str(rob.assets.compiled_hash or ""),
+                "calibration": {
+                    "tactile_v13_version": str(getattr(v13, "VERSION", "")),
+                    "gravity_stale": bool(rob.calibration_status.gravity_stale),
+                    "gravity_verified_digest": str(rob.calibration_status.gravity_verified_digest or ""),
+                    "open_deg": float(rob.end_effector.open_deg),
+                    "closed_deg": float(rob.end_effector.closed_deg),
+                },
+                "devices": {
+                    "cameras_active": list(self.bridge.active_camera_ids()),
+                    "end_effector": str(self.profile.assembly.end_effector or ""),
+                    "tactile_sensor": bool(rob.end_effector.tactile_sensor),
+                    "mock_sensors": bool(self.bridge.mock_sensors),
+                },
+                "startup_phase_ms": phase_ms,
+            })
+        except Exception:
+            pass
+        self._last_retention_sweep_mono = time.monotonic()
+        self._sys_health_thread = threading.Thread(target=self._sys_health_loop, daemon=True, name="rebot-sys-health")
+        self._sys_health_thread.start()
         log_hub_event(
             "gateway",
             "context_started",
             level="INFO",
+            duration_ms=(time.perf_counter() - t_start) * 1000.0,
             summary=f"ReBotGatewayContext ready (cameras={self.bridge.active_camera_ids()}, plugins={len(self.registry.list_manifests())})",
-            data={"cameras": self.bridge.active_camera_ids(), "plugins": len(self.registry.list_manifests())},
+            data={"cameras": self.bridge.active_camera_ids(), "plugins": len(self.registry.list_manifests()), "phase_timings_ms": phase_ms},
         )
 
     def stop(self) -> None:
@@ -5502,9 +5897,24 @@ class ReBotGatewayContext:
         self.teach.shutdown()
         if hasattr(self, "eskf_session") and self.eskf_session is not None:
             self.eskf_session.stop()
+            fp = getattr(self.eskf_session, "fp_client", None)
+            if fp is not None and hasattr(fp, "stop_server"):
+                try:
+                    fp.stop_server()
+                except Exception:
+                    pass
         self.world_watcher.stop()
+        if hasattr(self, "vision_lifecycle") and self.vision_lifecycle is not None:
+            self.vision_lifecycle.stop(unload=True)
         if self.recorder.is_recording:
             self.recorder.stop()
+        if hasattr(self, "incident_mgr") and self.incident_mgr is not None:
+            try:
+                self.incident_mgr.flush_pending(exit_reason="gateway_stop")
+            except Exception:
+                pass
+        if hasattr(self, "_sys_health_thread") and self._sys_health_thread is not None:
+            self._sys_health_thread.join(timeout=0.5)
         self.voice.stop()
         self.mobile_watchdog.stop()
         self.engine.cancel()
@@ -5526,16 +5936,283 @@ class ReBotGatewayContext:
 def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = False) -> FastAPI:
     """Create the unified ReBot Hub FastAPI application."""
 
+    from .motion import MotionBroker, guarded, group, requires_card
+    from rebot_contracts.authorization import motion_approval, reviewed_plan, reviewed_gate
+
+    motion = MotionBroker(ctx)
+    ctx.agent.propose_motion = lambda path, source: motion.propose(path, "语音或文字")
+    ctx.agent.propose_graph = lambda graph_id, mode: motion.propose("agent/approve", "语音或远程",
+        {"graph_id": graph_id, "execution_mode": mode})
+    ctx.bridge.operator_required = True
+
+    class _PulseAggregator:
+        """Aggregate high-frequency control heartbeats into periodic summary events."""
+
+        def __init__(self, flush_interval_s: float = 15.0) -> None:
+            self._lock = threading.Lock()
+            self._flush_interval_s = flush_interval_s
+            self._buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+        def record_ok(self, path: str, session_id: str, scope: str, latency_ms: float) -> None:
+            now_m = time.monotonic()
+            key = (path, session_id[:12] if session_id else "", scope or "")
+            emit_doc: dict[str, Any] | None = None
+            with self._lock:
+                b = self._buckets.get(key)
+                if b is None:
+                    self._buckets[key] = {
+                        "count": 1,
+                        "timeout_count": 0,
+                        "last_mono": now_m,
+                        "first_mono": now_m,
+                        "max_gap_ms": 0.0,
+                        "latencies": [latency_ms],
+                    }
+                    return
+                gap_ms = max(0.0, (now_m - b["last_mono"]) * 1000.0)
+                b["last_mono"] = now_m
+                b["count"] += 1
+                if gap_ms > b["max_gap_ms"]:
+                    b["max_gap_ms"] = gap_ms
+                if gap_ms > 500.0:
+                    b["timeout_count"] += 1
+                if len(b["latencies"]) < 256:
+                    b["latencies"].append(latency_ms)
+                if (now_m - b["first_mono"]) >= self._flush_interval_s:
+                    emit_doc = self._pop_summary_locked(key, b, now_m)
+            if emit_doc is not None:
+                self._emit(emit_doc)
+
+        def flush_key(self, path: str = "", session_id: str = "") -> None:
+            sid_p = session_id[:12] if session_id else ""
+            now_m = time.monotonic()
+            emits: list[dict[str, Any]] = []
+            with self._lock:
+                keys = [k for k in self._buckets if (not path or k[0] == path) and (not sid_p or k[1] == sid_p)]
+                for k in keys:
+                    emits.append(self._pop_summary_locked(k, self._buckets[k], now_m))
+            for doc in emits:
+                self._emit(doc)
+
+        def _pop_summary_locked(self, key: tuple[str, str, str], b: dict[str, Any], now_m: float) -> dict[str, Any]:
+            self._buckets.pop(key, None)
+            lats = sorted(float(x) for x in b["latencies"])
+            n = len(lats)
+            p50 = lats[n // 2] if n else 0.0
+            p95 = lats[min(n - 1, int(n * 0.95))] if n else 0.0
+            mx = lats[-1] if n else 0.0
+            return {
+                "path": key[0],
+                "session_prefix": key[1],
+                "scope": key[2],
+                "count": b["count"],
+                "window_s": round(max(0.0, now_m - b["first_mono"]), 2),
+                "max_gap_ms": round(b["max_gap_ms"], 2),
+                "timeout_count": b["timeout_count"],
+                "latency_p50_ms": round(p50, 2),
+                "latency_p95_ms": round(p95, 2),
+                "latency_max_ms": round(mx, 2),
+            }
+
+        @staticmethod
+        def _emit(doc: dict[str, Any]) -> None:
+            log_hub_event(
+                "gateway.motion",
+                "motion_pulse_summary",
+                level="WARNING" if doc["timeout_count"] > 0 else "INFO",
+                summary=(
+                    f"Heartbeat summary {doc['path']}: count={doc['count']} "
+                    f"max_gap={doc['max_gap_ms']}ms p95={doc['latency_p95_ms']}ms timeouts={doc['timeout_count']}"
+                ),
+                data=doc,
+            )
+
+    _pulse_agg = _PulseAggregator()
+    _client_err_dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+    _client_err_lock = threading.Lock()
+
+    def _safe_extract_error(response: Any) -> tuple[str, str]:
+        """Extract `(reason_code, detail)` safely from a FastAPI/Starlette error response."""
+        body = getattr(response, "body", None)
+        if not body or len(body) > 65_536:
+            return "", ""
+        try:
+            payload = json.loads(body)
+        except Exception:
+            return "", ""
+        if not isinstance(payload, dict):
+            return "", ""
+        det = payload.get("detail")
+        if isinstance(det, dict):
+            rc = str(det.get("code") or det.get("reason_code") or "")
+            msg = str(det.get("detail") or det.get("message") or det.get("error") or rc)
+            if det.get("proposal") and isinstance(det["proposal"], dict):
+                return rc or "confirmation_required", msg
+            return rc[:80], msg[:400]
+        rc = str(payload.get("reason_code") or payload.get("code") or payload.get("error") or "")
+        msg = str(det if det is not None else (payload.get("summary") or payload.get("message") or rc))
+        return rc[:80], msg[:400]
+
+    def _request_source_label(request: Request) -> str:
+        cli = request.headers.get("x-rebot-client", "").strip().lower()
+        if cli == "desktop":
+            return "desktop"
+        if cli == "mobile":
+            return "mobile"
+        if request.headers.get("x-rebot-source"):
+            return str(request.headers.get("x-rebot-source"))[:40]
+        host = request.client.host if request.client else ""
+        return "local_web" if host in ("127.0.0.1", "::1", "localhost", "testclient") else "remote_web"
+
+    async def watch_sessions():
+        while not ctx.shutdown_event.is_set():
+            await asyncio.sleep(.075)
+            if motion.owner:
+                try:
+                    await asyncio.to_thread(motion.release, expired_only=True)
+                except Exception as exc:
+                    log_hub_event("gateway", "session_release_failed", level="ERROR", exc=exc)
+
+    def _install_asyncio_exception_handler() -> None:
+        loop = asyncio.get_running_loop()
+        orig = loop.get_exception_handler()
+
+        def _handler(lp: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+            exc = context.get("exception")
+            msg = str(context.get("message") or "Unhandled asyncio exception")
+            if exc is not None or "exception" in msg.lower():
+                log_hub_event(
+                    "gateway.asyncio",
+                    "asyncio_unhandled_exception",
+                    level="ERROR",
+                    summary=msg[:400],
+                    reason_code=type(exc).__name__ if exc else "asyncio_error",
+                    exc=exc,
+                )
+            if orig is not None:
+                orig(lp, context)
+
+        loop.set_exception_handler(_handler)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        _install_asyncio_exception_handler()
+        watchdog = asyncio.create_task(watch_sessions())
+        log_hub_event("gateway", "lifespan_started", level="INFO", summary="FastAPI lifespan active")
         try:
             yield
         finally:
             ctx.shutdown_event.set()
+            _pulse_agg.flush_key()
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
+            await asyncio.to_thread(motion.release, reason="gateway_shutdown")
             if manage_lifecycle:
                 ctx.stop()
+            mark_session_clean_shutdown("gateway_lifespan_exit")
+
+    class OperationRoute(APIRoute):
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+            async def record_failure(request):
+                path = self.path.removeprefix("/api/")
+                data = {}
+                started_session = False
+                plan = gate = None
+                real = ctx.bridge.backend_name == "real" and request.method == "POST"
+                sid = request.headers.get("x-rebot-session", "")
+                approval = ""
+                if real and path == "robot/safe_home":
+                    check_home_latch(ctx.bridge.get_safety_status())
+                if real and guarded(path) and path != "motors/right_wall/brake_probe/start":
+                    try:
+                        data = await request.json() if await request.body() else {}
+                        if not isinstance(data, dict):
+                            raise ValueError("动作参数必须是对象")
+                        pause_only = (path == "teach/replay/toggle_pause" and
+                                      ctx.teach.status_dict().get("replaying"))
+                        live_frame = (path == "twin/teleop/operator" and
+                                      (data.get("action") == "pulse" or (data.get("action") == "preview"
+                                       and ctx.twin_v15.status_dict().get("armed"))))
+                        if not pause_only and (live_frame or requires_card(path, data)):
+                            key = request.headers.get("x-rebot-approval", "")
+                            try:
+                                require_local_operator(request)
+                                local = bool(sid) and request.headers.get("x-rebot-client") == "desktop"
+                            except HTTPException:
+                                local = False
+                            query = request.url.query
+                            scope = group(path, data)
+                            if path == "twin/teleop/operator":
+                                # An operator frame has a 250 ms deadline. Never queue or replay
+                                # it after a modal dialog. The session is authorized separately.
+                                if not local or not await asyncio.to_thread(motion.heartbeat, sid, "twin"):
+                                    raise HTTPException(409, "请先确认本机孪生控制会话，再按住操作")
+                                approval = sid
+                            elif key:
+                                if not local:
+                                    raise HTTPException(403, "真机动作只允许本机确认")
+                                ticket = await asyncio.to_thread(motion.consume, key, sid, path, data, query)
+                                approval = ticket.approval_id
+                                if path in ("graph/run", "agent/approve"):
+                                    plan = ticket.detail["plan"]
+                                elif path in ("graph/resume", "graph/step"):
+                                    gate = (ticket.run_id, ticket.detail["node"], ticket.detail["gate"])
+                                started_session = bool(motion.owner and motion.owner[0] == sid)
+                            elif local and scope and await asyncio.to_thread(motion.heartbeat, sid, scope):
+                                approval = sid
+                            else:
+                                proposal = await asyncio.to_thread(motion.propose, path,
+                                    "本机" if local else "远程", data, query, sid if local else "")
+                                if not local:
+                                    proposal = {k: proposal[k] for k in ("approval_id", "path", "expires_in_s")}
+                                raise HTTPException(428, dict(code="confirmation_required",
+                                    local=local, proposal=proposal))
+                    except (ValueError, TypeError, AttributeError) as exc:
+                        raise HTTPException(422, str(exc)) from exc
+                gate_token = reviewed_gate.set(gate)
+                plan_token = reviewed_plan.set(plan)
+                token = motion_approval.set(approval)
+                try:
+                    response = await handler(request)
+                except BaseException:
+                    if started_session:
+                        await asyncio.to_thread(motion.release, sid)
+                    raise
+                finally:
+                    motion_approval.reset(token)
+                    reviewed_plan.reset(plan_token)
+                    reviewed_gate.reset(gate_token)
+                if real and response.status_code < 400:
+                    motion.stopped(path, data, sid)
+                    if path in ("graph/pause", "graph/cancel") and motion.graph_owner:
+                        await asyncio.to_thread(motion.release)
+                body = getattr(response, "body", None)
+                if (request.method == "POST" and response.status_code == 200 and response.media_type == "application/json"
+                        and body and len(body) <= 512_000
+                        and request.url.path not in ("/api/twin/teleop/operator", "/api/motion/session/pulse")):
+                    try:
+                        payload = json.loads(body)
+                    except ValueError:
+                        return response
+                    if isinstance(payload, dict) and payload.get("ok") is False:
+                        if started_session:
+                            await asyncio.to_thread(motion.release, sid, reason="operation_failed")
+                        detail = payload.get("summary") or payload.get("message") or payload.get("detail") or payload.get("error")
+                        rc = str(payload.get("reason_code") or payload.get("code") or payload.get("error") or "business_failed")[:80]
+                        log_hub_event(
+                            "gateway.http",
+                            "operation_failed",
+                            level="WARNING",
+                            summary=f"{request.url.path} [{rc}] {str(detail)[:400]}",
+                            reason_code=rc,
+                            data={"path": request.url.path, "error": str(payload.get("error", ""))[:160], "reason_code": rc},
+                        )
+                return response
+            return record_failure
 
     app = FastAPI(title="ReBot Hub Gateway", version=APP_VERSION, lifespan=lifespan)
+    app.router.route_class = OperationRoute
     _ALLOWED_CORS_ORIGINS = [
         "http://127.0.0.1:8080",
         "http://localhost:8080",
@@ -5620,75 +6297,526 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                     )
 
         t_req = time.perf_counter()
-        try:
-            response = await call_next(request)
-        except Exception as exc:
-            elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
-            log_hub_event(
-                "gateway.http",
-                "unhandled_exception",
-                level="ERROR",
-                summary=f"{request.method} {request.url.path} crashed after {elapsed_ms}ms: {exc}",
-                data={"method": request.method, "path": request.url.path, "elapsed_ms": elapsed_ms},
-                exc=exc,
-            )
-            raise
-        elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
         p = request.url.path
         is_mutation = request.method.upper() not in ("GET", "HEAD", "OPTIONS")
         is_stream = p.startswith("/api/video/") or p.startswith("/ws/") or p.endswith("/stream")
-        if response.status_code >= 500:
-            log_hub_event(
-                "gateway.http",
-                "http_5xx",
-                level="ERROR",
-                summary=f"{request.method} {p} -> {response.status_code} ({elapsed_ms}ms)",
-                data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms},
-            )
-        elif response.status_code >= 400:
-            log_hub_event(
-                "gateway.http",
-                "http_4xx",
-                level="WARNING",
-                summary=f"{request.method} {p} -> {response.status_code} ({elapsed_ms}ms)",
-                data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms},
-            )
-        elif is_mutation and p not in ("/api/logs/client", "/api/twin/teleop/command"):
-            log_hub_event(
-                "gateway.http",
-                "http_mutation",
-                level="INFO",
-                summary=f"{request.method} {p} -> {response.status_code} ({elapsed_ms}ms)",
-                data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms},
-            )
-        elif not is_stream and elapsed_ms > 500.0:
-            log_hub_event(
-                "gateway.http",
-                "http_slow",
-                level="WARNING",
-                summary=f"Slow GET {p} -> {response.status_code} ({elapsed_ms}ms)",
-                data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms},
-            )
-        if p in ("/", "/mobile", "/mobile/") or p.endswith(".html"):
-            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-            response.headers["Pragma"] = "no-cache"
-        return response
+        is_pulse = p == "/api/motion/session/pulse"
+        is_log_api = p.startswith("/api/logs/")
+        timer = PhaseTimer()
+        request.state.phase_timer = timer
+        req_id = request.headers.get("x-rebot-request-id", "").strip()
+        trace_id = request.headers.get("x-rebot-trace-id", "").strip() or new_trace_id()
+        op_id = "" if (is_pulse or is_stream or is_log_api or not is_mutation) else allocate_op_id()
+        src = _request_source_label(request)
+        q_params = {k: v for k, v in request.query_params.items()} if request.query_params else None
+
+        with log_context(trace_id=trace_id, op_id=op_id, request_id=req_id, source=src):
+            try:
+                response = await call_next(request)
+            except Exception as exc:
+                elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
+                log_hub_event(
+                    "gateway.http",
+                    "unhandled_exception",
+                    level="ERROR",
+                    summary=f"{request.method} {p} crashed after {elapsed_ms}ms: {exc}",
+                    reason_code=f"unhandled_{type(exc).__name__}",
+                    duration_ms=elapsed_ms,
+                    data={"method": request.method, "path": p, "elapsed_ms": elapsed_ms, "query": q_params},
+                    exc=exc,
+                )
+                if is_mutation and not is_pulse:
+                    log_operation(
+                        f"{request.method} {p}",
+                        status="failed",
+                        reason_code=f"unhandled_{type(exc).__name__}",
+                        summary=str(exc)[:300],
+                        duration_ms=elapsed_ms,
+                        params=q_params,
+                        phase_timings_ms=timer.snapshot() or None,
+                    )
+                raise
+
+            elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
+            phases = timer.snapshot()
+            try:
+                response.headers["X-ReBot-Trace-Id"] = trace_id
+                if op_id:
+                    response.headers["X-ReBot-Op-Id"] = op_id
+            except Exception:
+                pass
+
+            if is_pulse and response.status_code == 200:
+                sid = request.headers.get("x-rebot-session", "")
+                scope = motion.owner[1] if (motion.owner and motion.owner[0] == sid) else ""
+                body_bytes = getattr(response, "body", b"")
+                ok_flag = True
+                if body_bytes and b'"ok":false' in body_bytes.replace(b" ", b""):
+                    ok_flag = False
+                if ok_flag:
+                    _pulse_agg.record_ok(p, sid, scope, elapsed_ms)
+            elif response.status_code == 428:
+                # Normal local-operator confirmation challenge -> INFO, never pollutes errors.log
+                rc, msg = _safe_extract_error(response)
+                log_hub_event(
+                    "gateway.approval",
+                    "approval_challenge",
+                    level="INFO",
+                    summary=f"{request.method} {p} -> 428 confirmation_required ({elapsed_ms}ms)",
+                    reason_code=rc or "confirmation_required",
+                    duration_ms=elapsed_ms,
+                    data={"method": request.method, "path": p, "status": 428, "elapsed_ms": elapsed_ms, "detail": msg},
+                )
+            elif response.status_code >= 500:
+                rc, msg = _safe_extract_error(response)
+                log_hub_event(
+                    "gateway.http",
+                    "http_5xx",
+                    level="ERROR",
+                    summary=f"{request.method} {p} -> {response.status_code} ({elapsed_ms}ms): {msg}",
+                    reason_code=rc or f"http_{response.status_code}",
+                    duration_ms=elapsed_ms,
+                    data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms, "detail": msg, "query": q_params, "phase_timings_ms": phases or None},
+                )
+                if not is_pulse and not is_log_api:
+                    log_operation(
+                        f"{request.method} {p}",
+                        status="failed",
+                        http_status=response.status_code,
+                        reason_code=rc or f"http_{response.status_code}",
+                        summary=msg,
+                        duration_ms=elapsed_ms,
+                        params=q_params,
+                        phase_timings_ms=phases or None,
+                    )
+            elif response.status_code >= 400:
+                rc, msg = _safe_extract_error(response)
+                log_hub_event(
+                    "gateway.http",
+                    "http_4xx",
+                    level="WARNING",
+                    summary=f"{request.method} {p} -> {response.status_code} ({elapsed_ms}ms): {msg}",
+                    reason_code=rc or f"http_{response.status_code}",
+                    duration_ms=elapsed_ms,
+                    data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms, "detail": msg, "query": q_params, "phase_timings_ms": phases or None},
+                )
+                if not is_pulse and not is_log_api:
+                    log_operation(
+                        f"{request.method} {p}",
+                        status="rejected" if response.status_code in (401, 403) else "failed",
+                        http_status=response.status_code,
+                        reason_code=rc or f"http_{response.status_code}",
+                        summary=msg,
+                        duration_ms=elapsed_ms,
+                        params=q_params,
+                        phase_timings_ms=phases or None,
+                    )
+            elif is_mutation and p not in ("/api/logs/client", "/api/twin/teleop/command", "/api/twin/teleop/operator"):
+                log_hub_event(
+                    "gateway.http",
+                    "http_mutation",
+                    level="INFO",
+                    summary=f"{request.method} {p} -> {response.status_code} ({elapsed_ms}ms)",
+                    duration_ms=elapsed_ms,
+                    data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms, "query": q_params, "phase_timings_ms": phases or None},
+                )
+                biz_status = "succeeded"
+                biz_rc = ""
+                biz_msg = ""
+                body_b = getattr(response, "body", None)
+                if body_b and len(body_b) <= 65_536 and response.media_type == "application/json":
+                    try:
+                        pl = json.loads(body_b)
+                        if isinstance(pl, dict):
+                            if pl.get("ok") is False:
+                                biz_status = "failed"
+                                biz_rc = str(pl.get("reason_code") or pl.get("error") or "business_failed")[:80]
+                                biz_msg = str(pl.get("detail") or pl.get("summary") or pl.get("message") or "")[:300]
+                            elif pl.get("status") in ("running", "accepted", "queued") or pl.get("starting") is True:
+                                biz_status = "accepted"
+                    except Exception:
+                        pass
+                log_operation(
+                    f"{request.method} {p}",
+                    status=biz_status,
+                    http_status=response.status_code,
+                    reason_code=biz_rc,
+                    summary=biz_msg,
+                    duration_ms=elapsed_ms,
+                    params=q_params,
+                    phase_timings_ms=phases or None,
+                )
+            elif not is_stream and elapsed_ms > 500.0:
+                log_hub_event(
+                    "gateway.http",
+                    "http_slow",
+                    level="WARNING",
+                    summary=f"Slow {request.method} {p} -> {response.status_code} ({elapsed_ms}ms)",
+                    reason_code="slow_http_request",
+                    duration_ms=elapsed_ms,
+                    data={"method": request.method, "path": p, "status": response.status_code, "elapsed_ms": elapsed_ms, "phase_timings_ms": phases or None},
+                )
+            if p in ("/", "/mobile", "/mobile/") or p.endswith(".html"):
+                response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+                response.headers["Pragma"] = "no-cache"
+            return response
 
     # ── Hub Runtime Diagnostics Logs (`hub_log/`) ─────────────────────────
+    def require_local_operator(request: Request, *, read=False) -> None:
+        # This gateway also serves LAN clients and has permissive CORS for mobile.
+        host = request.headers.get("host", "")
+        origin = request.headers.get("origin", "")
+        if read and not origin and request.headers.get("sec-fetch-site") == "same-origin":
+            origin = f"http://{host}"
+        allowed_hosts = {f"{name}:{ctx.port}" for name in ("localhost", "127.0.0.1", "[::1]")}
+        allowed_origins = {f"http://{h}" for h in allowed_hosts} | {
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        }
+        is_loopback = bool(request.client and request.client.host in ("127.0.0.1", "::1"))
+        fetch_site = request.headers.get("sec-fetch-site", "same-origin")
+        is_tauri_or_dev = origin in ("tauri://localhost", "http://tauri.localhost", "http://localhost:5173", "http://127.0.0.1:5173")
+        if (
+            not is_loopback
+            or host not in allowed_hosts
+            or origin not in allowed_origins
+            or (fetch_site != "same-origin" and not is_tauri_or_dev)
+            or any(h in request.headers for h in ("forwarded", "x-forwarded-for", "x-forwarded-host"))
+            or request.headers.get("x-rebot-simulate-remote") == "1"
+        ):
+            raise HTTPException(403, "仅允许本机同源 ReBot Hub 页面操作")
+
+    def _require_local_logs_access(request: Request) -> None:
+        if os.environ.get("REBOT_LOGS_ALLOW_REMOTE", "").strip() == "1":
+            return
+        client_host = request.client.host if request.client else ""
+        sim_remote = request.headers.get("x-rebot-simulate-remote", "").strip() == "1"
+        is_local = (client_host in ("127.0.0.1", "::1", "localhost", "testclient")) and not sim_remote
+        if not is_local:
+            raise HTTPException(status_code=403, detail="运行日志详情与诊断包导出默认仅限本机访问")
+
+    def _retention_preview_counts(plan: dict[str, Any]) -> dict[str, int]:
+        return {
+            "sessions_count": len(plan.get("sessions_to_delete") or []),
+            "shards_count": len(plan.get("active_shards_to_delete") or []),
+            "safety_files_count": len(plan.get("safety_files_to_delete") or []),
+            "total_freed_bytes": int(plan.get("total_freed_bytes") or 0),
+        }
+
     @app.get("/api/logs/sessions")
-    def api_logs_sessions(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    def api_logs_sessions(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
         return {"ok": True, "sessions": list_log_sessions(limit=limit)}
+
+    @app.get("/api/logs/retention")
+    def api_logs_retention_get(request: Request) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        policy = load_retention_policy()
+        storage = get_log_storage_stats()
+        plan = evaluate_cleanup_plan(policy=policy)
+        return {"ok": True, "policy": policy, "storage": storage, "preview": _retention_preview_counts(plan)}
+
+    @app.post("/api/logs/retention")
+    async def api_logs_retention_post(request: Request) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        require_local_operator(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid retention policy payload")
+        reset = bool(body.get("reset", False))
+        patch = body.get("patch") if isinstance(body.get("patch"), dict) else {k: v for k, v in body.items() if k != "reset"}
+        policy = save_retention_policy(patch, reset=reset)
+        storage = get_log_storage_stats()
+        plan = evaluate_cleanup_plan(policy=policy)
+        log_hub_event("hub_logging", "retention_policy_updated", level="INFO", summary=f"Updated retention policy (enabled={policy['enabled']}, days={policy['max_age_days']}, keep={policy['keep_sessions']}, max_mb={policy['max_total_mb']})", data=policy)
+        return {"ok": True, "policy": policy, "storage": storage, "preview": _retention_preview_counts(plan)}
+
+    @app.post("/api/logs/cleanup")
+    async def api_logs_cleanup(request: Request) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        require_local_operator(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        dry_run = bool(body.get("dry_run", True))
+        override_keys = ("max_age_days", "keep_sessions", "max_total_mb", "include_legacy_timestamped", "clean_safety_events", "active_session_cap_ratio")
+        override = {k: body[k] for k in override_keys if k in body and body[k] is not None}
+        result = run_log_cleanup(policy=override or None, dry_run=dry_run, trigger="manual_policy")
+        return {
+            "ok": True,
+            "result": result,
+            "storage": get_log_storage_stats(),
+            "sessions": list_log_sessions(limit=50),
+        }
+
+    @app.post("/api/logs/sessions/delete_batch")
+    async def api_logs_sessions_delete_batch(request: Request) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        require_local_operator(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid delete payload")
+        delete_all_closed = bool(body.get("delete_all_closed", False))
+        raw_ids = body.get("session_ids") or []
+        if not isinstance(raw_ids, list):
+            raise HTTPException(status_code=400, detail="session_ids must be a list")
+        try:
+            res = delete_log_sessions([str(x) for x in raw_ids], delete_all_closed=delete_all_closed)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return {
+            **res,
+            "storage": get_log_storage_stats(),
+            "sessions": list_log_sessions(limit=50),
+        }
+
+    @app.delete("/api/logs/sessions/{session_id}")
+    def api_logs_session_delete(request: Request, session_id: str) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        require_local_operator(request)
+        try:
+            res = delete_log_sessions([session_id])
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        if not res["deleted"] and res["skipped"]:
+            raise HTTPException(status_code=409, detail=res["skipped"][0]["reason"])
+        return {
+            "ok": True,
+            "deleted": res["deleted"],
+            "freed_bytes": res["freed_bytes"],
+            "storage": get_log_storage_stats(),
+            "sessions": list_log_sessions(limit=50),
+        }
+
+    @app.post("/api/logs/sessions/{session_id}/pin")
+    async def api_logs_session_pin(request: Request, session_id: str) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        require_local_operator(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        pinned = bool(body.get("pinned", True)) if isinstance(body, dict) else True
+        try:
+            res = set_session_pinned(session_id, pinned)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        return {
+            **res,
+            "storage": get_log_storage_stats(),
+            "sessions": list_log_sessions(limit=50),
+        }
 
     @app.get("/api/logs/tail")
     def api_logs_tail(
+        request: Request,
         file: str = Query(default="hub.log"),
         lines: int = Query(default=120, ge=1, le=2000),
         session: str = Query(default="latest"),
     ) -> dict[str, Any]:
+        _require_local_logs_access(request)
         try:
             return read_log_tail(filename=file, lines=lines, session=session)
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/logs/summary")
+    def api_logs_summary(
+        request: Request,
+        session: str = Query(default="latest"),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        from rebot_contracts import resolve_session_dir
+        from rebot_contracts.diagnosis_engine import analyze_session, write_session_reports
+
+        try:
+            if refresh:
+                write_session_reports(resolve_session_dir(session))
+            return {"ok": True, **analyze_session(session=session)}
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/logs/events")
+    def api_logs_events(
+        request: Request,
+        session: str = Query(default="latest"),
+        subsystem: str = Query(default=""),
+        level: str = Query(default=""),
+        trace_id: str = Query(default=""),
+        run_id: str = Query(default=""),
+        reason_code: str = Query(default=""),
+        q: str = Query(default=""),
+        since_ts: float | None = Query(default=None),
+        until_ts: float | None = Query(default=None),
+        include_normal_428: bool = Query(default=True),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        from rebot_contracts.diagnosis_engine import query_events
+
+        try:
+            return query_events(
+                session=session,
+                subsystem=subsystem,
+                level=level,
+                trace_id=trace_id,
+                run_id=run_id,
+                reason_code=reason_code,
+                q=q,
+                since_ts=since_ts,
+                until_ts=until_ts,
+                include_normal_428=include_normal_428,
+                limit=limit,
+                offset=offset,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/logs/operations")
+    def api_logs_operations(
+        request: Request,
+        session: str = Query(default="latest"),
+        status: str = Query(default=""),
+        subsystem: str = Query(default=""),
+        q: str = Query(default=""),
+        failed_only: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        from rebot_contracts.diagnosis_engine import query_operations
+
+        try:
+            return query_operations(
+                session=session,
+                status=status,
+                subsystem=subsystem,
+                q=q,
+                failed_only=failed_only,
+                limit=limit,
+                offset=offset,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/logs/trace/{trace_id}")
+    def api_logs_trace(
+        request: Request,
+        trace_id: str,
+        session: str = Query(default="latest"),
+    ) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        from rebot_contracts.diagnosis_engine import trace_operation
+
+        try:
+            return trace_operation(trace_id, session=session)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/logs/incidents")
+    def api_logs_incidents(
+        request: Request,
+        session: str = Query(default="latest"),
+    ) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        from rebot_contracts.diagnosis_engine import list_incidents
+
+        return {"ok": True, "session_id": session, "incidents": list_incidents(session=session)}
+
+    @app.get("/api/logs/incidents/{incident_id}")
+    def api_logs_incident_detail(
+        request: Request,
+        incident_id: str,
+        session: str = Query(default="latest"),
+        max_points: int = Query(default=480, ge=20, le=2000),
+    ) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        from rebot_contracts.diagnosis_engine import load_incident_detail
+
+        try:
+            return load_incident_detail(incident_id, session=session, max_points=max_points)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/logs/diagnosis")
+    def api_logs_diagnosis(
+        request: Request,
+        session: str = Query(default="latest"),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        _require_local_logs_access(request)
+        from rebot_contracts import resolve_session_dir
+        from rebot_contracts.diagnosis_engine import analyze_session, render_diagnosis_markdown, write_session_reports
+
+        try:
+            if refresh:
+                write_session_reports(resolve_session_dir(session))
+            analysis = analyze_session(session=session)
+            return {"ok": True, "session_id": analysis["session_id"], "analysis": analysis, "markdown": render_diagnosis_markdown(analysis)}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/logs/export")
+    def api_logs_export(
+        request: Request,
+        session: str = Query(default="latest"),
+        include_mcap: bool = Query(default=False),
+    ) -> Any:
+        _require_local_logs_access(request)
+        import tempfile
+        from fastapi.responses import FileResponse
+        from rebot_contracts.diagnosis_engine import export_sanitized_bundle
+
+        try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="rebot_diag_"))
+            out_zip = export_sanitized_bundle(
+                session=session,
+                output_path=tmp_dir / f"rebot_diag_{Path(session).name}.zip",
+                include_mcap=include_mcap,
+            )
+            return FileResponse(
+                path=str(out_zip),
+                media_type="application/zip",
+                filename=out_zip.name,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/logs/artifact")
+    def api_logs_artifact(
+        request: Request,
+        artifact_id: str = Query(...),
+        session: str = Query(default="latest"),
+    ) -> Any:
+        _require_local_logs_access(request)
+        from fastapi.responses import FileResponse
+        from rebot_contracts.diagnosis_engine import analyze_session
+
+        try:
+            analysis = analyze_session(session=session)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        match = next((a for a in (analysis.get("artifacts") or []) if a.get("artifact_id") == artifact_id), None)
+        if not match:
+            raise HTTPException(status_code=404, detail="Artifact not found")
+        ap = Path(str(match.get("path") or ""))
+        if not ap.is_file():
+            raise HTTPException(status_code=404, detail="Artifact file missing")
+        return FileResponse(path=str(ap), filename=ap.name)
 
     @app.post("/api/logs/client")
     async def api_logs_client(request: Request) -> dict[str, Any]:
@@ -5697,27 +6825,74 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         except Exception:
             body = {}
         lvl = str(body.get("level", "ERROR")).upper()
+        if lvl == "WARN":
+            lvl = "WARNING"
+        if lvl not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+            lvl = "ERROR"
         msg = str(body.get("message", ""))[:1000]
         src = str(body.get("source", "web_client"))[:120]
+        detail_obj = body.get("detail")
+        err_type = str(body.get("error_type") or (detail_obj.get("name") if isinstance(detail_obj, dict) else "") or "")[:80]
+        loc = str(body.get("location") or (detail_obj.get("stack", "").splitlines()[0] if isinstance(detail_obj, dict) and isinstance(detail_obj.get("stack"), str) and detail_obj.get("stack") else ""))[:120]
+        sig = (src, err_type or lvl, (loc or msg)[:120])
+        now_m = time.monotonic()
+        repeat_count = 1
+        first_ts = time.time()
+        with _client_err_lock:
+            entry = _client_err_dedup.get(sig)
+            if entry and (now_m - entry["last_mono"]) < 60.0:
+                entry["count"] += 1
+                entry["last_mono"] = now_m
+                entry["last_ts"] = time.time()
+                if entry["count"] not in (2, 5, 10, 20, 50, 100) and entry["count"] % 100 != 0:
+                    return {"ok": True, "deduplicated": True, "repeat_count": entry["count"]}
+                repeat_count = entry["count"]
+                first_ts = entry["first_ts"]
+            else:
+                if len(_client_err_dedup) > 256:
+                    _client_err_dedup.clear()
+                _client_err_dedup[sig] = {"first_ts": first_ts, "last_ts": first_ts, "last_mono": now_m, "count": 1}
+        suffix = f" (repeat={repeat_count})" if repeat_count > 1 else ""
         log_hub_event(
             "web_client",
             "client_log",
-            level=lvl if lvl in ("DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL") else "ERROR",
-            summary=f"[{src}] {msg}",
-            data={"source": src, "detail": body.get("detail")},
+            level=lvl,
+            summary=f"[{src}] {msg}{suffix}",
+            reason_code=err_type or "client_error",
+            source=src,
+            data={
+                "source": src,
+                "error_type": err_type,
+                "location": loc,
+                "detail": detail_obj,
+                "repeat_count": repeat_count,
+                "first_ts": round(first_ts, 3),
+                "last_ts": round(time.time(), 3),
+            },
         )
-        return {"ok": True}
+        return {"ok": True, "repeat_count": repeat_count}
 
     # ── Health, Network Discovery, LAN Auth & Pairing ─────────────────────
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
+        rt = ctx.bridge.is_rt_connected() and ctx.bridge.get_safety_status().rt_connected
+        cameras = ctx.get_cameras_runtime_summary(refresh_usb=False)
+        missing = [c["cam_id"] for c in cameras if c["required"] and
+                   (not c["active"] or c["warming"] or c["camera_error"])]
+        errors = {c["cam_id"]: c["camera_error"] for c in cameras if c["camera_error"]}
         return {
+            "ready": rt,
+            "startup_stage": ("rt_offline" if not rt else "degraded" if errors else
+                              "cameras_starting" if any(c["warming"] for c in cameras) else
+                              "degraded" if missing else "ready"),
+            "missing_required_cameras": missing,
+            "camera_errors": errors,
             "ok": True,
             "version": APP_VERSION,
             "pid": os.getpid(),
             "profile_id": ctx.profile.profile_id,
             "backend": ctx.bridge.backend_name,
-            "rt_connected": ctx.bridge.is_rt_connected(),
+            "rt_connected": rt,
             "plugins": len(ctx.registry.list_manifests()),
             "skills": len(ctx.skill_loader.list_skills()),
             "cameras": ctx.bridge.active_camera_ids(),
@@ -5754,7 +6929,8 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         }
 
     @app.post("/api/security/auth")
-    def api_security_auth_set(req: AuthPolicyRequest) -> dict[str, Any]:
+    def api_security_auth_set(request: Request, req: AuthPolicyRequest) -> dict[str, Any]:
+        require_local_operator(request)
         ctx.auth_enforced = bool(req.auth_enforced)
         return {
             "ok": True,
@@ -5829,6 +7005,99 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def _serialize_camera_list() -> list[dict[str, Any]]:
         return ctx.get_cameras_runtime_summary(refresh_usb=False)
 
+    tactile_cache = {}
+    tactile_cache_lock = threading.Lock()
+
+    def tactile_snapshot():
+        now = time.monotonic()
+        if now - tactile_cache.get("at", -1.0) > 0.05 and tactile_cache_lock.acquire(False):
+
+            def refresh_guard():
+                try:
+                    guard = ctx.bridge.get_tactile_guard_status()
+                    tactile_cache.update(guard=guard, at=time.monotonic())
+                except Exception:
+                    tactile_cache.update(guard={"ok": False}, at=time.monotonic())
+                finally:
+                    tactile_cache_lock.release()
+
+            threading.Thread(target=refresh_guard, name="tactile-status", daemon=True).start()
+        cfg_snap = {
+            k: v
+            for k, v in ctx.vision_grasp_config.snapshot().items()
+            if k in TactileConfigRequest.model_fields
+        }
+        merged_guard = (
+            dict(tactile_cache.get("guard", {}))
+            if now - tactile_cache.get("at", -1.0) < 0.3
+            else {"ok": False}
+        )
+        if not merged_guard.get("session_id"):
+            cfg_tier = str(cfg_snap.get("force_tier") or merged_guard.get("active_tier") or "L4_standard")
+            if cfg_tier == "auto":
+                merged_guard["auto_mode"] = True
+                manual_req = cfg_snap.get("stepless_target_force_adc")
+                merged_guard["target_force_adc"] = float(manual_req) if manual_req is not None else None
+            elif cfg_tier in v13.LEVELS:
+                eff_target, eff_peak, eff_hold = v13.LEVELS[cfg_tier]["effective"]
+                merged_guard["auto_mode"] = False
+                merged_guard["active_tier"] = cfg_tier
+                merged_guard["target_force_adc"] = float(eff_target)
+                merged_guard["max_peak_taxel_adc"] = float(eff_peak)
+                merged_guard["max_hold_force_adc"] = float(eff_hold)
+        return {
+            "max_target_adc": 12500 if ctx.profile.primary_robot().tactile_enhanced_limits else 8000,
+            "gravity_ff_available": ctx.profile.primary_robot().tactile_gravity_ff,
+            **merged_guard,
+            "sampling": getattr(ctx.bridge.sensor_daemon, "tactile_rates", {}),
+            "calibration": getattr(ctx.bridge.sensor_daemon, "tare_status", {}),
+            "config": cfg_snap,
+        }
+
+    @app.post("/api/tactile/config")
+    def tactile_config(req: TactileConfigRequest):
+        status = ctx.bridge.get_tactile_guard_status()
+        if not status.get("ok") or status.get("session_id") != req.session_id:
+            raise HTTPException(409, "触觉会话已变更或不可用")
+        patch = req.model_dump(exclude_unset=True, exclude={"session_id"})
+        try:
+            if req.session_id:
+                if set(patch) != {"stepless_target_force_adc"} or status.get("phase") != "HOLDING":
+                    raise HTTPException(409, "持物时仅允许微调目标力")
+                result = ctx.bridge.set_tactile_config(
+                    session_id=req.session_id, manual_target_force_adc=req.stepless_target_force_adc
+                )
+                if not result.get("ok"):
+                    raise HTTPException(409, result.get("error", "触觉控制器拒绝修改"))
+                return result
+            if (
+                patch.get("gravity_feedforward_enabled")
+                and not ctx.profile.primary_robot().tactile_gravity_ff
+            ):
+                raise HTTPException(409, "工作站未启用重力前馈")
+            if status.get("v13_held") or ctx.belief.held_object:
+                raise HTTPException(409, "持物期间力控模式已锁定")
+            config = ctx.vision_grasp_config.update(patch)
+            eff_tier = config.get("force_tier")
+            if eff_tier == "auto" or eff_tier in v13.LEVELS:
+                try:
+                    ctx.bridge.set_tactile_config(force_tier=str(eff_tier))
+                    tactile_cache.pop("at", None)
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "config": {k: v for k, v in config.items() if k in TactileConfigRequest.model_fields},
+            }
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/tactile/memory")
+    def tactile_memory(limit: int = Query(20, ge=1, le=100)):
+        from rebot_grasp_plugins.force_policy import GraspMemoryStore
+
+        return {"items": GraspMemoryStore().list_recent(limit)}
+
     @app.get("/api/state")
     def api_state() -> dict[str, Any]:
         ctx.belief.update_vram_status(ctx.vram.status_dict())
@@ -5837,6 +7106,8 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         snap["profile_id"] = ctx.profile.profile_id
         snap["assembly_hash"] = ctx.profile.primary_robot().assets.compiled_hash
         snap["has_tactile"] = bool(ctx.profile.primary_robot().end_effector.tactile_sensor)
+        _ee = ctx.profile.primary_robot().end_effector
+        snap["gripper_range"] = {"closed_deg": float(_ee.closed_deg), "open_deg": float(_ee.open_deg)}
         snap["backend"] = ctx.bridge.backend_name
         snap["mock_sensors"] = bool(ctx.bridge.mock_sensors)
         snap["cameras"] = _serialize_camera_list()
@@ -5848,6 +7119,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         snap["pointcloud_meta"] = ctx.video.pointcloud_meta()
         snap["voice"] = ctx.voice.status().model_dump(mode="json")
         snap["world_watcher"] = ctx.world_watcher.status_dict()
+        snap["vision_models"] = ctx.vision_lifecycle.status_dict()
         snap["free_teach"] = ctx.teach.status_dict()
         snap["gravity_comp_test"] = ctx.get_gravity_comp_test_status()
         snap["cartesian_impedance"] = ctx.get_cartesian_impedance_status()
@@ -5860,6 +7132,8 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         snap["sorting_session"] = ctx.get_sorting_session_state()
         snap["eskf_tracking"] = ctx.get_eskf_tracking_state()
         snap["mit_autotune"] = ctx.get_mit_autotune_state()
+        snap["control_parameters"] = control_parameters()
+        snap["tactile_guard"]=tactile_snapshot()
         snap["tactile_calib_session"] = ctx.get_tactile_calib_session()
         snap["gripper_check_session"] = ctx.get_gripper_check_session()
         snap["security"] = {"auth_enforced": ctx.auth_enforced}
@@ -5908,6 +7182,21 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    def check_home_latch(st):
+        if st.estop_latched or st.m6_fault_latched:
+            details = st.right_guard_details or {}
+            reasons = [st.estop_source, st.m6_reason, *st.secondary_faults]
+            missing = st.can_missing_ids or details.get("missing_ids_20ms") or details.get("missing_ids_budget")
+            if missing:
+                reasons.append(f"缺帧电机 ID={missing}")
+            if details.get("max_feedback_age_ms") is not None:
+                reasons.append(f"最大帧龄={details['max_feedback_age_ms']}ms")
+            if details.get("predicted_clearance_m") is not None:
+                reasons.append(f"预计停止间隙 {details['predicted_clearance_m']*1000:.1f} mm")
+            reasons.extend(st.reset_blockers)
+            reasons.append("禁止自动归位。排除故障并确认现场安全后手动复位急停及故障，再单独请求归位")
+            raise HTTPException(status_code=409, detail="；".join(dict.fromkeys(filter(None, reasons))))
+
     @app.post("/api/robot/safe_home")
     def api_robot_safe_home(disable_on_done: bool = False) -> dict[str, Any]:
         ctx._clear_gravity_test_state()
@@ -5924,19 +7213,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             st = ctx.bridge.get_safety_status()
             if not (st.estop_latched or st.m6_fault_latched):
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if st.estop_latched or st.m6_fault_latched:
-            details = st.right_guard_details or {}
-            reasons = [st.estop_source, st.m6_reason, *st.secondary_faults]
-            missing = st.can_missing_ids or details.get("missing_ids_20ms") or details.get("missing_ids_budget")
-            if missing:
-                reasons.append(f"缺帧电机 ID={missing}")
-            if details.get("max_feedback_age_ms") is not None:
-                reasons.append(f"最大帧龄={details['max_feedback_age_ms']}ms")
-            if details.get("predicted_clearance_m") is not None:
-                reasons.append(f"预计停止间隙 {details['predicted_clearance_m']*1000:.1f} mm")
-            reasons.extend(st.reset_blockers)
-            reasons.append("禁止自动归位。排除故障并确认现场安全后手动复位急停及故障，再单独请求归位")
-            raise HTTPException(status_code=409, detail="；".join(dict.fromkeys(filter(None, reasons))))
+        check_home_latch(st)
         return {"ok": True, "safety": st.model_dump(mode="json")}
 
     @app.post("/api/robot/estop")
@@ -6058,16 +7335,21 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/agent/approve")
     def api_agent_approve(req: ApproveGraphRequest) -> dict[str, Any]:
         try:
-            pending = ctx.agent.pending_graphs.get(req.graph_id)
-            if pending is not None:
-                ctx.engine.check_wall_preflight(pending, req.execution_mode)
-            ctx.companion.clear_mirrored_card()
-            ctx.release_interactive_gravity_if_active(reason=f"agent_approve:{req.graph_id}")
-            return ctx.agent.approve_and_run(req.graph_id, execution_mode=req.execution_mode)
+            result = ctx.agent.approve_and_run(req.graph_id, execution_mode=req.execution_mode,
+                force_tier=req.force_tier, force_control_mode=req.force_control_mode)
+            if req.graph_id not in ctx.agent.pending_graphs:
+                ctx.companion.clear_mirrored_card()
+            return result
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/api/agent/reject/{graph_id}")
+    def api_agent_reject(graph_id: str):
+        if not motion.reject_graph(graph_id):
+            raise HTTPException(409, "提案已失效或已消费")
+        return {"ok": True, "graph_id": graph_id}
 
     @app.get("/api/agent/models")
     def api_agent_models() -> dict[str, Any]:
@@ -6138,7 +7420,18 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     # ── Plugins, Skills & HybridTaskGraph ─────────────────────────────────
     @app.get("/api/plugins")
     def api_plugins() -> dict[str, Any]:
-        return {"plugins": [m.model_dump(mode="json") for m in ctx.registry.list_manifests()]}
+        out = []
+        for m in ctx.registry.list_manifests():
+            d = m.model_dump(mode="json")
+            comp = get_plugin_composability(m.id)
+            d["composable"] = comp["composable"]
+            d["composability_reason"] = comp["composability_reason"]
+            d["category_cn"] = comp["category_cn"]
+            d["label_cn"] = comp["label_cn"]
+            if comp["ui_schema"]:
+                d["ui_schema"] = comp["ui_schema"]
+            out.append(d)
+        return {"plugins": out}
 
     @app.get("/api/skills")
     def api_skills() -> dict[str, Any]:
@@ -6147,7 +7440,9 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         for s in ctx.skill_loader.list_skills():
             if not skill_available(ctx.profile, s.name):
                 continue
-            wf = ctx.skill_loader.load_workflow(s.name).model_dump(mode="json") if s.has_workflow else None
+            wf_spec = ctx.skill_loader.load_workflow(s.name) if s.has_workflow else None
+            wf = wf_spec.model_dump(mode="json") if wf_spec is not None else None
+            comp = get_skill_composability(s.name, wf_spec)
             out.append(
                 {
                     "name": s.name,
@@ -6156,6 +7451,9 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                     "description": s.description,
                     "triggers": s.triggers,
                     "risk_tier": s.risk_tier,
+                    "composable": comp["composable"],
+                    "composability_reason": comp["composability_reason"],
+                    "block_params_schema": comp["block_params_schema"],
                     "workflow": wf,
                 }
             )
@@ -6164,8 +7462,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/graph/run")
     def api_graph_run(req: GraphRunRequest) -> dict[str, Any]:
         try:
-            ctx.engine.check_wall_preflight(req.graph)
-            ctx.release_interactive_gravity_if_active(reason=f"graph_run:{req.graph.graph_id}")
+            ctx.engine.validate_start(req.graph, req.start_node_id)
             run_id = ctx.engine.start_async(req.graph, start_node_id=req.start_node_id)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
@@ -6173,7 +7470,10 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
 
     @app.post("/api/graph/update")
     def api_graph_update(req: GraphRunRequest) -> dict[str, Any]:
-        snap = ctx.engine.update_graph(req.graph)
+        try:
+            snap = ctx.engine.update_graph(req.graph)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         return {"ok": True, "graph_state": snap}
 
     @app.post("/api/graph/pause")
@@ -6182,15 +7482,20 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
 
     @app.post("/api/graph/resume")
     def api_graph_resume() -> dict[str, Any]:
-        return {"ok": True, "graph_state": ctx.engine.resume()}
+        try:
+            return {"ok": True, "graph_state": ctx.engine.resume()}
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/graph/step")
     def api_graph_step() -> dict[str, Any]:
-        return {"ok": True, "graph_state": ctx.engine.step()}
+        try:
+            return {"ok": True, "graph_state": ctx.engine.step()}
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/graph/cancel")
     def api_graph_cancel() -> dict[str, Any]:
-        ctx.companion.clear_mirrored_card()
         return {"ok": True, "graph_state": ctx.engine.cancel()}
 
     @app.post("/api/graph/validate")
@@ -6491,6 +7796,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                 not ctx.bridge.mock_sensors
                 and slot in ("front", "side")
                 and cfg.driver == "uvc"
+                and cfg.cam_id not in ctx.bridge.active_camera_ids()
                 and slot not in ctx._session_bound_slots
             ):
                 out[slot] = {
@@ -6765,6 +8071,8 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             return False
 
         bound_slots = set(ctx._session_bound_slots)
+        active_ids = set(ctx.bridge.active_camera_ids())
+        bound_slots.update(c.mount_slot for c in ctx.profile.cameras if c.cam_id in active_ids)
         new_cameras: list[CameraConfig] = []
         changed_slots: list[str] = []
         for slot in ("wrist", "front", "side"):
@@ -6912,16 +8220,79 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_motors_status() -> dict[str, Any]:
         return ctx.motors.status_payload()
 
-    def require_local_operator(request: Request) -> None:
-        # This gateway also serves LAN clients and has permissive CORS for mobile.
-        host = request.headers.get("host", "")
-        allowed = {f"{name}:{ctx.port}" for name in ("localhost", "127.0.0.1", "[::1]")}
-        if (not request.client or request.client.host not in ("127.0.0.1", "::1")
-                or host not in allowed or request.headers.get("origin") != f"http://{host}"
-                or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
-                or any(h in request.headers for h in ("forwarded", "x-forwarded-for", "x-forwarded-host"))
-                or request.headers.get("x-rebot-simulate-remote") == "1"):
-            raise HTTPException(403, "仅允许本机同源 ReBot Hub 页面操作")
+    @app.get("/api/motion/inbox")
+    def motion_inbox(request: Request):
+        require_local_operator(request, read=True)
+        return {"items": motion.inbox()}
+
+    @app.post("/api/motion/reject/{key}")
+    def reject_motion(request: Request, key: str):
+        require_local_operator(request)
+        return {"ok": motion.reject(key)}
+
+    @app.post("/api/motion/session/{action}")
+    def session_control(request: Request, action: Literal["pulse", "release"]):
+        require_local_operator(request)
+        sid = request.headers.get("x-rebot-session", "")
+        if action == "release":
+            _pulse_agg.flush_key("/api/motion/session/pulse", sid)
+            motion.release(sid, reason="explicit_release")
+            return {"ok": True}
+        ok, reason_code, info = motion.heartbeat_check(sid)
+        if ok:
+            return {"ok": True, "active_scope": info.get("active_scope", "")}
+        _pulse_agg.flush_key("/api/motion/session/pulse", sid)
+        detail_msg = str(info.get("detail") or reason_code)
+        log_hub_event(
+            "gateway.motion",
+            "motion_pulse_failed",
+            level="INFO" if reason_code == "explicitly_released" else "WARNING",
+            summary=f"控制会话心跳失败 [{reason_code}]: {detail_msg}",
+            reason_code=reason_code,
+            data={"path": "/api/motion/session/pulse", "session_prefix": str(sid)[:8], **info},
+        )
+        return {"ok": False, "reason_code": reason_code, "detail": detail_msg, "context": info}
+
+    @app.post("/api/robot/gripper")
+    @visual_grasp_scope()
+    def open_gripper(request: Request, req: OpenGripperRequest) -> dict[str, Any]:
+        from rebot_grasp_plugins.tactile_pick_place import _open_gripper_and_settle
+        real = ctx.bridge.backend_name == "real"
+        if real:
+            require_local_operator(request)
+        if not ctx._gripper_action_lock.acquire(blocking=False):
+            raise HTTPException(409, "夹爪动作尚未完成")
+        try:
+            sf = ctx.bridge.get_safety_status()
+            if (ctx.shutdown_event.is_set() or sf.estop_latched or sf.m6_fault_latched
+                    or sf.active_lease.lease_id or sf.active_mode == ControlMode.SAFE_HOMING
+                    or ctx.engine.snapshot()["status"] in ("running", "paused")):
+                raise HTTPException(409, "任务占用或保护已触发，请先停止任务并检查安全状态")
+            if real and (not sf.rt_connected or not sf.motors_enabled or not sf.can_feedback_fresh or sf.can_error
+                         or sf.active_mode != ControlMode.HOLD_GRAVITY):
+                raise HTTPException(409, "请确认已使能、七轴反馈正常且机械臂处于重力保位")
+            st = ctx.bridge.read_joint_state()
+            if (st is None or not 0 <= time.monotonic_ns()-st.monotonic_ns <= 150_000_000
+                    or st.estop_latched or st.m6_fault_latched or (real and not st.motors_enabled)
+                    or not np.isfinite([*st.q_act_rad, st.gripper_deg]).all()):
+                raise HTTPException(409, "关节反馈缺失或过期")
+            goal = ctx.profile.primary_robot().end_effector.open_deg
+            pc = PluginExecutionContext(bridge=ctx.bridge, belief=ctx.belief,
+                profile=ctx.profile, vram=ctx.vram,
+                execution_mode=ExecutionMode.REAL_AUTO if real else ExecutionMode.SIM_RUN)
+            _open_gripper_and_settle(pc, list(st.q_act_rad), goal,
+                                     is_mock_backend=ctx.bridge.backend_name == "mock", verify_mock=True)
+            final = ctx.bridge.read_joint_state()
+            if (not final or not 0 <= time.monotonic_ns()-final.monotonic_ns <= 150_000_000
+                    or not abs(final.gripper_deg-goal) <= 4 or final.estop_latched or final.m6_fault_latched
+                    or (real and (not final.motors_enabled or final.safety_fault_epoch != st.safety_fault_epoch))):
+                raise HTTPException(409, "张爪到位尚未确认，保留持物记录，请检查夹爪反馈")
+            ctx.belief.set_held_object(None)
+            return dict(ok=True, action=req.action, target_deg=goal, measured_deg=final.gripper_deg)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        finally:
+            ctx._gripper_action_lock.release()
 
     def require_local_read(request: Request) -> None:
         # Same-origin browser GET requests omit the Origin header.
@@ -6960,56 +8331,20 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                 raise ValueError("现场重力验收尚未结束，请先完成或取消验收")
 
     ctx.engine.real_motion_interlock = gravity_field_motion_interlock
+    ctx.engine.before_execution = lambda: ctx.release_interactive_gravity_if_active(reason="graph_start")
 
     @app.get("/api/calib/gravity_plan/status")
     def api_gravity_plan_status() -> dict[str, Any]:
-        from rebot_contracts.gravity_commissioning import (
-            POSE_COUNTS, PLANNER_VERSION, gravity_release, planner_config_digest,
-        )
-        status = ctx.bridge.get_safety_status()
+        from rebot_contracts.gravity_commissioning import POSE_COUNTS, PLANNER_VERSION
         robot = ctx.profile.primary_robot()
-        cfg_digest = planner_config_digest(robot)
-        presets = {str(n): gravity_release(robot, status.right_wall_signature, {"num_poses": n})[0]
-                   and status.right_wall_verified for n in POSE_COUNTS}
-        now_mono = time.monotonic()
-        active_reports: dict[str, dict[str, Any]] = {}
-        with gravity_session_lock:
-            for digest, report in gravity_reports.items():
-                session = gravity_sessions.get(digest)
-                if (not session or session["aborted"] or session["submitted"]
-                        or session["fault_epoch"] != status.safety_fault_epoch
-                        or report["signature"] != status.right_wall_signature
-                        or report["version"] != PLANNER_VERSION
-                        or report["config_digest"] != cfg_digest
-                        or now_mono - report["created"] > 86400):
-                    continue
-                steps = session["steps"]
-                nxt = session["next"]
-                active_reports[str(report["num_poses"])] = {
-                    "report_digest": digest,
-                    "num_poses": report["num_poses"],
-                    "rank": report["rank"],
-                    "condition": report["condition"],
-                    "visits": report["visits"],
-                    "probes": report["probes"],
-                    "min_clearance_mm": report.get("min_clearance_mm", 0.0),
-                    "min_prediction_mm": report.get("min_prediction_mm", 0.0),
-                    "steps_total": len(steps),
-                    "next_step": nxt,
-                    "next_label": steps[nxt]["label"] if nxt < len(steps) else "",
-                    "complete": nxt >= len(steps),
-                    "spot_steps": [
-                        {
-                            "index": idx,
-                            "label": st["label"],
-                            **({"clearance_mm": st["clearance_mm"]} if "clearance_mm" in st else {}),
-                        }
-                        for idx, st in enumerate(steps)
-                    ],
-                }
-        return {"version": PLANNER_VERSION, "signature": status.right_wall_signature,
-                "presets": presets, "real": ctx.bridge.backend_name == "real",
-                "active_reports": active_reports}
+        sig = assembly_gravity_signature(robot)
+        return {
+            "version": PLANNER_VERSION,
+            "signature": sig,
+            "presets": {str(n): True for n in POSE_COUNTS},
+            "real": ctx.bridge.backend_name == "real",
+            "active_reports": {},
+        }
 
     @app.post("/api/calib/gravity_plan/preview")
     def api_gravity_plan_preview(request: Request, req: GravityPlanPreviewRequest) -> dict[str, Any]:
@@ -7023,9 +8358,9 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         if ctx.bridge.backend_name != "real" or ctx.shutdown_event.is_set():
             raise HTTPException(409, "仅运行中的真机工作站支持现场验收")
         status = ctx.bridge.get_safety_status()
-        if (not status.rt_connected or not status.right_wall_verified
+        if (not status.rt_connected
                 or status.active_lease.lease_id or ctx.engine.snapshot()["status"] in ("running", "paused")):
-            raise HTTPException(409, "请先完成右侧边界验收并结束当前控制任务")
+            raise HTTPException(409, "请先结束当前控制任务")
         if not gravity_preview_lock.acquire(blocking=False):
             raise HTTPException(409, "已有离线预检正在运行")
         try:
@@ -7099,7 +8434,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                 session["aborted"] = True
                 raise HTTPException(409, "保护状态已变化，请重新执行离线预检")
             if (ctx.bridge.backend_name != "real" or ctx.shutdown_event.is_set() or not status.rt_connected
-                    or not status.motors_enabled or not status.right_wall_verified or status.estop_latched
+                    or not status.motors_enabled or status.estop_latched
                     or status.m6_fault_latched or status.bus_released or status.can_error
                     or not status.can_feedback_fresh or status.can_feedback_count != 7
                     or status.active_lease.lease_id or ctx.engine.snapshot()["status"] in ("running", "paused")):
@@ -7197,7 +8532,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                            and not session["submitted"]
                            and session["fault_epoch"] == status.safety_fault_epoch) else None
                 if (ctx.bridge.backend_name != "real" or ctx.shutdown_event.is_set() or not status.rt_connected
-                        or not status.right_wall_verified or status.active_lease.lease_id
+                        or status.active_lease.lease_id
                         or status.estop_latched or status.m6_fault_latched or status.bus_released or status.can_error
                         or not status.can_feedback_fresh or status.can_feedback_count != 7
                         or ctx.engine.snapshot()["status"] in ("running", "paused")):
@@ -7271,28 +8606,9 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
 
     @app.post("/api/motors/right_wall/acceptance")
     def api_wall_acceptance(request: Request, req: RightWallSubmission) -> dict[str, Any]:
-        from rebot_contracts.workspace import RightWall
-
         require_local_operator(request)
-        with ctx._assembly_lock:
-            if ctx.bridge.backend_name != "real" or ctx.shutdown_event.is_set():
-                raise HTTPException(409, "仅本机运行中的真机版可记录现场验收")
-            if (ctx.engine.snapshot()["status"] in ("running", "paused") or ctx.palm_v14.is_active
-                    or ctx.twin_v15.is_active or ctx._handeye_session.get("drag_active")
-                    or ctx._handeye_session.get("auto_running") or ctx.belief.held_object):
-                raise HTTPException(409, "请先结束任务、标定及遥操作")
-            robot = ctx.profile.primary_robot()
-            record = req.model_dump()
-            try:
-                # Recompute from disk, then independently compare against the loaded RT model.
-                wall = RightWall.from_robot(robot)
-                wall.validate_acceptance(robot, record)
-                status = ctx.bridge.commission_right_wall(record)
-            except (OSError, RuntimeError, ValueError, OverflowError) as exc:
-                raise HTTPException(409, str(exc)) from exc
-            log_hub_event("safety", "right_wall_commissioned", level="INFO",
-                          summary="现场人员已提交右侧 340 mm 验收记录，电机保持失能", data=record)
-            return {"ok": True, "signature": status.right_wall_signature}
+        robot = ctx.profile.primary_robot()
+        return {"ok": True, "signature": assembly_gravity_signature(robot), "deprecated": True}
 
     @app.post("/api/motors/right_wall/brake_probe/start")
     def api_wall_brake_probe_start(request: Request) -> dict[str, Any]:
@@ -7336,6 +8652,15 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                     else f"自测路径存在模型自碰撞（{ik.last_collision}），请调整姿态后重试。"
                 )
                 raise HTTPException(409, hint)
+            path = "motors/right_wall/brake_probe/start"
+            key = request.headers.get("x-rebot-approval", "")
+            sid = request.headers.get("x-rebot-session", "")
+            if not sid or request.headers.get("x-rebot-client") != "desktop":
+                raise HTTPException(409, "请使用本机确认卡")
+            if not key:
+                item = motion.propose(path, "本机", session_id=sid)
+                raise HTTPException(428, dict(code="confirmation_required", local=True, proposal=item))
+            motion.consume(key, sid, path, {}, "")
             res = ctx.bridge.start_right_wall_brake_probe(stroke_rad=0.24, speed_rad_s=0.45)
             if not res.get("ok"):
                 raise HTTPException(409, str(res.get("error") or "无法启动制动自测"))
@@ -7739,50 +9064,35 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         }
 
     @app.post("/api/calib/autotune")
-    def api_calib_autotune(req: AutotuneRequest) -> dict[str, Any]:
-        released_bus = False
-        try:
-            if req.backend == "mujoco":
-                built = build_and_sync_profile(ctx.profile.model_copy(deep=True), save_snapshot=False)
-                backend = MuJoCoArmBackend(built.mjcf_path, q_init=ctx.profile.primary_robot().home_joints_rad)
-            elif req.backend == "mock":
-                backend = MockArmBackend(q_init=ctx.profile.primary_robot().home_joints_rad)
-            elif req.backend == "real":
-                if ctx.bridge.backend_name == "real":
-                    st = ctx.bridge.get_safety_status()
-                    if st.motors_enabled:
-                        raise HTTPException(
-                            status_code=409,
-                            detail="L0 实时安全核当前持有 48V 电机使能，请先归位并失能后再运行真机 MIT 增益自整定",
-                        )
-                    try:
-                        ctx.bridge.release_bus()
-                    except RuntimeError as exc:
-                        raise HTTPException(status_code=409, detail=str(exc)) from exc
-                    released_bus = True
-                else:
-                    raise HTTPException(status_code=409, detail="真机自整定仅可在真机版运行")
-                backend = RealB601RSBackend(ctx.profile.primary_robot())
-            else:
-                raise HTTPException(status_code=400, detail=f"Unknown backend: {req.backend}")
-            tuner = MITGainAutoTuner(ctx.profile, backend)
-            rep = tuner.run(style=req.style, step_deg=req.step_deg)  # type: ignore[arg-type]
-        finally:
-            if released_bus:
-                try:
-                    ctx.bridge.reacquire_bus()
-                except RuntimeError as exc:
-                    raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if rep.accepted:
+    def api_calib_autotune(request: Request, req: AutotuneRequest) -> dict[str, Any]:
+        require_local_operator(request)
+        if req.backend == "real":
+            raise HTTPException(
+                status_code=400,
+                detail="独立 MIT 自整定缺少 L0 整机保护，禁止直接驱动真机；请使用 MuJoCo 闭环仿真整定并在确认对比表后应用",
+            )
+        if req.backend == "mujoco":
+            built = build_and_sync_profile(ctx.profile.model_copy(deep=True), save_snapshot=False)
+            backend = MuJoCoArmBackend(built.mjcf_path, q_init=ctx.profile.primary_robot().home_joints_rad)
+        elif req.backend == "mock":
+            backend = MockArmBackend(q_init=ctx.profile.primary_robot().home_joints_rad)
+        else:
+            raise HTTPException(status_code=400, detail=f"Unknown backend: {req.backend}")
+        tuner = MITGainAutoTuner(ctx.profile, backend)
+        rep = tuner.run(style=req.style, step_deg=req.step_deg)  # type: ignore[arg-type]
+        applied = False
+        if rep.accepted and req.backend == "mujoco":
             ctx.profile.primary_robot().calibration_status.mit_gains_stale = False
             try:
                 ctx.bridge.set_mit_gains(rep.kp_after, rep.kd_near_after, rep.kd_far_after)
             except Exception:
                 pass
             ctx.persist_profile()
+            applied = True
         return {
             "ok": rep.accepted,
             "accepted": rep.accepted,
+            "applied": applied,
             "style": req.style,
             "backend": req.backend,
             "rollback_reason": rep.rollback_reason,
@@ -7851,14 +9161,56 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         }
 
     @app.post("/api/calib/tactile")
-    def api_calib_tactile(step: str = "tare") -> dict[str, Any]:
+    def api_calib_tactile(step: str = "tare", prepare_open: bool = False) -> dict[str, Any]:
         if not ctx.profile.primary_robot().end_effector.tactile_sensor:
             raise HTTPException(409, "当前夹爪不支持触觉标定")
         from rebot_calib_plugins.tactile_calib import run_tactile_check
+        if not ctx._gripper_action_lock.acquire(blocking=False):
+            raise HTTPException(409, "夹爪动作或标定尚未完成")
         try:
-            return run_tactile_check(ctx, step)
+            if prepare_open and step=="tare" and ctx.bridge.backend_name=="real":
+                from rebot_teleop_plugins.jog_controller import teleop_gripper_set
+                sf = ctx.bridge.get_safety_status()
+                if sf.motors_enabled:
+                    if ctx.bridge.mock_sensors or sf.active_mode != ControlMode.HOLD_GRAVITY:
+                        raise ValueError("请先停止其他任务，确认真机双指已连接且机械臂处于重力保位")
+                    result = teleop_gripper_set(PluginExecutionContext(
+                        bridge=ctx.bridge,belief=ctx.belief,profile=ctx.profile,vram=ctx.vram,
+                        execution_mode=ExecutionMode.REAL_AUTO),dict(action="open",empty_only=True))
+                    if not result.ok:
+                        raise ValueError(result.summary)
+            res = run_tactile_check(ctx, step)
+            # Keep the Agent-side TactileCalibCard session synchronized with the Calibration Panel.
+            with ctx._tactile_calib_lock:
+                st = ctx._tactile_calib_session
+                statuses = dict(st.get("steps_status") or {})
+                if step == "tare":
+                    if res.get("next_step") == "done":
+                        statuses["1"] = "ok"
+                        st.update(active=False, step=2, steps_status=statuses, last_message="模拟归零完成，不写入真机标定")
+                    else:
+                        statuses["1"] = "ok"
+                        st.update(active=True, step=2, steps_status=statuses, required_done=False, last_message="空载基线已采集。请轻按左指尖并执行第 2 步核验。")
+                elif step == "left":
+                    statuses["2"] = "ok"
+                    st.update(active=True, step=3, steps_status=statuses, last_message="左指核验通过。请松开左指，轻按右指尖并执行第 3 步核验。")
+                elif step == "right":
+                    statuses["3"] = "ok"
+                    st.update(active=True, step=4, steps_status=statuses, required_done=True, last_message="双指核验通过，标定已保存生效。")
+                st["updated_at"] = time.time()
+            return res
         except (ValueError, RuntimeError) as exc:
+            diag = getattr(exc, "diag", None)
+            rc = getattr(exc, "reason_code", "tactile_calib_failed")
+            if diag:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": rc, "message": str(exc), "detail": str(exc), "diag": diag},
+                ) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        finally:
+            ctx._gripper_action_lock.release()
 
     @app.post("/api/calib/gravity")
     def api_calib_gravity() -> dict[str, Any]:
@@ -8017,6 +9369,47 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         )
         return {"ok": True, "handeye_session": sess}
 
+    @app.post("/api/calib/handeye/intrinsics")
+    def handeye_intrinsics(body: dict[str, Any]):
+        try:
+            cid = body["cam_id"]
+            cam = next((c for c in ctx.profile.cameras if c.cam_id == cid), None)
+            if not cam or cam.driver != "uvc" or not cam.serial or ctx.bridge.mock_sensors:
+                raise ValueError("请先绑定真实 USB 相机并打开预览")
+            action = body["action"]
+            with ctx._handeye_lock:
+                if ctx._handeye_session.get("auto_running") or ctx._handeye_session.get("drag_active"):
+                    raise ValueError("请先停止运动和拖动")
+                fresh = Checkerboard(cam, float(body.get("square_mm", 20)))
+                board = ctx._checkerboards.get(cid)
+                if action == "reset" or not board or board.key != fresh.key:
+                    board = ctx._checkerboards[cid] = fresh
+                if action == "capture":
+                    frame = ctx.bridge.read_camera(cid, max_age_s=.3)
+                    if frame is None:
+                        raise ValueError("相机未就绪")
+                    board.capture(frame[0])
+                elif action in ("solve","import"):
+                    if action == "solve":
+                        board.solve(cam)
+                    else:
+                        save_intrinsics(cam, body["data"])
+                    ctx.bridge.handeye_anchor = None
+                    ctx.bridge.reload_handeye(cid)
+                    ctx.companion.clear_calib_samples(mode=cam.role, cam_id=cid)
+                elif action not in ("reset","status"):
+                    raise ValueError("无效操作")
+                return dict(count=len(board.points), coverage=len(board.cells), intrinsics=camera_intrinsics(cam))
+        except (KeyError, TypeError, ValueError, AttributeError, cv2.error) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/calib/handeye/anchor")
+    def handeye_anchor():
+        try:
+            return {"ok": True, "handeye_session": ctx.record_handeye_anchor()}
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post("/api/calib/handeye/drag/enter")
     def api_calib_handeye_drag_enter() -> dict[str, Any]:
         try:
@@ -8099,7 +9492,19 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_calib_gripper_status() -> dict[str, Any]:
         return ctx.get_gripper_calib_status()
 
+    def exclusive_gripper_action(fn):
+        @wraps(fn)
+        def guarded(*args, **kwargs):
+            if not ctx._gripper_action_lock.acquire(blocking=False):
+                raise HTTPException(409, "夹爪动作或视觉抓取尚未完成")
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                ctx._gripper_action_lock.release()
+        return guarded
+
     @app.post("/api/calib/gripper/jog")
+    @exclusive_gripper_action
     def api_calib_gripper_jog(req: GripperCalibJogRequest) -> dict[str, Any]:
         try:
             return ctx.jog_gripper(delta_deg=req.delta_deg, target_deg=req.target_deg)
@@ -8225,16 +9630,40 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/perception/world_watcher")
     def api_world_watcher(req: WorldWatcherRequest) -> dict[str, Any]:
         if req.enabled is not None:
-            ctx.world_watcher.set_enabled(req.enabled)
-        if req.scan_now:
+            ctx.world_watcher.set_enabled(req.enabled, clear_belief=not req.enabled)
+        if req.clear_detections:
+            status = ctx.world_watcher.clear_detections()
+        elif req.scan_now:
             status = ctx.world_watcher.scan_once(force=True)
         else:
             status = ctx.world_watcher.status_dict()
-        return {"ok": True, "world_watcher": status}
+        return {"ok": True, "world_watcher": status, "vision_models": ctx.vision_lifecycle.status_dict()}
+
+    @app.post("/api/perception/models/unload")
+    def api_unload_vision_models() -> dict[str, Any]:
+        ctx.world_watcher.deactivate(clear_belief=True)
+        vg_sess = ctx.close_vision_grasp_session(clear_detections=True)
+        eskf_active = bool(getattr(ctx.eskf_session, "_active", False))
+        res = ctx.vision_lifecycle.unload_all(stop_foundationpose=not eskf_active)
+        return {
+            "ok": True,
+            "unloaded": res.get("unloaded", []),
+            "vision_models": res.get("status", {}),
+            "world_watcher": ctx.world_watcher.status_dict(),
+            "vision_grasp_session": vg_sess,
+        }
 
     @app.get("/api/vision_grasp/session")
     def api_vision_grasp_session() -> dict[str, Any]:
         return {"ok": True, "vision_grasp_session": ctx.get_vision_grasp_session()}
+
+    @app.post("/api/vision_grasp/close")
+    def api_vision_grasp_close() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "vision_grasp_session": ctx.close_vision_grasp_session(clear_detections=True),
+            "world_watcher": ctx.world_watcher.status_dict(),
+        }
 
     @app.post("/api/vision_grasp/config")
     def api_vision_grasp_config(req: VisionGraspConfigRequest) -> dict[str, Any]:
@@ -8243,7 +9672,10 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             for k, v in req.model_dump(exclude_none=True).items()
             if k != "trigger_redetect"
         }
-        sess = ctx.update_vision_grasp_config(patch, trigger_redetect=bool(req.trigger_redetect))
+        try:
+            sess = ctx.update_vision_grasp_config(patch, trigger_redetect=bool(req.trigger_redetect))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         return {"ok": True, "vision_grasp_session": sess}
 
     @app.post("/api/vision_grasp/pose/enter_drag")
@@ -8263,6 +9695,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/vision_grasp/pose/record_and_detect")
+    @exclusive_gripper_action
     def api_vision_grasp_pose_record_and_detect(req: VisionGraspRecordPoseRequest | None = None) -> dict[str, Any]:
         try:
             res = ctx.vision_grasp_record_pose_and_detect(
@@ -8279,6 +9712,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         return res
 
     @app.post("/api/vision_grasp/pose/move_and_detect")
+    @exclusive_gripper_action
     def api_vision_grasp_pose_move_and_detect(req: VisionGraspMoveObserveRequest | None = None) -> dict[str, Any]:
         res = ctx.vision_grasp_move_observe_and_detect(
             execution_mode=req.execution_mode if req else None,
@@ -8293,6 +9727,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         return ctx.vision_grasp_clear_observation_pose()
 
     @app.post("/api/vision_grasp/home_and_detect")
+    @exclusive_gripper_action
     def api_vision_grasp_home_and_detect(req: VisionGraspHomeDetectRequest | None = None) -> dict[str, Any]:
         res = ctx.vision_grasp_move_observe_and_detect(execution_mode=req.execution_mode if req else None, detect=True)
         if not res.get("ok") and res.get("error") in ("safety_latched", "motors_not_enabled", "estop_or_m6_latched", "real_motors_disabled"):
@@ -8322,6 +9757,47 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         return ctx.vision_grasp_clear_rehearsal()
 
     # ── Skill Workspace Config, Drag-Teach, Handover, MIT Autotune, Sorting & ESKF ──
+    @app.post("/api/skills/contact/{task}")
+    def contact_config(task: Literal["patrol","place","wipe"], body: dict[str,Any] = Body(...)):
+        from rebot_force_plugins.contact import ContactSettings, select_surface
+        from rebot_core.field_release import field_ready
+        try:
+            settings = ctx.skill_config_store.snapshot()["contact_tasks"]
+            saved = settings.get(task,{})
+            uv = body.pop("uv",None)
+            if uv is not None:
+                frame = ctx.bridge.read_camera("wrist_rgbd",max_age_s=.25)
+                if frame is None or ctx.eskf_session.status_dict()["running"]:
+                    raise ValueError("请停止动态追踪并等待新鲜腕部画面")
+                if ctx.bridge.backend_name=="real":
+                    st = ctx.bridge.read_joint_state()
+                    from rebot_contracts.camera_binding import bound_handeye
+                    cam=next((v for v in ctx.profile.cameras if v.cam_id=="wrist_rgbd"),None)
+                    if (not cam or not bound_handeye(ctx.profile,cam) or not st or ctx.profile.primary_robot().calibration_status.handeye_stale
+                        or max(map(abs,st.dq_act_rad_s))>.03 or abs(st.monotonic_ns-frame[2].monotonic_ns)>100_000_000):
+                        raise ValueError("请先核对手眼标定并静止机械臂")
+                body.update(confirmed=False,region=select_surface(frame,uv,point=task=="place"),mode="point" if task=="place" else "region")
+            if body.get("mode")=="corners" and "corners" in body:
+                p1,p2=np.asarray(body.pop("corners"),float).reshape(2,3)
+                if abs(p1[2]-p2[2])>.01:
+                    raise ValueError("请在相同桌面高度示教")
+                body["confirmed"]=False
+                body["region"]=[*((p1+p2)/2)[:2],float(min(p1[2],p2[2])-body.get("tool_offset_m",.055)),*(abs(p2-p1)/2)[:2]]
+            if "mode" in body and body["mode"] in ("current","taught","saved"):
+                body["region"]=None
+            if body:
+                candidate=ContactSettings(**{**saved,**body})
+                candidate.check_mode(task)
+                proposed=candidate.model_dump(mode="json")
+                if any(v!=saved.get(k) for k,v in proposed.items() if k!="confirmed") and "confirmed" not in body:
+                    proposed["confirmed"]=False
+                settings[task]=proposed
+                ctx.skill_config_store.save_task_settings("contact_tasks",settings)
+            return {"ok":True,"settings":settings.get(task,{}),"field_ready":field_ready(ctx.profile,task),
+                    "progress":getattr(ctx.belief,"contact_progress",{})}
+        except (ValueError,TypeError) as exc:
+            raise HTTPException(422,str(exc)) from exc
+
     @app.get("/api/skills/workspace_config")
     def api_skills_workspace_config_get() -> dict[str, Any]:
         return {"ok": True, "skill_workspace": ctx.get_skill_workspace_state()}
@@ -8400,11 +9876,12 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_mit_autotune_verify_real(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         sf = ctx.bridge.get_safety_status()
         if sf.estop_latched or sf.m6_fault_latched:
-            raise HTTPException(status_code=409, detail="急停或 M6 故障锁存，禁止实机复核")
-        if ctx.bridge.backend_name == "real" and not sf.motors_enabled:
-            raise HTTPException(status_code=409, detail="实机 48V 电机未使能，请先使能电机")
+            raise HTTPException(status_code=409, detail="急停或 M6 故障锁存，禁止运行复核")
         step_deg = max(0.5, min(2.0, float(body.get("step_deg", 2.0))))
-        return ctx.run_mit_autotune_check(style=str(body.get("style") or "precision_grasp"), backend="mujoco", step_deg=step_deg)
+        res = ctx.run_mit_autotune_check(style=str(body.get("style") or "precision_grasp"), backend="mujoco", step_deg=step_deg)
+        res["sim_only"] = True
+        res["agent_message"] = "MuJoCo 闭环预验证完成（未驱动真机 48V 电机）。"
+        return res
 
     @app.post("/api/calibration/gripper_check/run")
     def api_gripper_check_run(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
@@ -8448,9 +9925,18 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/calibration/tactile_wizard/{action}")
     def api_tactile_wizard(action: str, body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         from rebot_contracts import v13 as _v13
+        from rebot_calib_plugins.tactile_calib import (
+            activate_force_curve,
+            activate_gain_balance,
+            activate_six_levels,
+            activate_slip_thresholds,
+            collect_tactile_window,
+            compute_balance_gains,
+            interpolate_six_level_targets,
+        )
 
-        robot_id = ctx.profile.primary_robot().robot_id
         if action == "start":
+            ctx._tactile_slip_monitor_state = None
             with ctx._tactile_calib_lock:
                 ctx._tactile_calib_session = {
                     "active": True,
@@ -8458,58 +9944,329 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                     "steps_status": {},
                     "required_done": False,
                     "calib_path": _v13.ACTIVE_CALIB_PATH,
+                    "gain_balance_data": None,
+                    "anchors_data": {},
+                    "six_levels_preview": None,
+                    "force_points": [],
+                    "slip_live": None,
+                    "slip_result": None,
                     "last_result": None,
-                    "last_message": "已开启 6 步渐进式触觉标定向导（步骤 1-3 核心必做，4-6 进阶可选可跳过）。",
+                    "last_message": "已开启 7 步渐进式触觉标定向导（步骤 1-3 核心必做，4-7 进阶可选可跳过）。",
                     "updated_at": time.time(),
                 }
-            return {"ok": True, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": "已开启 6 步触觉标定向导，请点击步骤 1 执行空载归零与噪声底检。"}
+            return {
+                "ok": True,
+                "tactile_calib_session": ctx.get_tactile_calib_session(),
+                "agent_message": "已开启 7 步触觉标定向导，请先清空夹爪后点击步骤 1 执行空载归零。",
+            }
+        if action == "goto":
+            step = int(body.get("step", 4))
+            if not 1 <= step <= 7:
+                raise HTTPException(status_code=400, detail="步骤编号须在 1-7 之间")
+            with ctx._tactile_calib_lock:
+                st = ctx._tactile_calib_session
+                if step >= 4 and not st.get("required_done"):
+                    raise HTTPException(409, "请先完成步骤 1-3 核心双指核验")
+                st["active"] = True
+                st["step"] = step
+                st["updated_at"] = time.time()
+            return {"ok": True, "tactile_calib_session": ctx.get_tactile_calib_session()}
         if action == "skip":
             step = int(body.get("step", 4))
             if step < 4:
                 raise HTTPException(status_code=400, detail="步骤 1-3 为核心必做项，不可跳过")
             with ctx._tactile_calib_lock:
                 st = ctx._tactile_calib_session
+                if not st.get("required_done") or step > 7:
+                    raise HTTPException(409, "请先按顺序完成双指核验")
+                if step == 7:
+                    ctx._tactile_slip_monitor_state = None
                 st.setdefault("steps_status", {})[str(step)] = "skipped"
-                st["step"] = min(6, step + 1)
+                if step == 7:
+                    st["active"] = False
+                st["step"] = min(7, step + 1)
                 st["last_message"] = f"已跳过进阶步骤 {step}。"
                 st["updated_at"] = time.time()
-            return {"ok": True, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": f"已跳过进阶步骤 {step}。"}
+            return {
+                "ok": True,
+                "tactile_calib_session": ctx.get_tactile_calib_session(),
+                "agent_message": f"已跳过进阶步骤 {step}。",
+            }
+        if action == "substep":
+            sub = str(body.get("subaction") or "").strip()
+            with ctx._tactile_calib_lock:
+                req_done = bool(ctx._tactile_calib_session.get("required_done"))
+            if not req_done:
+                raise HTTPException(409, "请先完成步骤 1-3 核心双指核验")
+            msg = ""
+            try:
+                if sub == "capture_gain_balance":
+                    stats = collect_tactile_window(ctx.bridge, duration_s=1.2)
+                    fl = float(stats["f_left_median"] or 0.0)
+                    fr = float(stats["f_right_median"] or 0.0)
+                    if min(fl, fr) < 80.0:
+                        raise ValueError(f"单侧受力过小 (L={fl:.0f}, R={fr:.0f} < 80 ADC)，请居中夹稳平直硬方块后重试")
+                    rel_l, rel_r = compute_balance_gains(fl, fr)
+                    cur_l, cur_r = _v13.GAINS
+                    new_l = round(float(np.clip(cur_l * rel_l, 0.5, 2.0)), 4)
+                    new_r = round(float(np.clip(cur_r * rel_r, 0.5, 2.0)), 4)
+                    new_l_raw, new_r_raw = compute_balance_gains(fl / max(cur_l, 0.1), fr / max(cur_r, 0.1))
+                    gb_data = {
+                        **stats,
+                        "old_gains": [round(cur_l, 4), round(cur_r, 4)],
+                        "left_gain": new_l_raw if not ctx.bridge.mock_sensors else new_l,
+                        "right_gain": new_r_raw if not ctx.bridge.mock_sensors else new_r,
+                        "warn_light": bool(min(fl, fr) < 300.0),
+                    }
+                    with ctx._tactile_calib_lock:
+                        ctx._tactile_calib_session["gain_balance_data"] = gb_data
+                        ctx._tactile_calib_session["last_message"] = (
+                            f"已采得等力配平数据（L={fl:.0f}, R={fr:.0f}）。推荐增益 L={gb_data['left_gain']:.4f} / R={gb_data['right_gain']:.4f}，"
+                            "请松开夹爪归零后点击「保存配平增益并生效」。"
+                        )
+                        ctx._tactile_calib_session["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                elif sub == "apply_gain_balance":
+                    with ctx._tactile_calib_lock:
+                        gb_data = dict(ctx._tactile_calib_session.get("gain_balance_data") or {})
+                    if not gb_data:
+                        raise ValueError("请先采集硬方块等力配平数据")
+                    active_p = activate_gain_balance(ctx, float(gb_data["left_gain"]), float(gb_data["right_gain"]))
+                    with ctx._tactile_calib_lock:
+                        st = ctx._tactile_calib_session
+                        st.setdefault("steps_status", {})["4"] = "ok"
+                        st["calib_path"] = active_p
+                        st["step"] = 5
+                        st["last_message"] = f"左右指增益配平已热生效：L={gb_data['left_gain']:.4f} / R={gb_data['right_gain']:.4f}"
+                        st["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                elif sub == "capture_anchor":
+                    anchor = str(body.get("anchor") or "").strip().lower()
+                    if anchor not in ("soft", "medium", "hard"):
+                        raise ValueError("锚点必须为 soft / medium / hard")
+                    stats = collect_tactile_window(ctx.bridge, duration_s=1.2)
+                    if float(stats["f_total_median"] or 0.0) < 60.0:
+                        raise ValueError(f"当前总压力过小 ({stats['f_total_median']:.0f} ADC < 60)，请确认已稳稳夹住物体")
+                    warn_ecc = abs(float(stats["balance_median"] or 0.0)) > 0.75
+                    label_map = {"soft": "软物(L2)", "medium": "日常物(L4)", "hard": "重物(L6)"}
+                    with ctx._tactile_calib_lock:
+                        anchors = dict(ctx._tactile_calib_session.get("anchors_data") or {})
+                        anchors[anchor] = stats
+                        ctx._tactile_calib_session["anchors_data"] = anchors
+                        if all(k in anchors for k in ("soft", "medium", "hard")):
+                            s_a, m_a, h_a = anchors["soft"], anchors["medium"], anchors["hard"]
+                            preview = interpolate_six_level_targets(
+                                float(s_a["f_total_median"]),
+                                float(m_a["f_total_median"]),
+                                float(h_a["f_total_median"]),
+                                fragile_peak=max(float(s_a["peak_p95"]) * 1.35, 110.0),
+                                standard_peak=max(float(m_a["peak_p95"]) * 1.35, 500.0),
+                                firm_peak=max(float(h_a["peak_p95"]) * 1.35, 950.0),
+                            )
+                            ctx._tactile_calib_session["six_levels_preview"] = preview
+                        ctx._tactile_calib_session["last_message"] = (
+                            f"已记录{label_map[anchor]}: 总力={stats['f_total_median']:.0f} ADC, peak_p95={stats['peak_p95']:.0f}"
+                            + ("（⚠️ 受力偏心，建议居中重测）" if warn_ecc else "")
+                        )
+                        ctx._tactile_calib_session["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                elif sub == "apply_anchors":
+                    with ctx._tactile_calib_lock:
+                        anchors = dict(ctx._tactile_calib_session.get("anchors_data") or {})
+                        preview = ctx._tactile_calib_session.get("six_levels_preview")
+                    if not preview or not all(k in anchors for k in ("soft", "medium", "hard")):
+                        raise ValueError("请先依次采集「软物 / 日常物 / 重物」全部 3 个锚点")
+                    active_p = activate_six_levels(ctx, preview)
+                    with ctx._tactile_calib_lock:
+                        st = ctx._tactile_calib_session
+                        st.setdefault("steps_status", {})["5"] = "ok"
+                        st["calib_path"] = active_p
+                        st["step"] = 6
+                        st["last_message"] = "3 锚点插值生成的 L1–L6 力控表已保存并热生效。"
+                        st["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                elif sub == "capture_force_point":
+                    grams = float(body.get("grams", 0.0))
+                    if not np.isfinite(grams) or grams <= 0.0 or grams > 5000.0:
+                        raise ValueError("请输入有效克数 (1..5000 g)")
+                    stats = collect_tactile_window(ctx.bridge, duration_s=1.0)
+                    adc = max(float(stats["f_left_median"] or 0.0), float(stats["f_right_median"] or 0.0))
+                    if adc < 20.0:
+                        raise ValueError(f"当前按压读数过小 ({adc:.0f} ADC)，请将 {grams:.0f}g 砝码稳稳压在左指感应区中央")
+                    fn = round((grams / 1000.0) * 9.80665, 3)
+                    with ctx._tactile_calib_lock:
+                        pts = list(ctx._tactile_calib_session.get("force_points") or [])
+                        pts.append({"grams": round(grams, 1), "adc": round(adc, 1), "newtons": fn})
+                        pts.sort(key=lambda x: x["adc"])
+                        ctx._tactile_calib_session["force_points"] = pts
+                        ctx._tactile_calib_session["last_message"] = f"已记录标定点：{grams:.0f}g ({fn:.2f}N) ↔ {adc:.0f} ADC（共 {len(pts)} 点）"
+                        ctx._tactile_calib_session["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                elif sub == "remove_force_point":
+                    idx = int(body.get("index", -1))
+                    with ctx._tactile_calib_lock:
+                        pts = list(ctx._tactile_calib_session.get("force_points") or [])
+                        if 0 <= idx < len(pts):
+                            pts.pop(idx)
+                        ctx._tactile_calib_session["force_points"] = pts
+                        ctx._tactile_calib_session["updated_at"] = time.time()
+                    msg = "已移除该标定点。"
+                elif sub == "clear_force_points":
+                    with ctx._tactile_calib_lock:
+                        ctx._tactile_calib_session["force_points"] = []
+                        ctx._tactile_calib_session["updated_at"] = time.time()
+                    msg = "已清空力曲线标定点。"
+                elif sub == "apply_force_curve":
+                    with ctx._tactile_calib_lock:
+                        pts = list(ctx._tactile_calib_session.get("force_points") or [])
+                    if len(pts) < 2:
+                        raise ValueError("请至少采集 2 个不同重量的标定点后再拟合曲线")
+                    pairs = [[0.0, 0.0]] + [[float(p["adc"]), float(p["newtons"])] for p in pts]
+                    active_p = activate_force_curve(ctx, {"points": pairs})
+                    with ctx._tactile_calib_lock:
+                        st = ctx._tactile_calib_session
+                        st.setdefault("steps_status", {})["6"] = "ok"
+                        st["calib_path"] = active_p
+                        st["step"] = 7
+                        st["last_message"] = f"ADC↔N 力曲线已拟合（{len(pts)} 点）并热生效：{active_p}"
+                        st["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                elif sub == "slip_lock_ref":
+                    stats = collect_tactile_window(ctx.bridge, duration_s=0.6, min_frames=3)
+                    ref_f = float(stats["f_total_median"] or 0.0)
+                    if ref_f < 120.0:
+                        raise ValueError(f"当前夹持参考力偏小 ({ref_f:.0f} ADC < 120)，请先双指夹稳物体再锁定参考")
+                    f_now = ctx.bridge.read_tactile()
+                    ref = {
+                        "total_force": ref_f,
+                        "cop_l": stats["cop_l_left"],
+                        "cop_r": stats["cop_l_right"],
+                        "cow_l": float(f_now.cop_left_rc[0]) if (f_now and float(f_now.left_force_adc) >= 40.0) else None,
+                        "cow_r": float(f_now.cop_right_rc[0]) if (f_now and float(f_now.right_force_adc) >= 40.0) else None,
+                    }
+                    ctx._tactile_slip_monitor_state = {
+                        "active": True,
+                        "ref": ref,
+                        "max_cop_l": 0.0,
+                        "max_cop_w": 0.0,
+                        "max_drop_ratio": 0.0,
+                        "triggered": False,
+                        "first_reason": "",
+                    }
+                    with ctx._tactile_calib_lock:
+                        ctx._tactile_calib_session["slip_live"] = {
+                            "active": True,
+                            "ref_force": round(ref_f, 1),
+                            "cur_force": round(ref_f, 1),
+                            "max_cop_l": 0.0,
+                            "max_cop_w": 0.0,
+                            "max_drop_ratio": 0.0,
+                            "triggered": False,
+                            "first_reason": "",
+                        }
+                        ctx._tactile_calib_session["last_message"] = "已锁定滑移参考！请慢慢将物体向下拽 3-5 mm（可轻拧），观察实时滑移指示。"
+                        ctx._tactile_calib_session["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                elif sub == "slip_finish":
+                    mon = getattr(ctx, "_tactile_slip_monitor_state", None)
+                    ctx._tactile_slip_monitor_state = None
+                    if not mon:
+                        raise ValueError("请先点击「① 夹稳并锁定参考」并拉动测试物体")
+                    # Derive safe recommended thresholds slightly below peak observed slip
+                    rec_l = float(np.clip(mon["max_cop_l"] * 0.72 if mon["max_cop_l"] >= 0.25 else _v13.SLIP_THRESHOLDS["cop_shift"], 0.22, 0.90))
+                    rec_w = float(np.clip(mon["max_cop_w"] * 0.72 if mon["max_cop_w"] >= 0.25 else _v13.SLIP_THRESHOLDS["cop_width_shift"], 0.25, 0.95))
+                    rec_drop = float(np.clip(mon["max_drop_ratio"] * 0.80 if mon["max_drop_ratio"] >= 0.14 else _v13.SLIP_THRESHOLDS["force_drop_ratio"], 0.15, 0.40))
+                    active_p = activate_slip_thresholds(
+                        ctx,
+                        cop_shift=rec_l,
+                        cop_width_shift=rec_w,
+                        force_drop_ratio=rec_drop,
+                    )
+                    with ctx._tactile_calib_lock:
+                        st = ctx._tactile_calib_session
+                        st["slip_live"] = None
+                        st["slip_result"] = {
+                            "max_cop_l": round(float(mon["max_cop_l"]), 2),
+                            "max_cop_w": round(float(mon["max_cop_w"]), 2),
+                            "max_drop_ratio": round(float(mon["max_drop_ratio"]), 3),
+                            "triggered": bool(mon["triggered"]),
+                            "first_reason": str(mon["first_reason"]),
+                            "saved_cop_shift": round(rec_l, 3),
+                            "saved_cop_width_shift": round(rec_w, 3),
+                            "saved_force_drop_ratio": round(rec_drop, 3),
+                        }
+                        st.setdefault("steps_status", {})["7"] = "ok"
+                        st["calib_path"] = active_p
+                        st["active"] = False
+                        st["last_message"] = (
+                            f"2D 滑移阈值已保存并热生效：CoP_L={rec_l:.2f}, CoP_W={rec_w:.2f}, 掉力={rec_drop*100:.0f}%"
+                        )
+                        st["updated_at"] = time.time()
+                    msg = ctx._tactile_calib_session["last_message"]
+                else:
+                    raise HTTPException(status_code=400, detail=f"未知子操作: {sub}")
+            except HTTPException:
+                raise
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "ok": True,
+                "tactile_calib_session": ctx.get_tactile_calib_session(),
+                "agent_message": msg,
+            }
         if action == "step":
             step = int(body.get("step", 1))
             msg = ""
-            if step in (1, 2):
-                pctx = PluginExecutionContext(bridge=ctx.bridge, belief=ctx.belief, profile=ctx.profile, vram=ctx.vram, execution_mode=ExecutionMode.SIM_RUN)
-                res = ctx.registry.execute_plugin("calibration.tactile_zero", pctx, {"step": "tare" if step == 1 else "left"})
-                msg = res.summary
-            elif step == 3:
-                tf = ctx.bridge.read_tactile()
-                fl = float(tf.left_force_adc) if tf and tf.left_force_adc > 10 else 100.0
-                fr = float(tf.right_force_adc) if tf and tf.right_force_adc > 10 else 100.0
-                geom = math.sqrt(fl * fr)
-                gl, gr = round(geom / max(1.0, fl), 4), round(geom / max(1.0, fr), 4)
-                out_dir = get_assets_root() / "calibrations" / robot_id
-                out_dir.mkdir(parents=True, exist_ok=True)
-                calib_file = out_dir / "tactile_v13_calib.json"
-                rep_copy = dict(_v13.REPORT)
-                rep_copy["gain_balance"] = {"left_gain": gl, "right_gain": gr}
-                calib_file.write_text(json.dumps(rep_copy, ensure_ascii=False, indent=2), encoding="utf-8")
-                active_p = _v13.reload_calibration(robot_id)
-                msg = f"等力对压平衡完成：left_gain={gl}, right_gain={gr}，已写入并热重载 {active_p}。"
-                with ctx._tactile_calib_lock:
-                    ctx._tactile_calib_session["required_done"] = True
-                    ctx._tactile_calib_session["calib_path"] = active_p
+            if not 1 <= step <= 7 or step != ctx.get_tactile_calib_session().get("step"):
+                raise HTTPException(409, "请按顺序执行标定")
+            if step <= 3:
+                result = api_calib_tactile(("tare", "left", "right")[step - 1],
+                    prepare_open=step==1 and body.get("prepare_open") is True)
+                msg = (
+                    "空载基线已采集。只轻按左指尖并保持，点击第 2 步核验。",
+                    "请松开左指，只轻按右指尖并保持，点击第 3 步核验。",
+                    "双指核验通过，核心标定已解锁！可继续步骤 4-7 进阶优化（也可直接跳过）。",
+                )[step - 1]
+                if result.get("data_source") == "sim_tactile":
+                    msg = "模拟归零完成，不写入真机标定"
+                elif step == 3:
+                    with ctx._tactile_calib_lock:
+                        ctx._tactile_calib_session["required_done"] = True
+            elif step == 6:
+                if not ctx.get_tactile_calib_session().get("required_done"):
+                    raise HTTPException(409, "请先完成双指核验")
+                try:
+                    active_p = activate_force_curve(ctx, body.get("force_calibration"))
+                    msg = f"双指合力曲线已生效 {active_p}"
+                except (ValueError, RuntimeError, OSError) as exc:
+                    raise HTTPException(400, str(exc)) from exc
             else:
-                msg = f"已完成进阶步骤 {step} 采集与校验。"
+                raise HTTPException(409, "请使用本步骤卡片内的交互采集按钮完成")
             with ctx._tactile_calib_lock:
                 st = ctx._tactile_calib_session
                 st.setdefault("steps_status", {})[str(step)] = "ok"
-                st["step"] = min(6, step + 1)
+                if step == 1 and result.get("next_step") == "done":
+                    st["active"] = False
+                if step == 6:
+                    st["calib_path"] = active_p
+                st["step"] = min(7, step + 1)
                 st["last_message"] = msg
                 st["updated_at"] = time.time()
-            return {"ok": True, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": msg}
+            return {
+                "ok": True,
+                "tactile_calib_session": ctx.get_tactile_calib_session(),
+                "agent_message": msg,
+            }
         if action == "save":
-            active_p = _v13.reload_calibration(robot_id)
-            return {"ok": True, "calib_path": active_p, "tactile_calib_session": ctx.get_tactile_calib_session(), "agent_message": f"触觉标定已保存并热重载：{active_p}"}
+            if not ctx.get_tactile_calib_session().get("required_done"):
+                raise HTTPException(409, "未完成真机双指核验，无法保存")
+            active_p = _v13.ACTIVE_CALIB_PATH
+            return {
+                "ok": True,
+                "calib_path": active_p,
+                "tactile_calib_session": ctx.get_tactile_calib_session(),
+                "agent_message": f"双指核验已完成，当前生效的标定为 {active_p}",
+            }
         raise HTTPException(status_code=400, detail=f"未知标定向导操作: {action}")
 
     @app.get("/api/vlm/status")
@@ -8605,22 +10362,231 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/sorting/cancel")
     def api_sorting_cancel() -> dict[str, Any]:
         snap = ctx.engine.cancel()
+        ctx.world_watcher.deactivate(clear_belief=True)
         with ctx._sorting_lock:
             ctx._sorting_session_state["status"] = "cancelled"
             ctx._sorting_session_state["updated_at"] = time.time()
         return {"ok": True, "sorting_session": ctx.get_sorting_session_state(), "graph_state": snap}
 
+    @app.get("/api/dynamic-grasp/status")
+    def dynamic_status():
+        from rebot_core.field_release import field_ready
+        return {"ok": True, "tracking": ctx.eskf_session.status_dict(),
+                "config": DynamicSettings(**ctx.skill_config_store.snapshot()["dynamic_grasp"]).model_dump(),
+                "field_ready": field_ready(ctx.profile,"dynamic")}
+
+    @app.post("/api/dynamic-grasp/config")
+    def dynamic_config(req: DynamicSettings):
+        if ctx.eskf_session._executing:
+            raise HTTPException(409,"执行中不可修改配置")
+        return {"ok": True, "config": ctx.skill_config_store.save_task_settings("dynamic_grasp",req.model_dump(mode="json"))}
+
+    @app.post("/api/dynamic-grasp/track")
+    def dynamic_track():
+        from rebot_grasp_plugins.dynamic_pick import configured
+        try:
+            ctx.world_watcher.deactivate(clear_belief=True)
+            opts = configured(ctx.skill_config_store)
+            return {"ok":True, "tracking":ctx.eskf_session.start(dict(opts.model_dump(),dynamic=True,
+                    target_query=opts.target,cam_id="wrist_rgbd",hz=30))}
+        except (ValueError,RuntimeError) as exc:
+            raise HTTPException(409,str(exc)) from exc
+
+    @app.post("/api/dynamic-grasp/preflight")
+    def dynamic_preview():
+        from rebot_grasp_plugins.dynamic_pick import preview
+        if ctx.eskf_session._executing:
+            raise HTTPException(409,"执行中不可切换预演")
+        try:
+            return preview(ctx.eskf_session)
+        except (ValueError,RuntimeError) as exc:
+            raise HTTPException(409,str(exc)) from exc
+
+    @app.post("/api/dynamic-grasp/replan")
+    def dynamic_replan():
+        sess = ctx.eskf_session
+        with sess._frame_lock:
+            if not sess._dynamic or sess._executing or not sess._scene:
+                raise HTTPException(409,"请在动态追踪待机时请求重新规划")
+            sess._scene.grasp.request_replan()
+            sess._scene.plan_path = None
+            sess._scene.paths.reset()
+        return {"ok":True}
+
+    @app.post("/api/dynamic-grasp/stop")
+    def dynamic_stop():
+        return {"ok":True,"tracking":ctx.eskf_session.stop()}
+
     @app.get("/api/tracking/eskf/status")
     def api_eskf_status() -> dict[str, Any]:
         return {"ok": True, "eskf_tracking": ctx.get_eskf_tracking_state()}
 
+    @app.get("/api/tracking/eskf/candidates")
+    def api_eskf_candidates(
+        request: Request,
+        cam_id: str = "wrist_rgbd",
+        target_label: str = "",
+        conf: float = 0.22,
+    ) -> dict[str, Any]:
+        """Run a single lightweight YOLOE-seg + depth check WITHOUT mutating belief/WorldWatcher."""
+        import base64
+
+        import cv2
+        import numpy as np
+
+        pt: PhaseTimer | None = getattr(request.state, "phase_timer", None)
+        t_cam0 = time.perf_counter()
+        frm = ctx.bridge.read_camera(cam_id, max_age_s=0.6)
+        if pt is not None:
+            pt.mark("camera_read_ms", (time.perf_counter() - t_cam0) * 1000.0)
+        if frm is None:
+            raise HTTPException(status_code=409, detail="未读取到新鲜 RGB-D 画面，请检查相机连接")
+        rgb, depth, meta = frm
+        h, w = rgb.shape[:2]
+        labels_raw = target_label.strip()
+        zh_map = {
+            "玩具": "toy",
+            "盒子": "box",
+            "收纳盒": "bin",
+            "瓶子": "bottle",
+            "水瓶": "bottle",
+            "杯子": "cup",
+            "积木": "block",
+            "碗": "bowl",
+            "托盘": "tray",
+            "苹果": "apple",
+            "橘子": "orange",
+            "球": "ball",
+            "鼠标": "mouse",
+            "手机": "phone",
+            "遥控器": "remote",
+        }
+        mapped = zh_map.get(labels_raw, labels_raw).lower() if labels_raw else ""
+        query_labels = (
+            [mapped]
+            if mapped
+            else [
+                "toy", "block", "bottle", "cup", "mug", "can", "box", "ball",
+                "apple", "orange", "banana", "mouse", "remote", "phone", "tool", "object",
+            ]
+        )
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        dets: list[dict[str, Any]] = []
+        det_error = ""
+        t_inf0 = time.perf_counter()
+        try:
+            from rebot_perception_plugins.yoloe_detector import get_yoloe_detector
+
+            dets = get_yoloe_detector().predict(
+                bgr, query_labels, float(max(0.12, min(0.85, conf))), input_is_rgb=False
+            )
+        except Exception as exc:
+            det_error = str(exc)
+        if pt is not None:
+            pt.mark("yoloe_infer_ms", (time.perf_counter() - t_inf0) * 1000.0)
+
+        fx = float(getattr(meta, "fx", 0.0) or 0.0)
+        fy = float(getattr(meta, "fy", 0.0) or 0.0)
+        cx = float(getattr(meta, "cx", 0.0) or 0.0)
+        cy = float(getattr(meta, "cy", 0.0) or 0.0)
+        T_valid = False
+        T_cb = np.eye(4, dtype=np.float64)
+        try:
+            T_raw = np.asarray(meta.t_cam2base_flat16, dtype=np.float64).reshape(4, 4)
+            if (
+                np.isfinite(T_raw).all()
+                and fx > 0.0
+                and fy > 0.0
+                and not np.allclose(T_raw, np.eye(4))
+            ):
+                T_cb = T_raw
+                T_valid = True
+        except Exception:
+            T_valid = False
+
+        sh = ctx.profile.primary_robot().safety_shield
+        ws_lo = np.asarray(sh.workspace_min_m, dtype=np.float64)
+        ws_hi = np.asarray(sh.workspace_max_m, dtype=np.float64)
+        # Match read-only expanded lateral margin (+0.18 m)
+        ws_lo_ro = np.array([ws_lo[0] - 0.18, ws_lo[1] - 0.18, min(ws_lo[2], sh.table_z_m - 0.015)])
+        ws_hi_ro = np.array([ws_hi[0] + 0.18, ws_hi[1] + 0.18, ws_hi[2]])
+
+        vis = bgr.copy()
+        candidates: list[dict[str, Any]] = []
+        for idx, d in enumerate(dets[:12]):
+            m_bool = np.asarray(d["mask"]).astype(bool)
+            ys, xs = np.nonzero(m_bool)
+            if ys.size < 40:
+                continue
+            x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+            cu = float(xs.mean()) / float(max(1, w))
+            cv_f = float(ys.mean()) / float(max(1, h))
+            depth_valid = False
+            distance_m: float | None = None
+            pos_base_m: list[float] | None = None
+            in_ws = False
+            size_cm: list[float] | None = None
+            if depth is not None and depth.shape[:2] == (h, w):
+                dm = depth[ys, xs].astype(np.float64)
+                good = np.isfinite(dm) & (dm >= 0.08) & (dm <= 1.50)
+                if np.count_nonzero(good) >= 16:
+                    depth_valid = True
+                    distance_m = round(float(np.median(dm[good])), 3)
+                    if T_valid:
+                        zg = dm[good]
+                        xg = (xs[good].astype(np.float64) - cx) * zg / fx
+                        yg = (ys[good].astype(np.float64) - cy) * zg / fy
+                        pts_c = np.column_stack((xg, yg, zg))
+                        pts_b = (pts_c @ T_cb[:3, :3].T) + T_cb[:3, 3]
+                        med_b = np.median(pts_b, axis=0)
+                        pos_base_m = [round(float(v), 3) for v in med_b.tolist()]
+                        in_ws = bool(np.all((med_b >= ws_lo_ro) & (med_b <= ws_hi_ro)))
+                        ext_b = np.percentile(pts_b, 95, axis=0) - np.percentile(pts_b, 5, axis=0)
+                        size_cm = [round(float(max(0.0, v) * 100.0), 1) for v in ext_b.tolist()]
+            cand = {
+                "idx": idx,
+                "label": str(d.get("label") or "object"),
+                "confidence": round(float(d.get("confidence", 0.0)), 3),
+                "bbox_xyxy": [x0, y0, x1, y1],
+                "center_uv": [round(cu, 4), round(cv_f, 4)],
+                "depth_valid": depth_valid,
+                "distance_m": distance_m,
+                "pos_base_m": pos_base_m,
+                "in_workspace": in_ws,
+                "size_cm": size_cm,
+            }
+            candidates.append(cand)
+            color = (70, 230, 100) if (depth_valid and in_ws) else (0, 200, 255)
+            cv2.rectangle(vis, (x0, y0), (x1, y1), color, 2)
+            tag = f"#{idx + 1} {cand['label']} {int(cand['confidence'] * 100)}%"
+            cv2.putText(vis, tag, (x0, max(16, y0 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+
+        if vis.shape[1] > 560:
+            th = max(1, int(round(vis.shape[0] * 560 / float(vis.shape[1]))))
+            vis = cv2.resize(vis, (560, th), interpolation=cv2.INTER_AREA)
+        ok_enc, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        preview_b64 = base64.b64encode(buf.tobytes()).decode("ascii") if ok_enc else ""
+        return {
+            "ok": True,
+            "candidates": candidates,
+            "count": len(candidates),
+            "preview_jpeg_b64": preview_b64,
+            "detector_error": det_error,
+        }
+
     @app.post("/api/tracking/eskf/start")
     def api_eskf_start(req: EskfConfigRequest | None = Body(default=None)) -> dict[str, Any]:
-        cfg = req.model_dump(exclude_none=True) if req is not None else None
-        return {"ok": True, "eskf_tracking": ctx.eskf_session.start(cfg)}
+        try:
+            ctx.world_watcher.deactivate(clear_belief=True)
+            status = ctx.eskf_session.start((req or EskfConfigRequest()).tracking_options())
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True, "eskf_tracking": status}
 
     @app.post("/api/control/tcp_pivot/enter_drag")
     def api_tcp_pivot_enter_drag() -> dict[str, Any]:
+        if ctx.engine.snapshot()["status"] in ("running", "paused"):
+            raise HTTPException(status_code=409, detail="当前有任务图或标定任务正在运行，请先结束后再进入拖动引导")
         sf = ctx.bridge.get_safety_status()
         if sf.estop_latched or sf.m6_fault_latched:
             raise HTTPException(status_code=409, detail="急停或 M6 故障锁存，请先解除急停")
@@ -8645,10 +10611,20 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         q_rad = [round(float(x), 5) for x in st.q_act_rad[:6]]
         pos_m = [round(float(x), 4) for x in st.tcp_pos_m[:3]]
         offset_preset = str(body.get("tcp_offset_preset") or "soft_fingertip")
-        r_xy = math.hypot(pos_m[0], pos_m[1])
+        from rebot_contracts.types import TCP_PIVOT_OFFSET_PRESETS
+        off_xyz = TCP_PIVOT_OFFSET_PRESETS.get(offset_preset, {}).get("tcp_offset_xyz_m", (0.0286, 0.0, 0.0))
+        ws_sh = ctx.profile.primary_robot().safety_shield
+        r_xy = math.hypot(pos_m[0], pos_m[1]) + math.hypot(float(off_xyz[0]), float(off_xyz[1]))
         reachable_warn = ""
-        if pos_m[2] < 0.08 or r_xy < 0.10 or r_xy > 0.39 or pos_m[1] < -0.28:
-            reachable_warn = "当前锚点靠近工作空间边缘，建议适当减小偏转角或抬高 3-5 cm。"
+        if (
+            pos_m[2] < max(0.06, float(ws_sh.workspace_min_m[2]) + 0.04)
+            or pos_m[0] < float(ws_sh.workspace_min_m[0])
+            or pos_m[1] < float(ws_sh.workspace_min_m[1])
+            or pos_m[1] > float(ws_sh.workspace_max_m[1])
+            or r_xy < 0.10
+            or r_xy > float(ws_sh.workspace_max_radius_m) - 0.05
+        ):
+            reachable_warn = "当前锚点（含虚拟 TCP 偏置）靠近工作空间边缘，建议适当减小偏转角或向工作区中央微调。"
         msg = f"已锁定 TCP 锚点（XYZ={pos_m} m，偏置={offset_preset}）。" + (
             f"提示：{reachable_warn}" if reachable_warn else "可达性预检通过，可立即开始原地多姿态环绕。"
         )
@@ -8672,6 +10648,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         ctx.palm_v14.stop()
         ctx.twin_v15.close()
         ctx.teleop_hw.stop_stream()
+        ctx.world_watcher.deactivate(clear_belief=True)
         ctx.release_interactive_gravity_if_active("eskf_aim_drag")
         ctx._sync_calibrated_gravity_to_rt()
         ctx.bridge.set_free_teach(True, holder="eskf_aim_drag")
@@ -8711,6 +10688,196 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_foundationpose_stop() -> dict[str, Any]:
         return ctx.eskf_session.fp_client.stop_server()
 
+    @app.post("/api/perception/foundationpose/ensure_ready")
+    def api_foundationpose_ensure_ready(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        """Start FoundationPose :5055 if offline AND hot-reload selected mesh_path in one call."""
+        mesh_path = str(body.get("mesh_path") or "").strip()
+        port = int(body.get("port") or 5055)
+        st = ctx.eskf_session.fp_client.status_dict()
+        if not st.get("online"):
+            start_res = ctx.eskf_session.fp_client.start_server(mesh_path=mesh_path, port=port, wait_s=25.0)
+            if not start_res.get("ok"):
+                return {**start_res, "ready": False}
+            if start_res.get("starting") and not start_res.get("online"):
+                lp = start_res.get("log_path") or ""
+                return {
+                    **start_res,
+                    "ok": False,
+                    "ready": False,
+                    "error": f"FoundationPose :5055 启动超时（仍在加载权重），请稍后重试或查看日志 {lp}",
+                }
+            st = start_res
+        reload_res = None
+        if mesh_path:
+            reload_res = ctx.eskf_session.fp_client.reload_mesh(mesh_path)
+            if reload_res and reload_res.get("ok") is False:
+                return {
+                    "ok": False,
+                    "ready": False,
+                    "error": reload_res.get("error") or reload_res.get("reason") or "模型热加载失败",
+                    "log_path": st.get("log_path", ""),
+                    "reload": reload_res,
+                    **st,
+                }
+        return {"ok": True, "ready": True, "reload": reload_res, **ctx.eskf_session.fp_client.status_dict()}
+
+    def _mesh_scanner():
+        if not hasattr(ctx, "_mesh_scanner_inst") or ctx._mesh_scanner_inst is None:
+            from rebot_core.object_mesh_scanner import ObjectMeshScanner
+
+            ctx._mesh_scanner_inst = ObjectMeshScanner()
+        return ctx._mesh_scanner_inst
+
+    @app.get("/api/perception/mesh_scan/status")
+    def api_mesh_scan_status() -> dict[str, Any]:
+        return {"ok": True, **_mesh_scanner().status_dict()}
+
+    @app.post("/api/perception/mesh_scan/capture")
+    def api_mesh_scan_capture(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        ctx.world_watcher.deactivate(clear_belief=True)
+        cam_id = str(body.get("cam_id") or "wrist_rgbd")
+        frm = ctx.bridge.read_camera(cam_id, max_age_s=0.5)
+        if frm is None:
+            raise HTTPException(status_code=409, detail="未读取到有效 RGB-D 相机帧，请检查相机连接")
+        rgb, depth, meta = frm
+        raw_uv = body.get("target_uv")
+        uv = (float(raw_uv[0]), float(raw_uv[1])) if isinstance(raw_uv, (list, tuple)) and len(raw_uv) == 2 else None
+        table_z = float(ctx.profile.primary_robot().safety_shield.table_z_m)
+        try:
+            return _mesh_scanner().capture_frame(
+                rgb,
+                depth,
+                meta,
+                target_label=str(body.get("target_label") or ""),
+                target_uv=uv,
+                table_z_m=table_z,
+                conf=float(body.get("conf") or 0.25),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/perception/mesh_scan/clear")
+    def api_mesh_scan_clear() -> dict[str, Any]:
+        return _mesh_scanner().clear()
+
+    @app.delete("/api/perception/mesh_scan/views/{view_id}")
+    def api_mesh_scan_delete_view(view_id: int) -> dict[str, Any]:
+        return _mesh_scanner().delete_view(view_id)
+
+    @app.post("/api/perception/mesh_scan/import")
+    def api_mesh_scan_import(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        import base64
+
+        name = str(body.get("name") or "").strip()
+        filename = str(body.get("filename") or "").strip()
+        source_path = str(body.get("source_path") or "").strip() or None
+        unit = str(body.get("unit") or "auto").strip().lower()
+        file_b64 = body.get("file_b64")
+        file_bytes: bytes | None = None
+        if isinstance(file_b64, str) and file_b64.strip():
+            raw_b64 = file_b64.split(",", 1)[-1]
+            if len(raw_b64) > 42_000_000:
+                raise HTTPException(status_code=413, detail="网格文件过大（上限 30 MB）")
+            try:
+                file_bytes = base64.b64decode(raw_b64)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"文件 base64 解码失败: {exc}") from exc
+            if len(file_bytes) > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="网格文件过大（上限 30 MB）")
+        try:
+            built = _mesh_scanner().import_mesh(
+                name,
+                filename or (source_path or "mesh.obj"),
+                file_bytes=file_bytes,
+                source_path=source_path,
+                unit=unit,
+            )
+            reload_res = ctx.eskf_session.fp_client.reload_mesh(built["obj_path"], mesh_name=built["name"])
+            return {**built, "foundationpose_reload": reload_res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/perception/mesh_scan/primitive")
+    def api_mesh_scan_primitive(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        name = str(body.get("name") or "").strip()
+        shape = str(body.get("shape") or "box").strip().lower()
+        raw_col = body.get("color_rgb")
+        col = (
+            (float(raw_col[0]), float(raw_col[1]), float(raw_col[2]))
+            if isinstance(raw_col, (list, tuple)) and len(raw_col) >= 3
+            else (0.75, 0.75, 0.78)
+        )
+        try:
+            built = _mesh_scanner().build_primitive(
+                name,
+                shape=shape,
+                length_cm=float(body.get("length_cm") or 6.0),
+                width_cm=float(body.get("width_cm") or 6.0),
+                height_cm=float(body.get("height_cm") or 8.0),
+                diameter_cm=float(body.get("diameter_cm") or 6.5),
+                color_rgb=col,
+            )
+            reload_res = ctx.eskf_session.fp_client.reload_mesh(built["obj_path"], mesh_name=built["name"])
+            return {**built, "foundationpose_reload": reload_res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tracking/eskf/reregister")
+    def api_eskf_reregister() -> dict[str, Any]:
+        return {"ok": True, "eskf_tracking": ctx.eskf_session.force_reregister()}
+
+    @app.post("/api/perception/mesh_scan/preview_mask")
+    def api_mesh_scan_preview_mask(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        cam_id = str(body.get("cam_id") or "wrist_rgbd")
+        frm = ctx.bridge.read_camera(cam_id, max_age_s=0.6)
+        if frm is None:
+            raise HTTPException(status_code=409, detail="未读取到有效 RGB-D 相机帧，请检查相机连接")
+        rgb, depth, meta = frm
+        raw_uv = body.get("target_uv")
+        uv = (float(raw_uv[0]), float(raw_uv[1])) if isinstance(raw_uv, (list, tuple)) and len(raw_uv) == 2 else None
+        table_z = float(ctx.profile.primary_robot().safety_shield.table_z_m)
+        try:
+            return _mesh_scanner().preview_mask(
+                rgb,
+                depth,
+                meta,
+                target_label=str(body.get("target_label") or ""),
+                target_uv=uv,
+                conf=float(body.get("conf") or 0.25),
+                table_z_m=table_z,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/perception/mesh_scan/build")
+    def api_mesh_scan_build(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        ctx.world_watcher.deactivate(clear_belief=True)
+        mode = str(body.get("mode") or "multiview")
+        name = str(body.get("name") or body.get("target_label") or "scanned_object").strip()
+        cam_id = str(body.get("cam_id") or "wrist_rgbd")
+        raw_uv = body.get("target_uv")
+        uv = (float(raw_uv[0]), float(raw_uv[1])) if isinstance(raw_uv, (list, tuple)) and len(raw_uv) == 2 else None
+        table_z = float(ctx.profile.primary_robot().safety_shield.table_z_m)
+        single_frm = None
+        if mode == "single_fast":
+            frm = ctx.bridge.read_camera(cam_id, max_age_s=0.5)
+            if frm is not None:
+                single_frm = frm
+        try:
+            built = _mesh_scanner().build_mesh(
+                name,
+                mode=mode,
+                table_z_m=table_z,
+                single_frame=single_frm,
+                target_label=str(body.get("target_label") or ""),
+                target_uv=uv,
+                conf=float(body.get("conf") or 0.25),
+            )
+            reload_res = ctx.eskf_session.fp_client.reload_mesh(built["obj_path"], mesh_name=built["name"])
+            return {**built, "foundationpose_reload": reload_res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.delete("/api/workspace/panoramic_viewpoints/{vp_id}")
     def api_delete_panoramic_viewpoint(vp_id: str) -> dict[str, Any]:
         ctx.skill_config_store.remove_panoramic_viewpoint(vp_id)
@@ -8734,9 +10901,13 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_eskf_stop() -> dict[str, Any]:
         return {"ok": True, "eskf_tracking": ctx.eskf_session.stop()}
 
+    @app.post("/api/tracking/eskf/display")
+    def api_eskf_display(req: EskfDisplayRequest) -> dict[str, Any]:
+        return {"ok": True, "eskf_tracking": ctx.eskf_session.configure_display(req.display_mode, req.layers)}
+
     @app.post("/api/tracking/eskf/config")
     def api_eskf_config(req: EskfConfigRequest) -> dict[str, Any]:
-        return {"ok": True, "eskf_tracking": ctx.eskf_session.configure(req.model_dump(exclude_none=True))}
+        return {"ok": True, "eskf_tracking": ctx.eskf_session.configure(req.tracking_options())}
 
     # ── MCAP Blackbox Recording & Replay ──────────────────────────────────
     @app.get("/api/mcap/list")
@@ -8769,6 +10940,32 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             return ctx.replayer.get_frame_at(file_id, t)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/mcap/{file_id}/download")
+    def api_mcap_download(file_id: str) -> FileResponse:
+        try:
+            path = ctx.replayer._resolve_file(file_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return FileResponse(path, media_type="application/octet-stream", filename=path.name)
+
+    @app.delete("/api/mcap/{file_id}")
+    def api_mcap_delete(file_id: str) -> dict[str, Any]:
+        active = ctx.recorder.active_path if ctx.recorder.is_recording else None
+        try:
+            return ctx.replayer.delete_recording(file_id, active_path=active)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=f"该录像正在录制中，请先停止录制后再删除: {exc}")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/mcap/delete_batch")
+    def api_mcap_delete_batch(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        active = ctx.recorder.active_path if ctx.recorder.is_recording else None
+        raw_ids = body.get("file_ids")
+        file_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else None
+        delete_all = bool(body.get("all", False))
+        return ctx.replayer.delete_recordings(file_ids, delete_all=delete_all, active_path=active)
 
     # ── Video Streams (MJPEG + Snapshots + WebRTC fallback endpoint) ──────
     async def palm_stream(cam_id, request):
@@ -8831,6 +11028,7 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
 
         async def gen() -> AsyncIterator[bytes]:
+            previous = None
             while not ctx.shutdown_event.is_set():
                 if await request.is_disconnected():
                     break
@@ -8844,9 +11042,42 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                     async for packet in palm_stream(ctx.palm_v14._cam_id, request):
                         yield packet
                     continue
+                if name == "rgb":
+                    shared = await asyncio.to_thread(ctx.video.tracking_jpeg, "wrist_rgbd")
+                    if shared:
+                        key, data = shared
+                        if key != previous:
+                            previous = key
+                            yield (
+                                b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n"
+                                + data
+                                + b"\r\n"
+                            )
+                        else:
+                            await asyncio.sleep(0.005)
+                        continue
+                if name == "rgb" and not ctx.video._is_calibration_running():
+                    key, data = await asyncio.to_thread(ctx.video.camera_frame_jpeg, "wrist_rgbd")
+                    if key != previous:
+                        previous = key
+                        sent = time.monotonic()
+                        if data:
+                            yield (
+                                b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n"
+                                + data
+                                + b"\r\n"
+                            )
+                        await asyncio.sleep(max(0.0, STREAM_MIN_FRAME_S - (time.monotonic() - sent)))
+                    else:
+                        await asyncio.sleep(STREAM_POLL_S if key[2] is not None else 0.1)
+                    continue
                 data = await asyncio.to_thread(ctx.video.get_jpeg, name)
                 if data:
-                    yield b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n" + data + b"\r\n"
+                    yield (
+                        b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n"
+                        + data
+                        + b"\r\n"
+                    )
                 if name == "pointcloud":
                     interval = 1.0 / 8.0
                 else:
@@ -8866,24 +11097,56 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         force_he = overlay == "handeye"
 
         async def gen() -> AsyncIterator[bytes]:
+            previous = None
             while not ctx.shutdown_event.is_set():
                 if await request.is_disconnected():
                     break
                 if ctx.palm_v14.dedicated_window_active and ctx.palm_v14._cam_id == cam_id and not force_he:
                     data = ctx.video.get_palm_dedicated_placeholder_jpeg()
                     if data:
-                        yield b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n" + data + b"\r\n"
+                        yield (
+                            b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n"
+                            + data
+                            + b"\r\n"
+                        )
                     await asyncio.sleep(1.0)
                     continue
                 if ctx.palm_v14.is_active and ctx.palm_v14._cam_id == cam_id and not force_he:
                     async for packet in palm_stream(cam_id, request):
                         yield packet
                     continue
-                data = await asyncio.to_thread(ctx.video.get_camera_jpeg, cam_id, force_handeye_overlay=force_he)
-                if data:
-                    yield b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n" + data + b"\r\n"
-                interval = 1.0 / 15.0
-                await asyncio.sleep(interval)
+                if not force_he:
+                    shared = await asyncio.to_thread(ctx.video.tracking_jpeg, cam_id)
+                    if shared:
+                        key, data = shared
+                        if key != previous:
+                            previous = key
+                            yield (
+                                b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n"
+                                + data
+                                + b"\r\n"
+                            )
+                        else:
+                            await asyncio.sleep(0.005)
+                        continue
+                calibrating = ctx.video._is_calibration_running()
+                key, data = await asyncio.to_thread(
+                    ctx.video.camera_frame_jpeg, cam_id, force_handeye_overlay=force_he
+                )
+                if key != previous:
+                    previous = key
+                    sent = time.monotonic()
+                    if data:
+                        yield (
+                            b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n"
+                            + data
+                            + b"\r\n"
+                        )
+                    # Calibration keeps the previous 15 FPS budget to leave CPU for the solver.
+                    budget = 1.0 / 15.0 if calibrating else STREAM_MIN_FRAME_S
+                    await asyncio.sleep(max(0.0, budget - (time.monotonic() - sent)))
+                else:
+                    await asyncio.sleep(STREAM_POLL_S if key[2] is not None else 0.1)
 
         return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
@@ -9021,7 +11284,15 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
                 await ws.send_json(res.model_dump(mode="json"))
         except WebSocketDisconnect:
             return
-        except Exception:
+        except Exception as exc:
+            log_hub_event(
+                "gateway.ws",
+                "ws_telemetry_error",
+                level="WARNING",
+                summary=f"ws_telemetry unexpected error: {type(exc).__name__}: {exc}",
+                reason_code=f"ws_err_{type(exc).__name__}",
+                exc=exc,
+            )
             return
 
     @app.get("/api/mobile/status")
@@ -9068,23 +11339,40 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     def api_mobile_teleop_6d(req: MobileTeleop6DRequest) -> dict[str, Any]:
         wd = ctx.mobile_watchdog.status_dict()
         sess = next((s for s in wd["sessions"] if s["client_id"] == req.client_id), None)
-        if not sess or not sess["armed"]:
+        if ctx.bridge.backend_name == "real":
+            if not motion_approval.get() and req.execution_mode != ExecutionMode.REAL_DRY_RUN:
+                raise HTTPException(409, "真机微调需本机逐次确认")
+        elif not sess or not sess["armed"]:
             raise HTTPException(
                 status_code=409,
                 detail="Mobile deadman must be armed (200ms heartbeat active) before 6D relative pose teleop",
             )
-        ctx.companion.set_teleop_6d_enabled(True)
+        ctx.companion.set_teleop_6d_enabled(ctx.bridge.backend_name != "real")
         dx, dy, dz = [max(-0.025, min(0.025, float(v))) for v in (req.delta_xyz_m + [0, 0, 0])[:3]]
         dr, dp, dyaw = [max(-0.15, min(0.15, float(v))) for v in (req.delta_rpy_rad + [0, 0, 0])[:3]]
-        # Conservative kinematic mapping into L0 SafetyShield-bounded delta joint jog
-        dq = [
-            round(dy * 1.6, 4),
-            round(dx * 1.4, 4),
-            round(dz * 1.6, 4),
-            round(dp * 0.6, 4),
-            round(dyaw * 0.6, 4),
-            round(dr * 0.6, 4),
-        ]
+        # Prefer Pinocchio DLS Jacobian IK for true Cartesian 6D teleop delta; bounded fallback otherwise
+        try:
+            from rebot_grasp_plugins.ik_solver import ChainedPinocchioIK
+
+            st_now = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+            q_now = np.asarray(st_now.q_act_rad[:6], dtype=np.float64)
+            ik_mob = ChainedPinocchioIK(ctx.profile)
+            _, _, J6 = ik_mob.dyn.fk_and_jacobian(q_now)
+            twist = np.array([dx, dy, dz, dr, dp, dyaw], dtype=np.float64)
+            lam2 = 0.06 * 0.06
+            dq_vec = J6.T @ np.linalg.solve(J6 @ J6.T + lam2 * np.eye(6), twist)
+            dq = [round(float(np.clip(v, -0.12, 0.12)), 4) for v in dq_vec.tolist()]
+        except Exception as exc:
+            if ctx.bridge.backend_name == "real":
+                raise HTTPException(409, "6D 逆解不可用，未执行微调") from exc
+            dq = [
+                round(dy * 1.6, 4),
+                round(dx * 1.4, 4),
+                round(dz * 1.6, 4),
+                round(dp * 0.6, 4),
+                round(dyaw * 0.6, 4),
+                round(dr * 0.6, 4),
+            ]
         pctx = PluginExecutionContext(
             bridge=ctx.bridge,
             belief=ctx.belief,
@@ -9129,12 +11417,15 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/mlops/export")
     def api_mlops_export(req: LeRobotExportRequest) -> dict[str, Any]:
         try:
+            ee = ctx.profile.primary_robot().end_effector
             rep = ctx.mlops.export_lerobot(
                 version=req.version,
                 tactile_mode=req.tactile_mode,
                 episode_ids=req.episode_ids,
                 demogen_factor=req.demogen_factor,
                 dataset_name=req.dataset_name,
+                gripper_closed_deg=float(ee.closed_deg),
+                gripper_open_deg=float(ee.open_deg),
             )
             return {"ok": True, "report": rep.model_dump(mode="json"), "summary": ctx.mlops.summary()}
         except ValueError as exc:
@@ -9483,11 +11774,13 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
     @app.post("/api/palm_follow/start")
     def api_palm_follow_start(req: PalmFollowStartRequest) -> dict[str, Any]:
         try:
+            ctx.world_watcher.deactivate(clear_belief=True)
             res = ctx.palm_v14.start(
                 cam_id=req.cam_id,
                 distance_m=req.distance_m,
                 enable_gripper=req.enable_gripper,
                 move_to_home=req.move_to_home,
+                force_tier=req.force_tier, force_control_mode=req.force_control_mode,
                 virtual_preview=req.virtual_preview,
                 udp_sync=req.udp_sync,
                 start_following=req.start_following,
@@ -9511,6 +11804,13 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         try:
             ctx.palm_v14.set_speed(req.level)
         except (ValueError, RuntimeError) as exc:
+            diag = getattr(exc, "diag", None)
+            rc = getattr(exc, "reason_code", "tactile_calib_failed")
+            if diag:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": rc, "message": str(exc), "detail": str(exc), "diag": diag},
+                ) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "palm_follow": ctx.palm_v14.status_dict()}
 
@@ -9531,6 +11831,11 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         if req.gripper_speed_level is not None:
             ctx.palm_v14.set_gripper_speed(req.gripper_speed_level)
         return {"ok": True, "palm_follow": ctx.palm_v14.status_dict()}
+
+    @app.post("/api/twin/teleop/authorize")
+    def authorize_twin(request: Request):
+        require_local_operator(request)
+        return {"ok": True}
 
     @app.post("/api/twin/teleop/operator")
     def api_twin_operator(request: Request, req: TwinOperatorRequest):
@@ -9675,6 +11980,11 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {**res, "twin_teleop": ctx.twin_v15.status_dict()}
 
+    @app.get("/api/twin/scan/latest")
+    def latest_scan():
+        from rebot_perception_plugins.scene_map import load_scan
+        return load_scan(ctx.profile.primary_robot(), ctx.bridge.mock_sensors)
+
     @app.get("/api/twin/pointcloud")
     def api_twin_pointcloud(max_points: int = Query(default=10000, ge=500, le=24000)) -> dict[str, Any]:
         return ctx.get_twin_pointcloud_payload(max_points=max_points)
@@ -9759,9 +12069,21 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    def _ws_authorized(ws: WebSocket) -> bool:
+        if not ctx.auth_enforced:
+            return True
+        client_host = ws.client.host if ws.client else ""
+        if client_host in ("127.0.0.1", "::1", "testclient"):
+            return True
+        tok = ws.query_params.get("token") or ws.headers.get("x-rebot-token") or ""
+        return bool(tok and secrets.compare_digest(tok, ctx.pairing_token))
+
     # ── WebSocket High-Rate 60-120 Hz 3D Twin Pose Telemetry ──────────────
     @app.websocket("/ws/twin_pose")
     async def ws_twin_pose(ws: WebSocket) -> None:
+        if not _ws_authorized(ws):
+            await ws.close(code=4401)
+            return
         await ws.accept()
         try:
             raw_hz = float(ws.query_params.get("hz", "60"))
@@ -9797,58 +12119,88 @@ def create_gateway_app(ctx: ReBotGatewayContext, *, manage_lifecycle: bool = Fal
             await ws.close(code=1001)
         except WebSocketDisconnect:
             return
-        except Exception:
+        except Exception as exc:
+            log_hub_event(
+                "gateway.ws",
+                "ws_telemetry_error",
+                level="WARNING",
+                summary=f"ws_telemetry unexpected error: {type(exc).__name__}: {exc}",
+                reason_code=f"ws_err_{type(exc).__name__}",
+                exc=exc,
+            )
             return
 
     # ── WebSocket 20 Hz Telemetry ─────────────────────────────────────────
+    from .telemetry import SharedTelemetry
+
+    async def make_snapshot():
+        ctx.belief.update_vram_status(ctx.vram.status_dict())
+        snap = ctx.belief.snapshot_dict()
+        snap["app_version"] = APP_VERSION
+        snap["profile_id"] = ctx.profile.profile_id
+        snap["assembly_hash"] = ctx.profile.primary_robot().assets.compiled_hash
+        snap["has_tactile"] = bool(ctx.profile.primary_robot().end_effector.tactile_sensor)
+        snap["backend"] = ctx.bridge.backend_name
+        snap["mock_sensors"] = bool(ctx.bridge.mock_sensors)
+        snap["cameras"] = _serialize_camera_list()
+        snap["llm"] = ctx.llm_router.status_dict(allow_blocking_probe=False)
+        snap["pointcloud_meta"] = ctx.video.pointcloud_meta()
+        snap["recording"] = {
+            "active": ctx.recorder.is_recording,
+            "file_id": ctx.recorder.active_path.name if ctx.recorder.active_path else "",
+        }
+        snap["voice"] = ctx.voice.status().model_dump(mode="json")
+        snap["world_watcher"] = ctx.world_watcher.status_dict()
+        snap["vision_models"] = ctx.vision_lifecycle.status_dict()
+        snap["free_teach"] = ctx.teach.status_dict()
+        grav_st, imp_st, piv_st = await _get_cached_rt_statuses()
+        snap["gravity_comp_test"] = grav_st
+        snap["cartesian_impedance"] = imp_st
+        snap["tcp_pivot"] = piv_st
+        snap["handeye_session"] = ctx.get_handeye_session()
+        snap["vision_grasp_session"] = ctx.get_vision_grasp_session()
+        snap["palm_follow"] = ctx.palm_v14.status_dict()
+        snap["twin_teleop"] = ctx.twin_v15.status_dict()
+        snap["skill_workspace"] = ctx.get_skill_workspace_state()
+        snap["sorting_session"] = ctx.get_sorting_session_state()
+        snap["eskf_tracking"] = ctx.get_eskf_tracking_state()
+        snap["mit_autotune"] = ctx.get_mit_autotune_state()
+        snap["control_parameters"] = control_parameters()
+        snap["tactile_guard"]=tactile_snapshot()
+        snap["tactile_calib_session"] = ctx.get_tactile_calib_session()
+        snap["gripper_check_session"] = ctx.get_gripper_check_session()
+        snap["security"] = {"auth_enforced": ctx.auth_enforced}
+        snap["mobile"] = {
+            "watchdog": ctx.mobile_watchdog.status_dict(),
+            "companion": ctx.companion.snapshot(),
+        }
+        snap["sampled_at_ms"] = int(time.time() * 1000)
+        return snap
+
+    telemetry = SharedTelemetry(make_snapshot)
+
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(ws: WebSocket) -> None:
+        if not _ws_authorized(ws):
+            await ws.close(code=4401)
+            return
         await ws.accept()
         try:
             while not ctx.shutdown_event.is_set():
-                ctx.belief.update_vram_status(ctx.vram.status_dict())
-                snap = ctx.belief.snapshot_dict()
-                snap["app_version"] = APP_VERSION
-                snap["profile_id"] = ctx.profile.profile_id
-                snap["assembly_hash"] = ctx.profile.primary_robot().assets.compiled_hash
-                snap["has_tactile"] = bool(ctx.profile.primary_robot().end_effector.tactile_sensor)
-                snap["backend"] = ctx.bridge.backend_name
-                snap["mock_sensors"] = bool(ctx.bridge.mock_sensors)
-                snap["cameras"] = _serialize_camera_list()
-                snap["llm"] = ctx.llm_router.status_dict(allow_blocking_probe=False)
-                snap["pointcloud_meta"] = ctx.video.pointcloud_meta()
-                snap["recording"] = {
-                    "active": ctx.recorder.is_recording,
-                    "file_id": ctx.recorder.active_path.name if ctx.recorder.active_path else "",
-                }
-                snap["voice"] = ctx.voice.status().model_dump(mode="json")
-                snap["world_watcher"] = ctx.world_watcher.status_dict()
-                snap["free_teach"] = ctx.teach.status_dict()
-                grav_st, imp_st, piv_st = await _get_cached_rt_statuses()
-                snap["gravity_comp_test"] = grav_st
-                snap["cartesian_impedance"] = imp_st
-                snap["tcp_pivot"] = piv_st
-                snap["handeye_session"] = ctx.get_handeye_session()
-                snap["vision_grasp_session"] = ctx.get_vision_grasp_session()
-                snap["palm_follow"] = ctx.palm_v14.status_dict()
-                snap["twin_teleop"] = ctx.twin_v15.status_dict()
-                snap["skill_workspace"] = ctx.get_skill_workspace_state()
-                snap["sorting_session"] = ctx.get_sorting_session_state()
-                snap["eskf_tracking"] = ctx.get_eskf_tracking_state()
-                snap["mit_autotune"] = ctx.get_mit_autotune_state()
-                snap["tactile_calib_session"] = ctx.get_tactile_calib_session()
-                snap["gripper_check_session"] = ctx.get_gripper_check_session()
-                snap["security"] = {"auth_enforced": ctx.auth_enforced}
-                snap["mobile"] = {
-                    "watchdog": ctx.mobile_watchdog.status_dict(),
-                    "companion": ctx.companion.snapshot(),
-                }
-                await ws.send_json(snap)
+                await ws.send_text(await telemetry.sample())
                 await asyncio.sleep(0.05)  # 20 Hz
             await ws.close(code=1001)
         except WebSocketDisconnect:
             return
-        except Exception:
+        except Exception as exc:
+            log_hub_event(
+                "gateway.ws",
+                "ws_telemetry_error",
+                level="WARNING",
+                summary=f"ws_telemetry unexpected error: {type(exc).__name__}: {exc}",
+                reason_code=f"ws_err_{type(exc).__name__}",
+                exc=exc,
+            )
             return
 
     # ── Serve compiled Mobile Companion SPA at /mobile and Desktop Web Studio at / ──

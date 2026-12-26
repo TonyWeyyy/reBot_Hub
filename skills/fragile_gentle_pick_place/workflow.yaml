@@ -50,24 +50,20 @@ nodes:
         enabled: true
     params:
       target: ""
-      force_tier: "L1_ultra_fragile"
+      force_tier: "L2_fragile"
       fragility_score: 5
       max_speed_rad_s: 0.25
-    next: "soft_place"
-  - id: "soft_place"
-    kind: "action"
-    plugin: "force.compliant_place"
+    next: "place"
+  - id: "place"
+    kind: "pipeline_stage"
+    plugin: "grasp.execute_place"
+    streaming_nodes:
+      - plugin: "force.cbf_filter_toggle"
+        enabled: true
     params:
-      place_pos_m: [0.24, -0.15, 0.04]
-      stiffness_z: 65.0
-      contact_torque_nm: 1.8
-      down_force_n: 1.0
-    next: "release"
-  - id: "release"
-    kind: "action"
-    plugin: "teleop.gripper_set"
-    params:
-      action: "open"
+      destination: "tray"
+      rim_clearance_m: 0.1
+      compliant: false
     next: "retreat"
   - id: "retreat"
     kind: "action"

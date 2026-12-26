@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from rebot_contracts import v13
+
 import math
 from typing import Any
 
@@ -199,11 +201,20 @@ def sorting_plan_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
         col_i = slot_idx % 2
         row_i = slot_idx // 2
         base_pos = zone.get("pos_m") or [0.24, 0.14, 0.055]
+        raw_sx = float(base_pos[0]) + (row_i - 0.5) * 0.055 if slot_idx > 0 else float(base_pos[0])
+        raw_sy = float(base_pos[1]) + (col_i - 0.5) * 0.055 if slot_idx > 0 else float(base_pos[1])
+        raw_sz = float(base_pos[2])
         slot_pos = [
-            round(float(base_pos[0]) + (row_i - 0.5) * 0.055 if slot_idx > 0 else float(base_pos[0]), 4),
-            round(float(base_pos[1]) + (col_i - 0.5) * 0.055 if slot_idx > 0 else float(base_pos[1]), 4),
-            round(float(base_pos[2]), 4),
+            round(max(0.10, min(0.48, raw_sx)), 4),
+            round(max(-0.38, min(0.42, raw_sy)), 4),
+            round(max(0.03, min(0.28, raw_sz)), 4),
         ]
+        _cfg_snap = ctx.vision_config_store.snapshot() if getattr(ctx, "vision_config_store", None) else {}
+        _resolved_tier = (
+            v13.resolve_force(params, _cfg_snap)
+            if params.get("force_tier")
+            else (_rule_tier or v13.resolve_force(params, _cfg_snap))
+        )
         plan_items.append(
             {
                 "item_idx": idx,
@@ -218,7 +229,9 @@ def sorting_plan_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
                 "target_pos_m": slot_pos,
                 "slot_idx": slot_idx,
                 "rim_clearance_m": float(zone.get("rim_clearance_m", 0.095)),
-                "force_tier": "auto",  # Enable V13.1 real-time AUTO stiffness probe
+                "force_tier": _resolved_tier,
+                "fragility_score":5 if _rule_tier=="L1_ultra_fragile" else 4 if _rule_tier=="L2_fragile" or (vlm_a or {}).get("fragile") else 3,
+                "grasp_prior":(vlm_a or {}).get("grasp_prior"),
                 "use_compliant_place": bool(use_comp),
                 "rule_reason": rule_reason,
                 "vlm_source": vlm_source,
@@ -272,6 +285,11 @@ def sorting_execute_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -
             data={"total": 0, "succeeded": 0, "skipped": 0, "items": [], "remaining_objects": 0},
         )
 
+    if not dry_run and ctx.bridge.backend_name=="real" and any(i.get("use_compliant_place") for i in plan_items):
+        from rebot_core.field_release import field_ready
+        ws = ctx.skill_config_store.snapshot() if ctx.skill_config_store else {}
+        if not (field_ready(ctx.profile,"place") and ws.get("contact_tasks",{}).get("place",{}).get("confirmed")):
+            return PluginResult(ok=False,summary="分拣含轻放动作，请先完成测力验收和落点确认",error="place_not_ready")
     on_progress = params.get("_on_progress")
     results: list[dict[str, Any]] = []
     succeeded = 0
@@ -324,17 +342,44 @@ def sorting_execute_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -
             update_obstacle_field(ctx, {"exclude_label": item["label"]})
             ctx.belief.update_grasps([])
             target_ref = f"#{item['obj_id']}" if item.get("obj_id") is not None else item["label"]
+            if rescan_each:
+                _fresh_objs = list(getattr(ctx.belief, "detected_objects", None) or [])
+                _non_containers = [
+                    o for o in _fresh_objs
+                    if not any(k in str(o.label).lower() for k in ("tray", "bin", "basket", "托盘", "料盒", "容器"))
+                ]
+                _planned_pos = item.get("position_base_m")
+                _item_lbl = str(item.get("label") or "").lower()
+                _same_lbl = [o for o in _non_containers if str(o.label).lower() == _item_lbl]
+                _matched_obj = None
+                if _same_lbl and isinstance(_planned_pos, (list, tuple)) and len(_planned_pos) == 3:
+                    def _dist3(o: Any) -> float:
+                        p = o.position_base_m
+                        return ((float(p[0]) - float(_planned_pos[0])) ** 2 + (float(p[1]) - float(_planned_pos[1])) ** 2 + (float(p[2]) - float(_planned_pos[2])) ** 2) ** 0.5
+                    _best = min(_same_lbl, key=_dist3)
+                    if _dist3(_best) < 0.12:
+                        _matched_obj = _best
+                    else:
+                        _matched_obj = _best
+                elif _same_lbl:
+                    _matched_obj = _same_lbl[0]
+                if _matched_obj is not None:
+                    target_ref = f"#{int(_matched_obj.obj_id)}"
+                else:
+                    target_ref = item["label"]
             pick_res = execute_tactile_pick(
                 ctx,
                 {
                     "target": target_ref,
-                    "force_tier": item.get("force_tier", "auto"),
+                    "force_tier": item.get("force_tier"),
+                    "fragility_score":item.get("fragility_score",3),
+                    "grasp_prior":item.get("grasp_prior"),
                     "return_to_observe": False,
                 },
             )
             if not pick_res.ok:
                 last_err = pick_res.summary or pick_res.error
-                if pick_res.error in ("estop_or_m6_latched", "safety_latched", "cancelled"):
+                if pick_res.error in ("estop_or_m6_latched", "safety_latched", "cancelled", "unstable_grasp", "tactile_aborted", "tare_failed", "tare_unconfirmed"):
                     return PluginResult(
                         ok=False,
                         summary=f"分拣安全中止（{item['label']}）：{last_err}",
@@ -344,8 +389,15 @@ def sorting_execute_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -
                 ctx.log_fn("warn", f"[多物分拣] {item['label']} 第 {attempts} 次抓取未成功：{last_err}")
                 continue
             # Dynamic soft->fragile reroute based on V13.1 real-time AUTO stiffness probe
+            item["tactile_guard"]=(pick_res.data or {}).get("tactile_guard",{})
             probed_tier = str((pick_res.data or {}).get("force_tier") or "")
-            use_compliant_now = bool(item.get("use_compliant_place")) or probed_tier in ("L1_ultra_soft", "L2_soft", "L3_gentle")
+            use_compliant_now = bool(item.get("use_compliant_place")) or probed_tier in ("L1_ultra_fragile","L2_fragile","L1_ultra_soft", "L2_soft", "L3_gentle")
+            if use_compliant_now and ctx.bridge.backend_name == "real":
+                from rebot_core.field_release import field_ready
+                _ws_cfg = ctx.skill_config_store.snapshot() if ctx.skill_config_store else {}
+                if not (field_ready(ctx.profile, "place") and _ws_cfg.get("contact_tasks", {}).get("place", {}).get("confirmed")):
+                    ctx.log_fn("warn", f"[多物分拣] {item['label']} 动态判定需轻放，但测力验收/落点未确认，降级为平稳容器放置")
+                    use_compliant_now = False
 
             if use_compliant_now:
                 place_res = force_compliant_place(
@@ -366,8 +418,10 @@ def sorting_execute_batch(ctx: PluginExecutionContext, params: dict[str, Any]) -
                     },
                 )
             if not place_res.ok:
-                last_err = place_res.summary or place_res.error
-                continue
+                # A failed place may leave an object in the jaws. Never enter another open/pick cycle.
+                return PluginResult(ok=False,summary=f"分拣放置中断，请检查持物状态。{place_res.summary}",
+                                    error=place_res.error or "place_failed",
+                                    data={"succeeded":succeeded,"items":results,"failed":item})
             item_ok = True
             break
 
@@ -426,7 +480,7 @@ def register_sorting_plugins(registry: PluginRegistry) -> list[str]:
                 description="Execute multi-round closed-loop tabletop sorting with dynamic obstacle masking, adaptive force tiers, and retry/skip recovery.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
                 requires_calibration=["handeye"],
-                inputs=["plan_items", "rule_mode", "instruction", "max_retries_per_item", "rescan_each_cycle"],
+                inputs=["plan_items", "rule_mode", "instruction", "max_retries_per_item", "rescan_each_cycle", "cam_id"],
                 outputs=["total", "succeeded", "skipped", "items"],
                 risk_tier=RiskTier.L2_REAL_MOTION,
                 requires_lease=True,

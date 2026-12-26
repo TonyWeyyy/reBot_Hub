@@ -1,8 +1,10 @@
 bundle_id: "perception"
-version: "0.2.0"
+version: "0.3.0"
 entrypoint: "rebot_perception_plugins:register_plugins"
 plugins:
   - perception.detect_scene
   - perception.detect_open_vocab
+  - perception.panoramic_scan_fuse
   - perception.update_obstacles
   - perception.track_6d_eskf
+  - perception.eskf_session_control

@@ -226,10 +226,6 @@ def compile_mjcf_from_urdf(
 def _sync_visual_geometry(xml: str, assembled: AssembledModel) -> str:
     """Replace the base scene's hard-coded D405 and rigid fingers with selected geometry."""
     root = ET.fromstring(xml)
-    # Visual only. A collision geom here would apply artificial torques.
-    ET.SubElement(root.find("worldbody"), "geom", name="right_wall_340mm",
-                  type="box", pos="0 -0.340 0.45", size="0.85 0.0005 0.45",
-                  contype="0", conaffinity="0", group="2", rgba="0.96 0.12 0.14 0")
     source = ET.parse(assembled.urdf_path)
     assets = root.find("asset")
     palm = root.find(".//body[@name='gripper_end']")

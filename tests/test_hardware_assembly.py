@@ -70,7 +70,7 @@ def test_all_21_combinations_and_jaw_kinematics(hardware):
             from rebot_contracts.workspace import RightWall
             wall = RightWall.from_robot(p.primary_robot())
             assert wall.asset_pair_ok and np.isfinite(wall.clearances(p.primary_robot().home_joints_rad)).all()
-            assert model.geom("right_wall_340mm").rgba[3] == 0
+            assert "right_wall_340mm" not in [model.geom(i).name for i in range(model.ngeom)]
             assert model.body(f"attach_{mount}").mass[0] + model.body("attach_wrist_camera").mass[0] == pytest.approx(result.assembled.total_payload_mass_kg)
             assert all(not (model.geom(i).name or "").startswith("d405_") for i in range(model.ngeom))
             data = mujoco.MjData(model)

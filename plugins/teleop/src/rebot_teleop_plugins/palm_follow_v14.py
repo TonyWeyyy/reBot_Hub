@@ -10,6 +10,8 @@ Runs the exact 4-layer decoupled visual servoing pipeline:
 
 from __future__ import annotations
 
+from rebot_contracts.control_parameters import PALM_FREEZE_RAD_S, PALM_SPEEDS
+
 import json
 import math
 import os
@@ -93,12 +95,10 @@ def _load_v14_cfg_for_profile(profile: HardwareProfile) -> V14Config:
         cfg = V14Config()
 
     # Align workspace box & limits with B601-RS assembled URDF (+X forward, +/-Y lateral)
-    # Clamp right boundary (-Y) inside the physical RightWall (-0.340 m) with 40 mm reserve.
-    from rebot_contracts.workspace import RIGHT_LIMIT
     sh = profile.primary_robot().safety_shield
     ws_min = (
         min(-0.10, float(sh.workspace_min_m[0])),
-        max(float(sh.workspace_min_m[1]), -(RIGHT_LIMIT - 0.04)),
+        float(sh.workspace_min_m[1]),
         max(0.03, float(sh.workspace_min_m[2])),
     )
     ws_max = (
@@ -208,18 +208,19 @@ class PinchGripperMapper:
     def __init__(self, *, closed_deg: float | None = None, open_deg: float | None = None) -> None:
         self.enabled = True
         self.hold_while_moving = True
-        self.move_speed_threshold = 0.25
+        self.move_speed_threshold = PALM_FREEZE_RAD_S
         self.closed_ratio = 0.25
-        self.open_ratio = 0.92
+        self.open_ratio = 0.82
         self.closed_px = 20.0
         self.open_px = 200.0
         self.closed_deg = 5.2
         self.open_deg = 285.2
         self.deadband_deg = 2.0
-        self._oe = OneEuroFilter(min_cutoff=3.0, beta=0.02, d_cutoff=1.5)
+        self._oe = OneEuroFilter(min_cutoff=4.5, beta=0.08, d_cutoff=1.5)
+        self._sent_deg: float | None = None
         self._last_deg: float | None = None
         self._last_ts: float | None = None
-        self.max_rate_deg_s = 180.0
+        self.max_rate_deg_s = 300.0
         self.frozen_by_motion = False
 
         if closed_deg is not None and open_deg is not None and float(closed_deg) < float(open_deg):
@@ -227,7 +228,7 @@ class PinchGripperMapper:
             self.open_deg = float(open_deg)
 
     def seed(self, current_deg: float) -> None:
-        self._last_deg = float(current_deg)
+        self._sent_deg = self._last_deg = float(current_deg)
         self._last_ts = None
         self._oe.reset()
 
@@ -245,9 +246,8 @@ class PinchGripperMapper:
             self.frozen_by_motion = True
             return None
         if self.frozen_by_motion:
-            # Reset OneEuro & timestamp on unfreeze so gripper never jumps across the frozen interval.
+            # Refresh timestamp on unfreeze so dt stays bounded while keeping filter warm for snappy response.
             self._last_ts = None
-            self._oe.reset()
         self.frozen_by_motion = False
         if pinch_ratio is not None and math.isfinite(float(pinch_ratio)):
             span_r = max(0.05, self.open_ratio - self.closed_ratio)
@@ -258,16 +258,21 @@ class PinchGripperMapper:
             span_px = max(1.0, self.open_px - self.closed_px)
             ratio = float(np.clip((float(pinch_px) - self.closed_px) / span_px, 0.0, 1.0))
         raw_deg = self.closed_deg + ratio * (self.open_deg - self.closed_deg)
+        if not math.isfinite(timestamp_s) or (self._last_ts is not None and timestamp_s <= self._last_ts):
+            return None
         filt_deg = float(self._oe(raw_deg, timestamp_s))
         if self._last_deg is not None:
-            dt = 0.016 if self._last_ts is None else max(0.005, min(0.10, float(timestamp_s) - self._last_ts))
+            dt = 0.016 if self._last_ts is None else min(0.10, float(timestamp_s) - self._last_ts)
             max_step = self.max_rate_deg_s * dt
             if abs(filt_deg - self._last_deg) > max_step:
                 filt_deg = self._last_deg + math.copysign(max_step, filt_deg - self._last_deg)
         self._last_ts = float(timestamp_s)
-        if self._last_deg is not None and abs(filt_deg - self._last_deg) < self.deadband_deg:
-            return None
+        # Integrate the slew limiter even if the output deadband suppresses this sample.
         self._last_deg = filt_deg
+        if self._sent_deg is not None and abs(filt_deg - self._sent_deg) < self.deadband_deg:
+            if abs(raw_deg - self._sent_deg) < self.deadband_deg or abs(filt_deg - raw_deg) > 0.01:
+                return None
+        self._sent_deg = filt_deg
         return filt_deg
 
 
@@ -499,10 +504,10 @@ class _HubV14RobotBackend:
                 q_des_rad=[float(x) for x in self._q_cmd],
                 dq_des_rad_s=dq_send,
                 gripper_deg=g_cmd,
-                gripper_max_rate_deg_s=float(getattr(self, "gripper_max_rate_deg_s", 180.0)),
+                gripper_max_rate_deg_s=float(getattr(self, "gripper_max_rate_deg_s", 300.0)),
                 max_speed_rad_s=self.max_joint_speed_cap,
                 tactile_guard_enabled=True,
-                tactile_force_tier="L4_standard",
+                tactile_force_tier=getattr(self, "force_tier", "L4_standard"),
                 armed=True,
             )
         )
@@ -633,7 +638,7 @@ class PalmFollowV14Service:
         self._speed_level = "low"
         self._speed_scale = 0.25
         self._gripper_speed_level = "medium"
-        self._gripper_max_rate_deg_s = 180.0
+        self._gripper_max_rate_deg_s = 300.0
         self._depth_guard: Any = None
         self._vision_fps = 0.0
         self._last_vision_sample = 0.
@@ -894,6 +899,7 @@ class PalmFollowV14Service:
             "gripper_speed_level": self._gripper_speed_level,
             "gripper_max_rate_deg_s": float(self._gripper_max_rate_deg_s),
             "home_joints": [float(x) for x in backend.home_joints[:6]],
+            "force_tier": backend.force_tier,
             "gripper_closed_deg": float(backend.gripper_closed_deg),
             "gripper_open_deg": float(backend.gripper_open_deg),
             "urdf_path": str(robot.assets.urdf or ""),
@@ -1260,6 +1266,8 @@ class PalmFollowV14Service:
         distance_m: float = 0.35,
         enable_gripper: bool = True,
         move_to_home: bool = True,
+        force_tier: str | None = None,
+        force_control_mode: str | None = None,
         virtual_preview: bool = False,
         udp_sync: bool = False,
         start_following: bool | None = None,
@@ -1331,6 +1339,10 @@ class PalmFollowV14Service:
         else:
             T_tcp_cam = _load_t_tcp_camera(resolved_cam, backend.tcp_frame, dyn=backend._dyn)
 
+        prefs = getattr(self, "force_preferences", dict)()
+        from rebot_contracts.v13 import resolve_force
+        backend.force_tier = resolve_force(dict(force_tier=force_tier,force_control_mode=force_control_mode),prefs)
+        backend.gripper_max_rate_deg_s = self._gripper_max_rate_deg_s
         # In real/mujoco live mode, always move smoothly to HOME pose first unless already within 0.05 rad
         session_stop = threading.Event()
         with self._lock:
@@ -1456,7 +1468,7 @@ class PalmFollowV14Service:
         return {"ok": True, "summary": summary, "moved_home": moved_home, "state": self.status_dict()}
 
     SPEEDS = {"low": .25, "medium": .50, "high": .75, "full": 1.0}
-    GRIPPER_SPEEDS = {"slow": 90.0, "medium": 180.0, "fast": 280.0}
+    GRIPPER_SPEEDS = PALM_SPEEDS
 
     def set_gripper_speed(self, level: str) -> dict[str, Any]:
         lvl = str(level or "").strip().lower()
@@ -1770,6 +1782,7 @@ class PalmFollowV14Service:
         self._depth_guard = depth_guard
         ts_cal = CameraTimestampCalibrator(max_transport_s=cfg.camera.hw_max_transport_s)
         ee_cfg = self.profile.primary_robot().end_effector
+        pinch_active = False
         gripper_mapper = PinchGripperMapper(closed_deg=ee_cfg.closed_deg, open_deg=ee_cfg.open_deg)
         gripper_mapper.max_rate_deg_s = float(self._gripper_max_rate_deg_s)
         if backend is not None:
@@ -1861,6 +1874,12 @@ class PalmFollowV14Service:
                 pinch_p2 = None
                 pinch_px_val = None
                 pinch_ratio_val = None
+                pinch_live = bool(backend is not None and self._enable_gripper and cur_following and landmarks is not None and src == "det")
+                if backend is not None and (pinch_live != pinch_active or (pinch_live and not gripper_mapper.frozen_by_motion and self._joint_speed > gripper_mapper.move_speed_threshold)):
+                    actual = backend.get_gripper_deg()
+                    backend.set_gripper_deg(actual)
+                    gripper_mapper.seed(actual)
+                pinch_active = pinch_live
                 if landmarks is not None:
                     pinch_ratio_val, pinch_px_val, pinch_p1, pinch_p2 = pinch_ratio_and_px(landmarks, rgb.shape)
                     gripper_mapper.max_rate_deg_s = float(self._gripper_max_rate_deg_s)
@@ -2359,6 +2378,7 @@ def visual_servo_palm_follow_v14(ctx: PluginExecutionContext, params: dict[str, 
         distance_m=float(params.get("distance_m", 0.35)),
         enable_gripper=bool(params.get("enable_gripper", True)),
         move_to_home=bool(params.get("move_to_home", True)),
+        force_control_mode=params.get("force_control_mode"), force_tier=params.get("force_tier"),
         virtual_preview=virtual_preview,
         udp_sync=bool(params.get("udp_sync", False)),
         start_following=params.get("start_following"),
@@ -2379,7 +2399,7 @@ def register_palm_v14_plugins(registry: PluginRegistry) -> list[str]:
         archetype=PluginArchetype.CONTROL_MODE,
         description="Run v14.0 4-layer MediaPipe+Depth+Kalman+WorldPBVS palm visual servoing with live 3D Digital Twin.",
         runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
-        inputs=["action", "cam_id", "distance_m", "enable_gripper", "move_to_home", "virtual_preview", "udp_sync"],
+        inputs=["action", "cam_id", "distance_m", "enable_gripper", "force_tier", "force_control_mode", "move_to_home", "virtual_preview", "udp_sync"],
         outputs=["active", "fsm_mode", "palm_world_xyz", "virtual_preview"],
         risk_tier=RiskTier.L2_REAL_MOTION,
         requires_lease=False,

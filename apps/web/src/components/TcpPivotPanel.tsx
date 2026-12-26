@@ -185,6 +185,17 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
 
   const [localCfg, setLocalCfg] = useState<TcpPivotConfig>(cfg);
   const lastTxRef = useRef<number>(0);
+  const pendingTimerRef = useRef<number | null>(null);
+  const pendingPatchRef = useRef<(Partial<TcpPivotConfig> & { recenter?: boolean }) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!piv?.config) return;
@@ -215,9 +226,29 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
 
   const sendUpdateThrottled = (patch: Partial<TcpPivotConfig> & { recenter?: boolean }) => {
     const now = performance.now();
-    if (now - lastTxRef.current < 50) return;
-    lastTxRef.current = now;
-    void client.updateTcpPivot(patch).catch(() => undefined);
+    const elapsed = now - lastTxRef.current;
+    if (elapsed >= 50) {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+      pendingPatchRef.current = null;
+      lastTxRef.current = now;
+      void client.updateTcpPivot(patch).catch(() => undefined);
+      return;
+    }
+    pendingPatchRef.current = { ...(pendingPatchRef.current ?? {}), ...patch };
+    if (pendingTimerRef.current === null) {
+      pendingTimerRef.current = window.setTimeout(() => {
+        pendingTimerRef.current = null;
+        const p = pendingPatchRef.current;
+        pendingPatchRef.current = null;
+        if (p) {
+          lastTxRef.current = performance.now();
+          void client.updateTcpPivot(p).catch(() => undefined);
+        }
+      }, 50 - elapsed);
+    }
   };
 
   if (!piv?.active && !piv?.guard_reason) {
@@ -232,21 +263,27 @@ export const TcpPivotPanel: React.FC<TcpPivotPanelProps> = ({
             <button
               type="button"
               className="rb-btn rb-btn-primary"
-              onClick={() => void client.apiPost("/api/control/tcp_pivot/enter_drag", {}).catch(() => undefined)}
+              onClick={() => void runSafe("开启拖动引导锚点", () => client.apiPost("/api/control/tcp_pivot/enter_drag", {}))}
             >
               1. 开启拖动引导锚点
             </button>
             <button
               type="button"
               className="rb-btn"
-              onClick={() => void client.apiPost("/api/control/tcp_pivot/lock_anchor", { tcp_offset_preset: "soft_fingertip" }).catch(() => undefined)}
+              onClick={() =>
+                void runSafe("锁定当前 TCP 并预检", () =>
+                  client.apiPost("/api/control/tcp_pivot/lock_anchor", { tcp_offset_preset: "soft_fingertip" })
+                )
+              }
             >
               2. 锁定当前 TCP 并预检
             </button>
             <button
               type="button"
               className="rb-btn rb-btn-primary"
-              onClick={() => void client.startTcpPivot({ preset: "standard", move_to_home: false }).catch(() => undefined)}
+              onClick={() =>
+                void runSafe("原地开始环绕", () => client.startTcpPivot({ preset: "standard", move_to_home: false }))
+              }
             >
               3. 原地开始环绕
             </button>

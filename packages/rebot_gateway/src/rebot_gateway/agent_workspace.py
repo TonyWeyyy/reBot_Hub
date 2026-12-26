@@ -133,9 +133,9 @@ class Workspace:
         return local(request)
 
     def run(self,req,local_user,emit=None):
-        from rebot_agent.orchestrator import REFLEX_ESTOP_TOKENS
+        from rebot_contracts.intent import emergency as is_emergency
         key=req.request_id
-        emergency=any(x in req.message.lower() for x in REFLEX_ESTOP_TOKENS)
+        emergency=is_emergency(req.message)
         if key and not emergency:
             fingerprint=hashlib.sha256(req.model_dump_json().encode()).digest()
             with self.lock:

@@ -63,6 +63,9 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
   }
 
   function release(overrideError?: unknown) {
+    window.clearTimeout(previewTimer.current);
+    previewTimer.current = undefined;
+    pendingPreviewPayload.current = null;
     if (overrideError !== undefined) report(overrideError);
     if (!held.current) return;
     stopHeartbeat();
@@ -74,7 +77,7 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
   // Stop heartbeat cleanly when backend auto-completes run_to_target (e.g. REACHED).
   useEffect(() => {
     if (held.current && holdSource.current === "run" && !twin.armed) {
-      stopHeartbeat();
+      release();
     }
   }, [twin.armed]);
 
@@ -82,6 +85,12 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
     const isLive = mode === "shift" || mode === "arm_live";
     const action = mode === "arm_live" ? "arm_live" : mode === "run" ? "run" : "start";
     if (held.current || !canRun || pending || (!isLive && !twin.preview_valid) || !document.hasFocus()) return;
+    if (!client.twinAuthorized) {
+      setInFlight(c => c + 1);
+      void client.authorizeTwin().then(() => setError("会话已确认，请再次按住以开始控制。"))
+        .catch(report).finally(() => setInFlight(c => c - 1));
+      return;
+    }
     setError("");
     held.current = true;
     holdSource.current = mode;
@@ -91,8 +100,8 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
       release(e);
     };
     void client.twinOperator(action, {}, isLive).then((res) => {
-      if (res.twin_teleop && onTwinState) onTwinState(res.twin_teleop);
       if (id !== generation.current) return;
+      if (res.twin_teleop && onTwinState) onTwinState(res.twin_teleop);
       timer.current = window.setInterval(() => {
         if (!document.hasFocus() || document.hidden) return release();
         void client.twinOperator("pulse").catch(fail);
@@ -192,8 +201,8 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
       const res = await client.twinOperator(action, payload);
       if (res.twin_teleop && onTwinState) onTwinState(res.twin_teleop);
     } catch (e) {
-      if (action !== "leave") release(e);
-      else report(e);
+      if (action === "preview" || action === "leave") report(e);
+      else release(e);
     } finally {
       setInFlight((c) => Math.max(0, c - 1));
     }
@@ -388,7 +397,7 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
                   锁定末端姿态（保持工具朝向）
                 </label>
                 {draft.ik_target_xyz.map((x, i) =>
-                  slider("XYZ"[i] + " mm", x * 1000, [80, -300, 50][i], [415, 380, 620][i], 1, 5, (v) => {
+                  slider("XYZ"[i] + " mm", x * 1000, [80, -380, 50][i], [415, 380, 620][i], 1, 5, (v) => {
                     const raw: [number, number, number] = [...draft.ik_target_xyz];
                     raw[i] = v / 1000;
                     const xyz = clampIkXyz(raw);
@@ -418,6 +427,7 @@ export function TwinOperatorPanel({ client, twin, safety, allowMotion, onSave, o
               }, true);
             })}
 
+            {twin.measured_gripper_deg != null && <small>实测开度 {twin.measured_gripper_deg.toFixed(1)}° · 心跳延迟 {twin.pulse_age_ms ?? "—"} ms</small>}
             {slider("夹爪 °", draft.gripper_des_deg, twin.gripper_closed_deg ?? 0, twin.gripper_open_deg ?? 285, 1, 10, (v) => {
               setDraft({ ...draft, gripper_des_deg: v });
               return { gripper_deg: v };

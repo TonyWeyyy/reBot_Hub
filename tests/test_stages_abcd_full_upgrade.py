@@ -84,7 +84,7 @@ def test_stage_a1_sensor_daemon_true_handeye_chain(tmp_path: Path) -> None:
     )
     fake_reader = MagicMock()
     # Ry(pi): quat wxyz = (0, 0, 1, 0), TCP pos = (0.28, 0.0, 0.30)
-    fake_reader.read.return_value = MagicMock(tcp_pos_m=(0.28, 0.0, 0.30), tcp_quat_wxyz=(0.0, 0.0, 1.0, 0.0))
+    fake_reader.read.return_value = MagicMock(monotonic_ns=time.monotonic_ns(),tcp_pos_m=(0.28, 0.0, 0.30), tcp_quat_wxyz=(0.0, 0.0, 1.0, 0.0))
     sd._shm_state_reader = fake_reader
 
     flat16 = sd._read_live_t_cam2base(cam_cfg)
@@ -368,7 +368,10 @@ def test_stage_d_stl_meshes_lan_auth_and_discovery(tmp_path: Path) -> None:
                 assert parsed["service"] == "rebot_hub"
 
         # 3. LAN Bearer Token Auth: reject unauthorized remote POST, allow Bearer token, ALWAYS allow E-STOP!
-        r_on = client.post("/api/security/auth", json={"auth_enforced": True})
+        assert client.post("/api/security/auth", json={"auth_enforced": True}).status_code == 403
+        origin = f"http://127.0.0.1:{ctx.port}"
+        local = TestClient(app, base_url=origin, client=("127.0.0.1", 1700), headers={"Origin":origin})
+        r_on = local.post("/api/security/auth", json={"auth_enforced": True})
         assert r_on.status_code == 200 and r_on.json()["auth_enforced"] is True
 
         # Simulated remote client without token -> 401 on normal motion POST

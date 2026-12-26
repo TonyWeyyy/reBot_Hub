@@ -308,6 +308,9 @@ class RobotConfig(BaseModel):
     control_hz: float = Field(default=200.0, ge=20.0, le=500.0)
     gmo_osc_hz: float = Field(default=500.0, ge=100.0, le=1000.0)
     cbf_hz: float = Field(default=100.0, ge=20.0, le=250.0)
+    tactile_enhanced_limits: bool = False
+    tactile_gravity_ff: bool = False
+    tactile_dynamic_auto: bool = False
     tactile_hz: float = Field(default=50.0, ge=10.0, le=100.0)
     urdf_variant: str = "soft_gripper"
     assets: RobotAssetsConfig

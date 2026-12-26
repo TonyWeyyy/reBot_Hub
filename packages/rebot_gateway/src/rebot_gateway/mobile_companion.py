@@ -235,6 +235,7 @@ class ArmSideCompanionStore:
                 "marker_detected": bool(marker_info and marker_info.get("detected")),
             }
             if marker_info and marker_info.get("detected"):
+                sample["intrinsics"] = marker_info.get("intrinsics")
                 sample["marker_id"] = int(marker_info.get("marker_id", -1))
                 sample["marker_cam_xyz"] = list(marker_info["marker_cam_xyz"])
                 if "marker_cam_quat_wxyz" in marker_info:

@@ -59,7 +59,9 @@ interface DigitalTwinViewportProps {
     subscribeTwinPose: (onFrame: (frame: TwinPoseFrame) => void, targetHz?: number) => () => void;
   } | null;
   onTwinModeChange?: (mode: "IK_3D" | "TCP_PIVOT" | "JOINT") => void;
+  scanRequest?: number;
   pointCloudClient?: {
+    getLatestScan?: () => Promise<TwinPointCloudResponse>;
     getTwinPointCloud: (maxPoints?: number) => Promise<TwinPointCloudResponse>;
   } | null;
   visionGraspSession?: VisionGraspSessionState | null;
@@ -643,6 +645,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
   cameraPipTitle,
   livePoseClient = null,
   pointCloudClient = null,
+  scanRequest = 0,
   visionGraspSession = null,
   rehearsalPlaying = false,
   rehearsalProgress = 0,
@@ -683,6 +686,29 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
     tracks: true,
     labels: true,
   });
+  const [viewSource, setViewSource] = useState<"live"|"scan"|"obstacles">("live");
+  const [scanNote, setScanNote] = useState("");
+  const archiveRef = useRef<TwinPointCloudResponse | null>(null);
+  const viewRef = useRef(viewSource);
+  const [refreshScan, setRefreshScan] = useState(0);
+  useEffect(() => {
+    if (scanRequest) { setViewSource("scan"); setRefreshScan(scanRequest); }
+  }, [scanRequest]);
+  useEffect(() => {
+    viewRef.current = viewSource;
+    archiveRef.current = null;
+    setLayers(old=>({...old,pointcloud:viewSource!=="obstacles",obstacles:true}));
+    if(viewSource!=="scan") return;
+    let active=true;
+    setScanNote("正在读取最近扫描…");
+    void pointCloudClient?.getLatestScan?.().then(data=>{
+      if(!active) return;
+      if(!data.ok){ setScanNote("尚无成功扫描，请先执行全景扫描"); return; }
+      archiveRef.current=data;
+      setScanNote((data.source==="simulation_scan"?"模拟":"历史")+" · "+new Date(data.timestamp*1000).toLocaleString()+" · 蓝点为视点，灰格为未覆盖区 · 仅供回看");
+    }).catch(()=>{if(active) setScanNote("读取失败，请重试");});
+    return ()=>{active=false;};
+  },[viewSource,pointCloudClient,refreshScan]);
   const [pcCount, setPcCount] = useState<number>(0);
   const [hoveredGraspId, setHoveredGraspId] = useState<string | null>(null);
   const [clickedPopover, setClickedPopover] = useState<ClickedObjectPopover | null>(null);
@@ -1122,6 +1148,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
     let lastPointCloudFetchMs = 0;
     let pcFetchInFlight = false;
     let lastPcSceneSig = "";
+    let lastPcSource = "";
     let isViewportVisible = true;
     let disposed = false;
 
@@ -1221,10 +1248,12 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       if (disposed || !pointCloudClient || pcFetchInFlight || !stateRef.current.layers.pointcloud) return;
       pcFetchInFlight = true;
       lastPointCloudFetchMs = performance.now();
-      void pointCloudClient
-        .getTwinPointCloud(10000)
+      const source = viewRef.current;
+      const archive = archiveRef.current;
+      const request = source==="scan" ? Promise.resolve(archive) : pointCloudClient.getTwinPointCloud(10000);
+      void request
         .then((res) => {
-          if (disposed || !res?.ok || !res.positions_b64 || !res.colors_b64) return;
+          if (source!==viewRef.current || archive!==archiveRef.current || disposed || !res?.ok || !res.positions_b64 || !res.colors_b64) return;
           const posBytes = decodeBase64Bytes(res.positions_b64);
           const colBytes = decodeBase64Bytes(res.colors_b64);
           const count = Math.min(
@@ -1297,10 +1326,21 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       cadLive?.rig.showMarkers?.(curLayers);
       rightWall.visible = ["visual_grasp", "dynamics_calibration"].includes(snap?.safety?.motion_safety_scope ?? "");
       pcPoints.visible = curLayers.pointcloud && (pcGeom.getAttribute("position")?.count ?? 0) > 0;
-      const pcSceneSig = `${snap?.detected_objects?.length ?? 0}:${snap?.selected_grasp?.grasp_id ?? ""}:${curLayers.pointcloud}`;
+      const archiveMode = viewRef.current==="scan";
+      const archive = archiveRef.current;
+      const sourceKey = viewRef.current + ":" + (archive?.timestamp ?? "");
+      const pcSceneSig = archiveMode ? sourceKey : sourceKey + ":" + `${snap?.detected_objects?.length ?? 0}:${snap?.selected_grasp?.grasp_id ?? ""}`;
+      if (sourceKey !== lastPcSource) {
+        lastPcSource = sourceKey;
+        lastPcSceneSig = "";
+        pcPoints.visible = false;
+        pcGeom.deleteAttribute("position");
+        pcGeom.deleteAttribute("color");
+        setPcCount(0);
+      }
       if (
-        pointCloudClient &&
-        curLayers.pointcloud &&
+        pointCloudClient && !pcFetchInFlight &&
+        curLayers.pointcloud && (!archiveMode || (archive && pcSceneSig !== lastPcSceneSig)) &&
         (now - lastPointCloudFetchMs > 1300 || pcSceneSig !== lastPcSceneSig)
       ) {
         lastPcSceneSig = pcSceneSig;
@@ -1648,9 +1688,11 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
       // Dirty-checked world rebuild inside robotWorldGroup (Z-up robot base frame!)
       if (now - lastWorldCheckMs >= 140) {
         lastWorldCheckMs = now;
-        const objs = snap?.detected_objects ?? [];
-        const spheres = snap?.obstacles?.spheres ?? [];
-        const cands = snap?.grasp_candidates ?? [];
+        const objs = (archiveMode ? archive?.objects : snap?.detected_objects) ?? [];
+        const field = archiveMode ? archive?.obstacles : snap?.obstacles;
+        const boxes = field?.boxes ?? [];
+        const spheres = field?.spheres ?? [];
+        const cands = archiveMode ? [] : snap?.grasp_candidates ?? [];
         const selGid = snap?.selected_grasp?.grasp_id ?? "";
         const selTgt = (vgProp?.config?.selected_target ?? "").trim().toLowerCase();
         const destTgt =
@@ -1658,7 +1700,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
         const tcpPath = snap?.shadow_tcp_path ?? [];
         const pickPath = rehearsal?.tcp_path_pick ?? [];
         const placePath = rehearsal?.tcp_path_place ?? [];
-        const worldKey = [
+        const worldKey = [viewRef.current, archive?.timestamp, JSON.stringify(boxes),
           objs.map((o) => `${o.obj_id}:${o.label}:${o.color_tag}:${o.position_base_m.map((v) => v.toFixed(3)).join(",")}`).join(";"),
           curLayers.obstacles ? spheres.map((s) => `${s.radius_m.toFixed(3)}:${s.center_m.map((v) => v.toFixed(3)).join(",")}`).join(";") : "noobs",
           curLayers.grasps ? `${cands.map((c) => `${c.grasp_id}:${c.score.toFixed(2)}`).join(",")}|sel=${selGid}|hov=${curHoverGid ?? ""}` : "nograsp",
@@ -1721,7 +1763,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
             mesh.position.set(obj.position_base_m[0], obj.position_base_m[1], obj.position_base_m[2]);
             mesh.userData = { kind: "object", objId: obj.obj_id, label: obj.label };
             worldGroup.add(mesh);
-            interactiveObjectMeshes.push(mesh);
+            if(!archiveMode) interactiveObjectMeshes.push(mesh);
 
             if (isPick || isPlace) {
               const rOuter = Math.max(sx, sy) * 0.72 + 0.016;
@@ -1748,7 +1790,24 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
             });
           }
 
+          if (archiveMode && archive) {
+            for(const v of archive.views ?? []) {
+              const dot=new THREE.Mesh(new THREE.SphereGeometry(.012,12,8),new THREE.MeshBasicMaterial({color:0x148eff}));
+              dot.position.set(...v);worldGroup.add(dot);
+            }
+            if(archive.unseen?.length) {
+              const grid=new THREE.InstancedMesh(new THREE.PlaneGeometry(.047,.047), new THREE.MeshBasicMaterial({color:0x888888,transparent:true,opacity:.22,side:THREE.DoubleSide}),archive.unseen.length);
+              archive.unseen.forEach(([x,y,z],i)=>grid.setMatrixAt(i,new THREE.Matrix4().makeTranslation(x,y,z+.001)));
+              worldGroup.add(grid);
+            }
+          }
           if (curLayers.obstacles) {
+            for(const b of boxes) {
+              const [x,y,z]=b.half_extents_m;
+              const box=new THREE.Mesh(new THREE.BoxGeometry(x*2,y*2,z*2),new THREE.MeshBasicMaterial({color:0xf09438,wireframe:true,transparent:true,opacity:.7}));
+              box.position.set(...b.center_m);
+              worldGroup.add(box);
+            }
             for (const sp of spheres) {
               const mesh = new THREE.Mesh(
                 new THREE.SphereGeometry(sp.radius_m, 16, 16),
@@ -1759,7 +1818,7 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
             }
           }
 
-          if (curLayers.tracks) {
+          if (!archiveMode && curLayers.tracks) {
             const tracks = snap?.eskf_tracking?.tracks ?? snap?.tracks_6d ?? [];
             for (const tr of tracks) {
               const p = tr.position_m ?? tr.position_base_m ?? [0, 0, 0];
@@ -2080,6 +2139,14 @@ export const DigitalTwinViewport: React.FC<DigitalTwinViewportProps> = ({
           )}
 
           <div className="rb-twin-layers" aria-label="3D 图层控制">
+            {pointCloudClient?.getLatestScan && <>
+              <select className="rb-twin-layer-chip" aria-label="场景建模" value={viewSource} onChange={event=>setViewSource(event.target.value as typeof viewSource)}>
+                <option value="live">场景建模 · 实时点云</option>
+                <option value="scan">场景建模 · 最近扫描</option>
+                <option value="obstacles">场景建模 · 避障模型</option>
+              </select>
+              {viewSource==="scan" && <button className="rb-twin-layer-chip" onClick={()=>setRefreshScan(Date.now())}>{scanNote} ↻</button>}
+            </>}
             {layerChips.map((chip) => {
               const active = layers[chip.key];
               return (

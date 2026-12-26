@@ -101,7 +101,7 @@ class MockArmBackend(ArmBackend):
                     self.gripper_vel_rad_s = 0.0
                     self.gripper_torque_nm = -g_tau
                 else:
-                    self.gripper_deg = float(np.clip(nxt, 0.0, 290.0))
+                    self.gripper_deg = float(np.clip(nxt, 0.0, 320.0))
                     self.gripper_vel_rad_s = -4.0 if g_tau < 0.0 else 4.0
                     self.gripper_torque_nm = 0.05
             else:
@@ -110,7 +110,7 @@ class MockArmBackend(ArmBackend):
                 if contact_deg > 10.0:
                     nxt = max(contact_deg - 3.0, nxt)
                 self.gripper_vel_rad_s = float(np.deg2rad(nxt - self.gripper_deg) / max(self.dt_s, 1e-4))
-                self.gripper_deg = float(np.clip(nxt, 0.0, 290.0))
+                self.gripper_deg = float(np.clip(nxt, 0.0, 320.0))
                 self.gripper_torque_nm = float(g_tau)
         else:
             prev_g = self.gripper_deg

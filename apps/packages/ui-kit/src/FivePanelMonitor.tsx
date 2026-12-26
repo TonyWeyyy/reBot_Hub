@@ -1,3 +1,5 @@
+import { controlDefaults } from "@rebot/protocol-sdk";
+import { TrackingStatus, DisplayModes } from "./TrackingStatus";
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -16,9 +18,10 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import type { ExecutionMode, GraspAlgorithm, HubStateSnapshot, VisionGraspSessionState, VisionGraspSpeed } from "@rebot/protocol-sdk";
+import type { TactileConfig, ExecutionMode, GraspAlgorithm, HubStateSnapshot, VisionGraspSessionState, VisionGraspSpeed } from "@rebot/protocol-sdk";
 
 interface FivePanelMonitorProps {
+  onTactileConfig?: (patch: TactileConfig) => Promise<unknown>;
   baseUrl?: string;
   snapshot: HubStateSnapshot | null;
   executionMode: ExecutionMode;
@@ -26,6 +29,8 @@ interface FivePanelMonitorProps {
   onPointcloudView: (body: Record<string, unknown>) => void;
   onJog: (deltaQ: number[]) => void;
   onScanNow?: () => void;
+  onClearDetections?: () => void;
+  onTrackingDisplay?: (mode: string, layers: string[]) => void;
   onQuickGripper?: (action: "open" | "close") => void;
   visionGraspSession?: VisionGraspSessionState | null;
   onVisionGraspConfigChange?: (patch: {
@@ -46,15 +51,27 @@ interface FivePanelMonitorProps {
   onVisionGraspRehearse?: () => void;
 }
 
+function CameraStream(props: React.ImgHTMLAttributes<HTMLImageElement>) {
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [props.src]);
+  if (failed) return <div role="status" className="rb-stream-failed">
+    <span>画面中断 · {props.alt}</span>
+    <button className="rb-btn" onClick={() => { setAttempt(n => n + 1); setFailed(false); }}>重试连接</button>
+  </div>;
+  return <img key={attempt} {...props} onError={() => setFailed(true)} />;
+}
+
 type MonitorLayoutMode = "balanced" | "focus_rgb" | "focus_pc";
 
-const FORCE_TIERS = [
-  { id: "L1_ultra_fragile", short: "L1", label: "极脆", hint: "草莓/豆腐/薄纸杯" },
-  { id: "L2_fragile", short: "L2", label: "易碎", hint: "鸡蛋/玻璃杯" },
-  { id: "L3_soft", short: "L3", label: "软体", hint: "海绵/香蕉/软袋" },
-  { id: "L4_standard", short: "L4", label: "标准", hint: "常规积木/塑料瓶" },
-  { id: "L5_heavy", short: "L5", label: "偏重", hint: "陶瓷杯/满水瓶" },
-  { id: "L6_firm", short: "L6", label: "强力", hint: "金属件/工具夹持" },
+const forceTiers = (adc: Record<string,number>) => [
+  { id: "auto", short: "AUTO", label: "无级", adc: null, hint: "探测硬度并按滑移调整" },
+  { id: "L1_ultra_fragile", short: "L1", label: "极轻", adc: adc.L1_ultra_fragile, hint: "草莓/豆腐/薄纸杯" },
+  { id: "L2_fragile", short: "L2", label: "易碎", adc: adc.L2_fragile, hint: "鸡蛋/玻璃杯" },
+  { id: "L3_soft", short: "L3", label: "软体", adc: adc.L3_soft, hint: "海绵/香蕉/软袋" },
+  { id: "L4_standard", short: "L4", label: "标准", adc: adc.L4_standard, hint: "常规积木/塑料瓶" },
+  { id: "L5_heavy", short: "L5", label: "偏重", adc: adc.L5_heavy, hint: "陶瓷杯/满水瓶" },
+  { id: "L6_firm", short: "L6", label: "强力", adc: adc.L6_firm, hint: "金属件/工具夹持" },
 ];
 
 const JOINT_ROLES = ["底座偏航", "肩部俯仰", "肘部俯仰", "腕部滚转", "腕部俯仰", "法兰旋转"];
@@ -68,6 +85,14 @@ const JOINT_LIMITS_DEG: ReadonlyArray<readonly [number, number]> = [
   [-180, 180],
 ];
 const JOG_STEPS_DEG = [1, 3, 8] as const;
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function fmtNum(v: unknown, digits = 0, fallback = "—"): string {
+  return isFiniteNum(v) ? v.toFixed(digits) : fallback;
+}
 
 function taxelColor(val: number): string {
   const t = Math.max(0, Math.min(1, val / 600));
@@ -85,9 +110,12 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
     snapshot,
     executionMode,
     onSelectObjectPrompt,
+    onTactileConfig,
     onPointcloudView,
     onJog,
     onScanNow,
+    onClearDetections,
+    onTrackingDisplay,
     onQuickGripper,
     visionGraspSession,
     onVisionGraspConfigChange,
@@ -96,8 +124,43 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
     onVisionGraspRecordPoseDetect,
     onVisionGraspRehearse,
   }) => {
+    const FORCE_TIERS = forceTiers(snapshot?.control_parameters?.target_adc ?? controlDefaults.target_adc);
     const js = snapshot?.joint_state;
     const tac = snapshot?.tactile;
+    const guard = snapshot?.tactile_guard;
+    const cfg = guard?.config;
+    const session = guard?.session_id;
+    const mode = session ? "auto" : cfg?.force_tier;
+    const cap = Math.floor(guard?.max_target_adc ?? 8000);
+    const requested = session ? guard?.manual_target_force_adc : cfg?.stepless_target_force_adc;
+    const hasSlipTelemetry = Boolean(
+      guard?.slip &&
+      isFiniteNum(guard.slip.slip_intensity) &&
+      isFiniteNum(guard.slip.xcorr_shift) &&
+      isFiniteNum(guard.slip.vibration_energy) &&
+      isFiniteNum(guard.slip.edge_shift)
+    );
+    const slipMetrics = hasSlipTelemetry && guard?.slip ? [
+      { name: "滑移强度", value: guard.slip.slip_intensity, scale: 1 },
+      { name: "互相关位移", value: guard.slip.xcorr_shift, scale: 0.7 },
+      { name: "微振", value: guard.slip.vibration_energy, scale: 0.125 },
+      { name: "边缘变化", value: guard.slip.edge_shift, scale: 0.3 },
+    ] : [];
+    const [draft, setDraft] = useState<number>();
+    const [error, setError] = useState("");
+    const [saving, setSaving] = useState(false);
+    useEffect(() => { setDraft(undefined); setError(""); }, [session, mode]);
+    const applyForce = async (patch: TactileConfig) => {
+      if (!onTactileConfig || saving) return;
+      setSaving(true);
+      setError("");
+      try {
+        await onTactileConfig({ ...patch, session_id: session ?? null });
+        setDraft(undefined);
+      } catch (e) { setError(String(e)); }
+      finally { setSaving(false); }
+    };
+    const canAdjust = guard?.ok && !saving && mode === "auto" && cap >= 300 && (!session || guard.phase === "HOLDING");
     const safety = snapshot?.safety;
     const objs = snapshot?.detected_objects ?? [];
     const vgSess = visionGraspSession ?? snapshot?.vision_grasp_session ?? null;
@@ -105,7 +168,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
     const [vgToolbarThresh, setVgToolbarThresh] = useState<number | null>(null);
     const [vgClassesOpen, setVgClassesOpen] = useState(false);
     const [vgQuickClass, setVgQuickClass] = useState("");
-    const [layoutMode, setLayoutMode] = useState<MonitorLayoutMode>("balanced");
+    const [layoutMode, setLayoutMode] = useState<MonitorLayoutMode>("focus_rgb");
     const [jogStepDeg, setJogStepDeg] = useState<number>(3);
     const [forceHistory, setForceHistory] = useState<number[]>(() => Array(48).fill(0));
     const [imgDims, setImgDims] = useState<{ w: number; h: number }>({ w: 848, h: 480 });
@@ -145,14 +208,22 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
     useEffect(() => {
       const el = rgbStageRef.current;
       if (!el) return;
+      let rafId = 0;
       const update = () => {
-        const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) setStageDims({ w: r.width, h: r.height });
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) setStageDims({ w: r.width, h: r.height });
+        });
       };
       update();
       const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
       ro?.observe(el);
-      return () => ro?.disconnect();
+      return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        ro?.disconnect();
+      };
     }, [layoutMode]);
 
     useEffect(() => {
@@ -199,6 +270,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
       padY = (stageDims.h - drawH) / 2;
     }
     const isWristView = selectedCamId === "wrist_rgbd";
+    const trackingHere = snapshot?.eskf_tracking?.running && selectedCamId === (snapshot.eskf_tracking.cam_id || "wrist_rgbd");
     const rgbStreamUrl = isWristView
       ? `${baseUrl}/stream/rgb`
       : `${baseUrl}/stream/camera/${encodeURIComponent(selectedCamId)}`;
@@ -220,7 +292,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
         <div className="rb-tac-pad">
           <div className="rb-tac-pad-head rb-mono">
             <span>{label}</span>
-            <span>{forceAdc.toFixed(0)} ADC</span>
+            <span>{fmtNum(forceAdc, 0)} ADC</span>
           </div>
           <div className="rb-tac-grid">
             {rows.flatMap((row, r) =>
@@ -229,7 +301,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                   key={`${r}_${c}`}
                   className="rb-tac-cell"
                   style={{ background: taxelColor(val) }}
-                  title={`(${r},${c}): ${val.toFixed(0)} ADC`}
+                  title={`(${r},${c}): ${fmtNum(val, 0)} ADC`}
                 />
               ))
             )}
@@ -239,7 +311,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
       );
     };
 
-    const maxForce = Math.max(400, ...forceHistory) * 1.15;
+    const maxForce = Math.max(400, guard?.max_hold_force_adc ?? 0, guard?.target_force_adc ?? 0, ...forceHistory) * 1.15;
     const sparkCoords = forceHistory.map((v, i) => {
       const x = (i / Math.max(1, forceHistory.length - 1)) * 280;
       const y = 38 - (v / maxForce) * 28;
@@ -248,8 +320,18 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
     const sparkLine = sparkCoords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
     const sparkArea = `0,40 ${sparkLine} 280,40`;
 
-    const gripDeg = js?.gripper_deg ?? 285.2;
-    const gripOpenPct = Math.max(0, Math.min(100, Math.round(((gripDeg - 5) / 280) * 100)));
+    const gripClosedDeg = snapshot?.gripper_range?.closed_deg ?? 0;
+    const gripOpenDeg = snapshot?.gripper_range?.open_deg ?? 310;
+    const gripDeg = js?.gripper_deg ?? gripOpenDeg;
+    const gripSpan = Math.max(1, gripOpenDeg - gripClosedDeg);
+    const gripOpenPct = Math.max(0, Math.min(100, Math.round(((gripDeg - gripClosedDeg) / gripSpan) * 100)));
+
+    if (!snapshot || !js || snapshot.safety?.rt_connected === false) {
+      return <section className="rb-panel-empty" role="status">
+        <strong>等待工作站反馈</strong>
+        <span>相机、关节和触觉状态未知。连接恢复后自动刷新。</span>
+      </section>;
+    }
 
     return (
       <div className="rb-monitor-shell">
@@ -304,10 +386,22 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                 className="rb-btn"
                 style={{ padding: "3.5px 9px", fontSize: 11.5 }}
                 onClick={onScanNow}
-                title="立即触发一次桌面 3D 场景感知与抓姿重算"
+                title="按需执行一次桌面 3D 场景识别与抓姿规划（不开启后台常驻检测）"
               >
                 <RefreshCw size={11} />
                 刷新识别
+              </button>
+            )}
+            {objs.length > 0 && onClearDetections && (
+              <button
+                type="button"
+                className="rb-btn"
+                style={{ padding: "3.5px 9px", fontSize: 11.5 }}
+                onClick={onClearDetections}
+                title="清除当前画面标注框与抓姿缓存"
+              >
+                <X size={11} />
+                清除标注
               </button>
             )}
           </div>
@@ -366,7 +460,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                     }
                   }}
                 />
-                <span>{(vgToolbarThresh ?? vgCfg.conf_threshold).toFixed(2)}</span>
+                <span>{fmtNum(vgToolbarThresh ?? vgCfg.conf_threshold ?? 0.25, 2)}</span>
               </label>
 
               <button
@@ -568,25 +662,12 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                 >
                   打开夹爪
                 </button>
-                {(snapshot?.eskf_tracking?.running || (snapshot?.eskf_tracking?.tracks?.length ?? 0) > 0) && (
-                  <span className="rb-pill rb-pill-ok rb-mono">
-                    ESKF {snapshot?.eskf_tracking?.tracks?.length ?? 0} 追踪
-                  </span>
+                {trackingHere && onTrackingDisplay && (
+                  <DisplayModes mode={snapshot?.eskf_tracking?.display_mode || "simple"} change={onTrackingDisplay}/>
                 )}
               </div>
             </div>
-            {(snapshot?.eskf_tracking?.running || (snapshot?.eskf_tracking?.tracks?.length ?? 0) > 0) && (
-              <div className="rb-eskf-hud rb-mono">
-                {(snapshot?.eskf_tracking?.tracks ?? []).slice(0, 4).map((t) => (
-                  <span key={t.track_id} className="rb-eskf-chip">
-                    #{t.track_id} {t.label} → {((t.speed_m_s ?? 0) * 100).toFixed(1)}cm/s
-                  </span>
-                ))}
-                {(snapshot?.eskf_tracking?.tracks?.length ?? 0) === 0 && (
-                  <span className="rb-muted">ESKF 追踪中 · 等待目标进入视野</span>
-                )}
-              </div>
-            )}
+            {trackingHere && <TrackingStatus es={snapshot?.eskf_tracking ?? {}} />}
             <div ref={rgbStageRef} className="rb-stream-stage rb-cinema-stage">
               {snapshot?.palm_follow?.active &&
               snapshot?.palm_follow?.dedicated_window &&
@@ -623,7 +704,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                 </div>
               ) : (
                 <>
-                  <img
+                  <CameraStream
                     key={rgbStreamUrl}
                     src={rgbStreamUrl}
                     alt={`${selectedCamId} RGB stream`}
@@ -642,7 +723,10 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                   </div>
                 </>
               )}
-              {isWristView && !(snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window) && (
+              {isWristView &&
+                !trackingHere &&
+                !(snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window) &&
+                objs.length > 0 && (
                 <div
                   className="rb-som-layer"
                   style={{
@@ -682,7 +766,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                             onSelectObjectPrompt(`抓取 [#${o.obj_id}] ${o.label} 放到托盘`);
                           }
                         }}
-                        title={`点击${vgSess?.active ? "选为抓取目标并刷新抓姿" : "填入抓取指令"}：${o.label} (${o.confidence.toFixed(2)}, ${o.fragility_hint})`}
+                        title={`点击${vgSess?.active ? "选为抓取目标并刷新抓姿" : "填入抓取指令"}：${o.label} (${fmtNum(o.confidence, 2)}, ${o.fragility_hint})`}
                       >
                         <span className="rb-som-corner tl" />
                         <span className="rb-som-corner tr" />
@@ -693,7 +777,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                         >
                           <span className="rb-som-tag-id">#{o.obj_id}</span>
                           <span>{o.label}</span>
-                          <span style={{ opacity: 0.72 }}>· {o.confidence.toFixed(2)}</span>
+                          <span style={{ opacity: 0.72 }}>· {fmtNum(o.confidence, 2)}</span>
                         </span>
                       </div>
                     );
@@ -718,19 +802,21 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                           onSelectObjectPrompt(`抓取 [#${o.obj_id}] ${o.label} 放到托盘`);
                         }
                       }}
-                      title={`点击${vgSess?.active ? "选为视觉抓取目标" : "快捷填入抓取指令"} · 坐标 (${o.position_base_m.map((v) => v.toFixed(2)).join(", ")}) m`}
+                      title={`点击${vgSess?.active ? "选为视觉抓取目标" : "快捷填入抓取指令"} · 坐标 (${(Array.isArray(o.position_base_m) ? o.position_base_m : [0, 0, 0]).map((v) => fmtNum(v, 2)).join(", ")}) m`}
                     >
                       <span className="rb-mono rb-text-accent">#{o.obj_id}</span>
                       <span>{o.label}</span>
                       <span className="rb-mono rb-muted" style={{ fontSize: 10 }}>
-                        {o.confidence.toFixed(2)} · {o.position_base_m[0].toFixed(2)}m
+                        {fmtNum(o.confidence, 2)} · {fmtNum(o.position_base_m?.[0], 2)}m
                       </span>
                     </button>
                   );
                 })
               ) : (
                 <span className="rb-muted" style={{ fontSize: 11 }}>
-                  点击上方「刷新识别」或右侧「观察场景」获取实时目标标注
+                  {snapshot?.world_watcher?.enabled || vgSess?.active
+                    ? "点击上方「刷新识别」获取实时目标标注"
+                    : "按需检测待机：点击「刷新识别」或进入视觉抓取/分拣时按需加载模型，用完自动清空并释放显存"}
                 </span>
               )}
             </div>
@@ -746,7 +832,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
               <span className="rb-pill rb-mono">0.07–1.20 m</span>
             </div>
             <div className="rb-stream-stage rb-cinema-stage">
-              <img src={`${baseUrl}/stream/depth`} alt="Metric Depth stream" className="rb-stream-img" />
+              <CameraStream src={`${baseUrl}/stream/depth`} alt="Metric Depth stream" className="rb-stream-img" />
               <div className="rb-depth-scale-hud rb-mono" aria-hidden="true">
                 <span>0.1m</span>
                 <div className="rb-depth-scale-bar" />
@@ -782,7 +868,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                   ? "OFFLINE · 未接入"
                   : tac?.slip_detected
                   ? "SLIP ALERT · 滑移防脱"
-                  : `${(tac?.total_force_adc ?? 0).toFixed(0)} ADC · Peak ${(tac?.peak_cell_adc ?? 0).toFixed(0)}`}
+                  : `${fmtNum(tac?.total_force_adc ?? 0, 0)} ADC · Peak ${fmtNum(tac?.peak_cell_adc ?? 0, 0)}`}
               </span>
             </div>
             <div className="rb-tac-stage">
@@ -791,8 +877,12 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                 {renderTactilePad(tac?.right_4x8, "RIGHT PAD · 4×8", tac?.right_force_adc ?? 0, tac?.cop_right_rc ?? [1.5, 3.5])}
               </div>
               <div className="rb-tac-spark">
-                <span className="rb-tac-spark-label rb-mono">TOTAL FORCE · 50 HZ</span>
-                <span className="rb-tac-spark-val rb-mono">{(tac?.total_force_adc ?? 0).toFixed(0)} / 600 ADC</span>
+                <span className="rb-tac-spark-label rb-mono">双指合力 · {fmtNum(guard?.sampling?.pair_hz, 0)} Hz</span>
+                <span className="rb-tac-spark-val rb-mono">
+                  {mode === "auto" && !session && !isFiniteNum(guard?.target_force_adc)
+                    ? `${fmtNum(tac?.total_force_adc ?? 0, 0)} ADC · AUTO`
+                    : `${fmtNum(tac?.total_force_adc ?? 0, 0)} / ${fmtNum(guard?.target_force_adc, 0)} ADC`}
+                </span>
                 <svg viewBox="0 0 280 40" preserveAspectRatio="none" style={{ width: "100%", height: "100%" }}>
                   <defs>
                     <linearGradient id="sparkLineGrad" x1="0" y1="0" x2="1" y2="0">
@@ -811,19 +901,143 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                 </svg>
               </div>
             </div>
-            <div className="rb-stream-bar">
-              <div className="rb-tier-rail" role="group" aria-label="Force Tier">
-                {FORCE_TIERS.map((t) => (
-                  <button
-                    key={t.id}
-                    className={`rb-tier-btn ${tac?.force_tier === t.id ? "active" : ""}`}
-                    onClick={() => onSelectObjectPrompt(`用 ${t.id} 档位抓取目标`)}
-                    title={`${t.short} ${t.label}：适用 ${t.hint}`}
-                  >
-                    <span className="rb-mono">{t.short}</span> {t.label}
-                  </button>
-                ))}
+            <div className="rb-stream-bar rb-force-deck-wrap">
+              <div className="rb-force-deck" role="group" aria-label="夹爪力控模式与档位">
+                <div className="rb-force-mode-header">
+                  <div className="rb-force-seg" role="group" aria-label="全局夹爪力控">
+                    <button
+                      type="button"
+                      className={mode !== "auto" ? "active" : ""}
+                      disabled={!!session || saving || !onTactileConfig || !guard?.ok}
+                      onClick={() => void applyForce({ force_control_mode: "tiered" })}
+                    >
+                      六档力控
+                    </button>
+                    <button
+                      type="button"
+                      className={mode === "auto" ? "active" : ""}
+                      disabled={!!session || saving || !onTactileConfig || !guard?.ok}
+                      onClick={() => void applyForce({ force_control_mode: "stepless" })}
+                    >
+                      无级力控
+                    </button>
+                  </div>
+                  <span className="rb-force-target-badge rb-mono">
+                    {mode === "auto"
+                      ? isFiniteNum(requested)
+                        ? `AUTO · 手动 ${fmtNum(requested, 0)} ADC`
+                        : "AUTO · 硬度自适应"
+                      : `${(FORCE_TIERS.find((t) => t.id === mode)?.short ?? "L4")} · ${fmtNum(
+                          guard?.target_force_adc ?? FORCE_TIERS.find((t) => t.id === mode)?.adc ?? 4710,
+                          0
+                        )} ADC`}
+                  </span>
+                </div>
+
+                {mode !== "auto" ? (
+                  <div className="rb-tier-rail-6" role="group" aria-label="Force Tier">
+                    {FORCE_TIERS.filter((t) => t.id !== "auto").map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className={`rb-tier-btn ${mode === t.id ? "active" : ""}`}
+                        disabled={!!session || saving || !onTactileConfig || !guard?.ok}
+                        onClick={() => void applyForce({ force_tier: t.id })}
+                        title={`${t.short} ${t.label}：适用 ${t.hint}`}
+                      >
+                        <span className="rb-tier-code rb-mono">{t.short}</span>
+                        <span className="rb-tier-name">{t.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rb-stepless-inline">
+                    <span className="rb-stepless-inline-label rb-mono">
+                      {draft ?? requested ?? "自动"} ADC
+                    </span>
+                    <input
+                      aria-label="无级目标夹持力 ADC"
+                      type="range"
+                      min={300}
+                      max={Math.max(300, cap)}
+                      step={50}
+                      disabled={!canAdjust}
+                      value={Math.min(cap, draft ?? requested ?? guard?.target_force_adc ?? 300)}
+                      onChange={(e) => setDraft(Number(e.target.value))}
+                    />
+                    <button
+                      type="button"
+                      className="rb-mini-btn"
+                      disabled={!canAdjust || draft === undefined || draft > cap}
+                      onClick={() => void applyForce({ stepless_target_force_adc: draft })}
+                    >
+                      应用
+                    </button>
+                    <button
+                      type="button"
+                      className="rb-mini-btn"
+                      disabled={!canAdjust}
+                      onClick={() => void applyForce({ stepless_target_force_adc: null })}
+                    >
+                      自动
+                    </button>
+                  </div>
+                )}
               </div>
+              {guard?.incident?.first && <details className="rb-stepless">
+                <summary>最近触觉事件 · {guard.incident.first.reason_code || "采样异常"} · #{guard.incident.first.seq ?? "—"}</summary>
+                <small>历史采样记录。检查左右指接线、实时读数与核验状态后再重试。</small>
+                <div className="rb-mono" style={{fontSize:11}}>
+                  {[...(guard.incident.before ?? []), guard.incident.first, ...(guard.incident.after ?? [])].map((row,i)=>
+                    <div key={i}>#{row.seq ?? "—"} · 左 {row.left_adc ?? "—"} / 右 {row.right_adc ?? "—"} ADC · {row.reason_code || "有效"} · {row.age_ms ?? "—"} ms</div>)}
+                </div>
+              </details>}
+              <details className="rb-stepless">
+                <summary>
+                  {guard?.ok ? (session ? guard.phase : "下次抓取") : "实时控制器未连接"} · {mode ?? "—"}
+                  {guard?.probe?.buckling_detected && <strong role="alert"> 屈曲保护</strong>}
+                  {guard?.eccentric_warning && " · 偏心"}
+                  {guard?.last_block_reason && ` · ${guard.last_block_reason}`}
+                  {guard?.payload?.valid && isFiniteNum(guard.payload.estimated_weight_n) && ` · ${guard.payload.estimated_weight_n.toFixed(2)} N ≈ ${Math.round(guard.payload.estimated_weight_n / .00980665)} g`}
+                  {" · 微调与遥测"}
+                </summary>
+                <div className="rb-stepless-controls">
+                  <label>目标 {draft ?? requested ?? "自动"} ADC
+                    <input aria-label="目标夹持力 ADC" type="range" min={300} max={Math.max(300,cap)}
+                      disabled={!canAdjust} value={Math.min(cap,draft ?? requested ?? guard?.target_force_adc ?? 300)}
+                      onChange={e => setDraft(Number(e.target.value))}/>
+                  </label>
+                  <button disabled={!canAdjust || draft === undefined || draft > cap}
+                    onClick={() => void applyForce({stepless_target_force_adc:draft})}>应用</button>
+                  <button disabled={!canAdjust} onClick={() => void applyForce({stepless_target_force_adc:null})}>恢复自动</button>
+                  <label><input type="checkbox" checked={!!cfg?.vlm_prior_enabled} disabled={!!session || saving}
+                    onChange={e => void applyForce({vlm_prior_enabled:e.target.checked})}/>视觉先验</label>
+                  <label title={guard?.gravity_ff_available ? "静态试抬称重后按需补偿" : "工作站未启用重力前馈"}>
+                    <input type="checkbox" checked={!!guard?.gravity_ff_available && !!cfg?.gravity_feedforward_enabled}
+                      disabled={!!session || saving || !guard?.gravity_ff_available}
+                      onChange={e => void applyForce({gravity_feedforward_enabled:e.target.checked})}/>重力前馈
+                  </label>
+                </div>
+                {guard?.probe && isFiniteNum(guard.probe.firmness) && isFiniteNum(guard.probe.stiffness_adc_per_mm) && (
+                  <div>硬度 {fmtNum(guard.probe.firmness, 2)} · 刚度 {fmtNum(guard.probe.stiffness_adc_per_mm, 0)} ADC/mm · 持力上限 {fmtNum(guard.max_hold_force_adc, 0)} ADC</div>
+                )}
+                {hasSlipTelemetry && guard?.slip && (
+                  <div className="rb-slip-metrics" data-slip={guard.slip.confirmed}>
+                    {slipMetrics.map(({ name, value, scale }) => (
+                      <label key={name}>
+                        {name}
+                        <progress max={scale} value={Math.min(scale, Math.abs(value))} aria-label={name} />
+                        {fmtNum(value, 3)}
+                      </label>
+                    ))}
+                    <span>{guard.slip.confirmed ? "已确认滑移 · " : ""}补偿 {guard.recoveries ?? 0} 次</span>
+                  </div>
+                )}
+                {isFiniteNum(guard?.sampling?.pair_hz) && (
+                  <div>轮询 {fmtNum(guard?.sampling?.poll_hz, 0)} Hz · 有效双指 {fmtNum(guard?.sampling?.pair_hz, 0)} Hz · 阵列变化 {fmtNum(guard?.sampling?.changed_hz, 0)} Hz</div>
+                )}
+              </details>
+              {error && <span role="alert">{error}</span>}
             </div>
           </section>}
 
@@ -839,7 +1053,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
               </span>
             </div>
             <div className="rb-stream-stage rb-cinema-stage">
-              <img
+              <CameraStream
                 src={`${baseUrl}/stream/pointcloud`}
                 alt="3D Pointcloud & Grasp stream"
                 className="rb-stream-img-contain"
@@ -865,7 +1079,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                   const alg = (vgCfg?.grasp_algorithm || snapshot?.selected_grasp?.planner_layer || "obb").toUpperCase();
                   const isDeep = alg === "ANYGRASP" || alg === "GRASPNET";
                   return `${isDeep ? `${alg} 3D 点云 + 夹爪网格` : `LIVE RGB-D 3D + ${alg}`} · 候选 ${snapshot?.grasp_candidates?.length ?? 0}${
-                    snapshot?.grasp_candidates?.[0] ? ` · 最优 ${snapshot.grasp_candidates[0].score.toFixed(2)}` : ""
+                    isFiniteNum(snapshot?.grasp_candidates?.[0]?.score) ? ` · 最优 ${snapshot!.grasp_candidates![0].score.toFixed(2)}` : ""
                   }`;
                 })()}
               </span>
@@ -881,8 +1095,8 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
               </span>
               <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
                 <span className="rb-pill rb-mono">
-                  TCP ({(js?.tcp_pos_m[0] ?? 0).toFixed(3)}, {(js?.tcp_pos_m[1] ?? 0).toFixed(3)},{" "}
-                  {(js?.tcp_pos_m[2] ?? 0).toFixed(3)}) m
+                  TCP ({(js?.tcp_pos_m?.[0] ?? 0).toFixed(3)}, {(js?.tcp_pos_m?.[1] ?? 0).toFixed(3)},{" "}
+                  {(js?.tcp_pos_m?.[2] ?? 0).toFixed(3)}) m
                 </span>
                 <span
                   className="rb-pill rb-mono"
@@ -938,9 +1152,10 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
             <div className="rb-joint-grid">
               {(js?.q_act_rad ?? [0, 0, 0, 0, 0, 0]).map((q, idx) => {
                 const deg = (q * 180) / Math.PI;
-                const tau = js?.tau_act_nm[idx] ?? 0;
-                const ext = js?.tau_ext_gmo_nm[idx] ?? 0;
-                const temp = js?.t_mos_c[idx] ?? 25;
+                const tau = js?.tau_act_nm?.[idx] ?? 0;
+                const ext = js?.tau_ext_gmo_nm?.[idx] ?? 0;
+                const temp = snapshot.backend === "real" && !snapshot.safety.can_feedback_fresh
+                  ? undefined : js?.t_mos_c?.[idx];
                 const maxTau = idx < 3 ? 28 : 10;
                 const loadPct = Math.min(100, (Math.abs(tau) / maxTau) * 100);
                 // Actual B601-RS per-joint URDF limits
@@ -951,7 +1166,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                 const angleBarLeft = Math.min(zeroPct, curPct);
                 const angleBarWidth = Math.max(2, Math.abs(curPct - zeroPct));
                 const nearLimit = deg < limMin + 10 || deg > limMax - 10;
-                const tempCls = temp > 75 ? "rb-text-danger" : temp > 55 ? "rb-text-warn" : "rb-text-ok";
+                const tempCls = temp == null ? "rb-muted" : temp > 75 ? "rb-text-danger" : temp > 55 ? "rb-text-warn" : "rb-text-ok";
                 return (
                   <div key={idx} className="rb-joint-cell rb-joint-cell-pro">
                     <div className="rb-joint-top">
@@ -959,7 +1174,7 @@ export const FivePanelMonitor: React.FC<FivePanelMonitorProps> = React.memo(
                         <span className="rb-joint-id rb-mono">J{idx + 1}</span>
                         <span className="rb-joint-role">{JOINT_ROLES[idx]}</span>
                       </div>
-                      <span className={`rb-joint-temp rb-mono ${tempCls}`}>{temp.toFixed(0)}°C</span>
+                      <span className={`rb-joint-temp rb-mono ${tempCls}`}>{temp == null ? "未知" : temp.toFixed(0) + "°C"}</span>
                     </div>
 
                     <div className="rb-joint-angle-row">

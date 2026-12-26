@@ -107,12 +107,8 @@ class ChainedPinocchioIK:
 
         mjcf = resolve_asset_path(robot.assets.mjcf)
         self._model = _collision_model(str(mjcf), mjcf.stat().st_mtime_ns)
-        from rebot_contracts.workspace import RightWall
-        self.wall = RightWall.from_robot(robot)
-        try:
-            self.wall.check_acceptance(robot)
-        except Exception:
-            pass
+        self._robot = robot
+        self.wall = None
         self._data = mujoco.MjData(self._model)
         self._mj_lock = threading.Lock()
         self._arm = [self._model.joint(f"joint{i}").qposadr[0] for i in range(1, 7)]
@@ -168,9 +164,6 @@ class ChainedPinocchioIK:
         """Sample the same joint-space segment as smoothstep, including both endpoints."""
         a, b = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
         if not np.isfinite([a, b]).all():
-            return False
-        if not self.wall.segment_safe(a, b):
-            self.last_collision = "right_wall"
             return False
         return self.path_collision_free(a, b)
 

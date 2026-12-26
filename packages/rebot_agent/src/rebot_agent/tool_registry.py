@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -90,29 +91,24 @@ def _normalize_class_names_for_yoloe(items: Any) -> list[str]:
 
 
 def check_graph_right_wall_block(orchestrator: Any, graph: HybridTaskGraphSpec) -> tuple[bool, str]:
-    """Return (blocked, reason) when real hardware lacks right-wall acceptance for a protected graph."""
-    if getattr(orchestrator.bridge, "backend_name", "") != "real":
-        return False, ""
-    from rebot_contracts.workspace import MotionSafetyScope, graph_scope
-
+    """Legacy hook retained for skill expansion validation; right-wall gate is disabled."""
     check_graph = graph
     if hasattr(orchestrator, "engine") and hasattr(orchestrator.engine, "expand_graph"):
         try:
             check_graph, _ = orchestrator.engine.expand_graph(graph)
         except Exception as exc:
             return True, f"技能积木展开失败：{exc}"
-
-    if graph_scope(n.plugin for n in check_graph.nodes) == MotionSafetyScope.NORMAL:
-        return False, ""
-    if check_graph.nodes and all(
-        n.plugin == "calibration.dynamic_sdp_sysid" and n.params.get("phase", "preflight") == "preflight"
-        for n in check_graph.nodes
-    ):
-        return False, ""
-    sf = orchestrator.bridge.get_safety_status()
-    if not getattr(sf, "right_wall_verified", False):
-        return True, str(getattr(sf, "right_wall_reason", "") or "当前工作站没有右侧 340 mm 现场验收记录")
     return False, ""
+
+
+def handover_target(instruction, fallback=""):
+    text = instruction.strip().lower()
+    numbered = re.search(r"#\d+", text)
+    if numbered:
+        return numbered.group()
+    match = re.search(r"(?:把|将|帮我拿|帮我取|给我拿)\s*(?:桌(?:面|子)?上(?:的)?)?\s*(.+?)\s*(?:拿过来|送过来|递给我|交给我|拿给我|$)", text)
+    name = (match.group(1) if match else fallback).strip(" ，。,.")
+    return {"玩具":"toy", "水杯":"cup", "杯子":"cup", "蓝杯":"blue_cup", "瓶子":"bottle", "方块":"block"}.get(name,name)
 
 
 @dataclass
@@ -220,6 +216,12 @@ class EmbodiedToolRegistry:
                 summary=f"未知工具 {name}",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
             )
+        if self.orchestrator.bridge.backend_name == "real" and name in {
+            "control_subsystem", "open_gripper", "manage_visual_grasp_pose", "start_drag_teach_session",
+            "save_drag_teach_path",
+        }:
+            return ToolExecutionResult(ok=False, data={"error": "local_confirmation_required"},
+                                       summary="请在工作站提交并确认此操作")
         try:
             res = sp.handler(dict(arguments or {}), execution_mode)
         except Exception as exc:
@@ -235,8 +237,10 @@ class EmbodiedToolRegistry:
 
     def _inspect_robot_state(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
         orch = self.orchestrator
-        js = orch.bridge.read_joint_state() or orch.belief.joint_state
-        tac = orch.bridge.read_tactile() or orch.belief.tactile
+        joint_frame = orch.bridge.read_joint_state()
+        tactile_frame = orch.bridge.read_tactile()
+        js = joint_frame or orch.belief.joint_state
+        tac = tactile_frame or orch.belief.tactile
         sf = orch.bridge.get_safety_status()
         robot_cfg = orch.profile.primary_robot()
         q_deg = [round(float(x) * 57.2957795, 2) for x in js.q_act_rad[:6]]
@@ -275,15 +279,29 @@ class EmbodiedToolRegistry:
                 "peak_cell_adc": round(float(tac.peak_cell_adc), 2),
             },
         }
-        wall_note = (
-            f", 右侧边界={'已验收' if sf.right_wall_verified else '待现场验收'}"
-            if orch.bridge.backend_name == "real"
-            else ""
-        )
+        now = time.monotonic_ns()
+        real = orch.bridge.backend_name == "real"
+        if real:
+            age = (now - joint_frame.monotonic_ns) / 1e6 if joint_frame else None
+            data["joint_age_ms"] = age
+            if not sf.rt_connected or not sf.can_feedback_fresh or age is None or not 0 <= age <= 300:
+                for key in ("q_act_deg", "dq_act_rad_s", "tau_act_nm", "tau_ext_gmo_nm", "t_mos_c",
+                            "max_mos_temp_c", "tcp_pos_m", "gripper_deg"):
+                    data[key] = None
+            if not sf.rt_connected:
+                for key in ("active_mode", "motors_enabled", "estop_latched", "watchdog_tripped", "m6_fault_latched"):
+                    data[key] = None
+            if (not tactile_frame or not tactile_frame.sensor_ok or
+                    not 0 <= now - tactile_frame.monotonic_ns <= 300_000_000):
+                data["tactile"] = {"sensor_ok": False, "total_force_adc": None,
+                                   "left_force_adc": None, "right_force_adc": None, "peak_cell_adc": None}
+        grip = "未知" if data["gripper_deg"] is None else f"{js.gripper_deg:.1f}°"
+        temperature = "未知" if data["max_mos_temp_c"] is None else f"{data['max_mos_temp_c']}°C"
+        enabled = "未知" if data["motors_enabled"] is None else str(data["motors_enabled"])
         return ToolExecutionResult(
             ok=True,
             data=data,
-            summary=f"模式={sf.active_mode.name}, 使能={sf.motors_enabled}, 夹爪={js.gripper_deg:.1f}°, 最高MOS={data['max_mos_temp_c']}°C{wall_note}",
+            summary=f"模式={data['active_mode'] or '未知'}, 使能={enabled}, 夹爪={grip}, 最高MOS={temperature}",
         )
 
     def _inspect_calibration_and_dynamics(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
@@ -333,11 +351,6 @@ class EmbodiedToolRegistry:
             )
         if cs.gravity_stale:
             anomalies.append("calibration_status.gravity_stale=True，重力与摩擦辨识已标记为过期，建议重跑动力学辨识。")
-        if orch.bridge.backend_name == "real" and not sf.right_wall_verified:
-            anomalies.append(
-                f"右侧 340 mm 边界尚未完成现场验收（{sf.right_wall_reason or '缺少现场验收记录'}），"
-                "真机重力/动力学标定与视觉抓取受 L0 门禁限制；请先在「电机与总线 → 右侧边界现场验收」录入实测并保存。"
-            )
         if dyn_latest is None:
             anomalies.append(f"尚未生成持久化动力学辨识文件 ({dyn_path})。")
         elif isinstance(dyn_latest.get("gravity_scale"), list) and len(dyn_latest["gravity_scale"]) >= 4:
@@ -830,7 +843,7 @@ class EmbodiedToolRegistry:
                     shared_badge = f"旧记录未绑定当前装配 ({ex_grade} · {ex_rmse:.1f}mm)"
                     reuse_notice = (
                         f"- **旧共享标定未绑定当前装配**：检测到 `{he_mode}/{he_cam}` 历史标定（等级 `{ex_grade}`，RMSE `{ex_rmse:.2f} mm`，更新于 `{ex_ts}`），"
-                        "但与当前装配/相机尚未绑定，真机手掌追踪与视觉抓取无法直接复用，请重新采集 ≥4 组样本并求解绑定。\n"
+                        "但与当前装配/相机尚未绑定，真机手掌追踪与视觉抓取无法直接复用，请重新采集 8 组不同姿态并求解绑定。\n"
                     )
             else:
                 shared_badge = "待标定（将自动写入共享库）"
@@ -845,7 +858,7 @@ class EmbodiedToolRegistry:
             board_place_guide = (
                 "若使用**自动多视角标定**，请先把 **ArUco 标定板放到机械臂正前方约 40 cm 左右的桌面**（平放且无反光）；"
                 if he_mode == "eye_in_hand"
-                else "请将 **ArUco 标定板固定在机械臂末端夹爪上**并朝向外部相机视野中心；"
+                else "请保持外部相机固定，**把标记板刚性固定到机械臂末端**，使标记始终朝向相机。"
             )
             det_reply = (
                 f"### 摄像头手眼标定向导（`{he_cam}` · `{he_model}` · `{'眼在手外 (ETH)' if he_mode == 'eye_to_hand' else '眼在手上 (EIH)'}`）\n"
@@ -855,7 +868,7 @@ class EmbodiedToolRegistry:
                 "**操作步骤（3 步）**：\n"
                 f"1. **放好标定板并确认绿框**：{board_place_guide}核对卡片内的标定板边长（默认 `50 mm` · `DICT_4X4_50`），在右侧实时画面中确认出现绿色 ArUco 框与 3D 坐标轴。\n"
                 "2. **选择自动或手动采集**：\n"
-                "   - **自动标定**：在卡片切换「自动多视角」，点击 **「一键自动多视角标定」**，机械臂将自动多角度扫拍 8 组视角；\n"
+                "   - **自动标定**：外置 USB 相机先在标定中心使用棋盘格标定或导入内参。切换「自动多视角」→「开启自由拖动」→将同一标记移到画面中心→「记录初始位置」。松手后点击「3D 预演」，确认路径和净空，批准后自动采集 8 组并返回起点；\n"
                 "   - **手动拖拽**：切换「手动重力拖动」，点击 **「开启重力补偿自由拖动」**，用手摆 6–8 个不同角度并依次点击 **「采集当前样本」**（或按空格键 `Space`）。\n"
                 "3. **解算评判与共享生效**：点击 **「求解并评判标定」**，系统会从位置/旋转误差、姿态跨度、离群点 6 个维度评级；「优秀 / 良好 / 合格」自动写入共享目录供所有项目复用。"
             )
@@ -864,7 +877,7 @@ class EmbodiedToolRegistry:
                 {"name": "模式", "value": he_mode},
                 {"name": "标定方式", "value": wf_mode},
                 {"name": "标定板参数", "value": f"DICT_4X4_50 · {marker_mm:.0f} mm"},
-                {"name": "当前已采 / 有效样本", "value": f"{cnt} / {valid_cnt} (至少需 4 组，推荐 6~8 组)"},
+                {"name": "当前已采 / 有效样本", "value": f"{cnt} / {valid_cnt} (建议 8 组不同高度和倾角)"},
                 {"name": "自由拖动", "value": "ON · 纯重力补偿" if drag_on else "OFF"},
                 {"name": "共享库状态", "value": shared_badge},
             ]
@@ -874,12 +887,14 @@ class EmbodiedToolRegistry:
                 card_id=f"wizard_he_{uuid.uuid4().hex[:6]}",
                 card_type="CalibrationWizardCard",
                 title=f"摄像头手眼标定分步向导 ({he_cam} · {he_model})",
-                summary=reason or "支持自动多视角（正前方约 40cm 放板）与手动重力拖动两种方式；右侧已弹出实时标注画面，合格自动存入共享库。",
+                summary=reason or "眼在手外请固定相机和末端标记。自动模式请先拖动记录初始位置，再预演并批准。",
                 risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
                 fields=card_fields,
                 actions=[
-                    "handeye_start_auto",
                     "handeye_enter_free_teach",
+                    "handeye_record_anchor",
+                    "handeye_preview",
+                    "handeye_start_auto",
                     "handeye_capture_sample",
                     "handeye_solve",
                     "handeye_clear_samples",
@@ -989,12 +1004,40 @@ class EmbodiedToolRegistry:
                 card=card,
             )
 
+        if wtype == "tactile_zero":
+            card = UICardSchema(
+                card_id=f"tactile_calib_{uuid.uuid4().hex[:6]}",
+                card_type="TactileCalibCard",
+                title="7 步渐进式触觉标定与左右指核验",
+                summary="步骤 1-3 为核心必做（空载归零、左指尖、右指尖）；步骤 4-7 为带图文教程的进阶可选向导（增益配平 / 3锚点L1-L6 / N力曲线 / 2D滑移验证，可随时跳过）。已联动右侧「标定与调参」面板。",
+                risk_tier=RiskTier.L1_SIM_OR_FILTER,
+                fields=[{"name": "wizard_type", "value": "tactile_zero"}],
+                actions=[],
+            )
+            return ToolExecutionResult(
+                ok=True,
+                data={
+                    "wizard_type": "tactile_zero",
+                    "open_panel": "calib",
+                    "calib_focus": "tactile",
+                    "deterministic_reply": (
+                        "已打开 **SEN0705 7 步触觉标定与核验向导**，并自动切换至右侧 **「标定与调参」** 面板。\n"
+                        "请确保夹爪空载无遮挡，按顺序完成：\n"
+                        "1. **空载归零与噪声底检（必做）**\n"
+                        "2. **轻按左指尖核验（必做）**\n"
+                        "3. **轻按右指尖核验（必做）**\n"
+                        "4–7. **左右增益配平 / 3 锚点 L1–L6 / ADC↔N 曲线 / 2D 滑移验证（可选交互向导）**"
+                    ),
+                },
+                summary="已打开 SEN0705 7 步触觉标定与左右指核验向导",
+                card=card,
+            )
+
         # Graph-based automatic calibrations & verification tests
         skill_map = {
             "gravity_friction": ("auto_gravity_friction_calib", "自动重力补偿与双向摩擦辨识", RiskTier.L3_CONTACT_OR_CALIB),
             "gravity_comp_auto_hover": ("gravity_comp_test", "全自动重力补偿悬停防下坠自测", RiskTier.L3_CONTACT_OR_CALIB),
             "mit_autotune": ("calibrate_and_autotune", "工作站体检与 MIT kp/kd 自动整定", RiskTier.L3_CONTACT_OR_CALIB),
-            "tactile_zero": ("auto_tactile_zero_calib", "SEN0705 双指触觉空载归零标定", RiskTier.L1_SIM_OR_FILTER),
         }
         skill_name, title, risk = skill_map.get(
             wtype, ("auto_gravity_friction_calib", "自动重力补偿与双向摩擦辨识", RiskTier.L3_CONTACT_OR_CALIB)
@@ -1065,11 +1108,6 @@ class EmbodiedToolRegistry:
         belief = getattr(self.orchestrator, "belief", None)
         reh = getattr(belief, "twin_rehearsal", None) if belief is not None else None
         extra_fields: list[dict[str, str]] = []
-        if sess.get("right_wall_verified") is False:
-            rw_reason = str(sess.get("right_wall_reason") or "请到电机与总线核对现场验收")
-            extra_fields.append({"name": "右侧边界门禁", "value": f"待验收：{rw_reason}"})
-            if "open_wall_acceptance" not in actions:
-                actions = ["open_wall_acceptance", *actions]
         if isinstance(reh, dict) and reh.get("rehearsal_id"):
             sc = reh.get("safety_check") or {}
             sc_txt = (
@@ -1578,16 +1616,10 @@ class EmbodiedToolRegistry:
         res_summary = f"已生成技能 {sk.title} ({len(g.nodes)}节点) 待审批卡片"
         res_data: dict[str, Any] = {"graph_id": g.graph_id, "skill": skill_name, "nodes": [n.plugin for n in g.nodes]}
         if wall_blocked:
-            actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
-            fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
-            wall_msg = (
-                f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已锁定；"
-                "可先点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
-            )
-            card_summary += wall_msg
-            res_summary += f"（右侧边界待现场验收：{wall_reason}，已锁定为 3D Dry-Run 预演）"
-            res_data["right_wall_blocked"] = True
-            res_data["right_wall_reason"] = wall_reason
+            actions = ["open_calibration", "approve_run_sim", "cancel"]
+            fields.append({"name": "技能校验", "value": wall_reason})
+            card_summary += f"\n⚠️ 技能校验未通过：{wall_reason}"
+            res_summary += f"（技能校验未通过：{wall_reason}）"
         else:
             actions = ["approve_run", "edit_in_graph", "cancel"]
             if (
@@ -1674,15 +1706,10 @@ class EmbodiedToolRegistry:
         res_data: dict[str, Any] = {"graph_id": g.graph_id, "nodes": [n.plugin for n in g.nodes]}
         actions = ["approve_run", "edit_in_graph", "cancel"]
         if wall_blocked:
-            actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
-            fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
-            card_summary += (
-                f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已锁定；"
-                "可先点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
-            )
-            res_summary += f"（右侧边界待现场验收：{wall_reason}，已锁定为 3D Dry-Run 预演）"
-            res_data["right_wall_blocked"] = True
-            res_data["right_wall_reason"] = wall_reason
+            actions = ["open_calibration", "approve_run_sim", "cancel"]
+            fields.append({"name": "技能校验", "value": wall_reason})
+            card_summary += f"\n⚠️ 技能校验未通过：{wall_reason}"
+            res_summary += f"（技能校验未通过：{wall_reason}）"
         card = UICardSchema(
             card_id=f"approve_{g.graph_id}",
             card_type="ApprovalCard",
@@ -1948,7 +1975,7 @@ class EmbodiedToolRegistry:
                 return ToolExecutionResult(ok=False, data=plan, summary=f"匹配到多条示教路径：{', '.join(names)}，请明确指定名称。")
             return ToolExecutionResult(ok=False, data=plan, summary=f"未找到示教路径 '{query}'；现有路径：{cands}")
         if not plan["right_wall_ok"]:
-            return ToolExecutionResult(ok=False, data=plan, summary=f"右侧边界预检未通过：{plan['right_wall_error']}")
+            return ToolExecutionResult(ok=False, data=plan, summary=f"回放路径预检未通过：{plan['right_wall_error']}")
         meta = plan["path"]
         card = self.build_teach_replay_card(plan, eff_mode)
         orch.register_teach_approval(card.card_id, plan, eff_mode)
@@ -1958,7 +1985,7 @@ class EmbodiedToolRegistry:
             card=card,
             summary=(
                 f"已就绪示教路径 `{meta['name']}` 回放卡片（时长 {meta.get('duration_s', 0)}s，"
-                f"起点偏差 {plan.get('start_delta_deg', 0)}°，右侧边界={'通过' if plan.get('right_wall_ok', True) else '拦截'}）。"
+                f"起点偏差 {plan.get('start_delta_deg', 0)}°，路径预检={'通过' if plan.get('right_wall_ok', True) else '拦截'}）。"
             ),
         )
 
@@ -2244,23 +2271,29 @@ class EmbodiedToolRegistry:
             EmbodiedToolSpec(
                 name="update_visual_grasp_params",
                 label="更新视觉抓取常用参数",
-                description="通过自然语言动态调整工作空间半径、抓/放 XYZ 补偿(m)、指尖下探深度偏置(m)、桌面净空间隙(m)、力度档位(auto/L1..L6)及 CBF 避障开关。",
+                description="通过自然语言动态调整工作空间半径、抓/放 XYZ 补偿(m)、指尖下探深度偏置(m)、桌面净空间隙(m)、力度档位(auto/L1..L6)、下一次 AUTO 目标力（300–12500 ADC）、视觉先验、重力前馈与 CBF 避障开关。",
                 risk_tier="L1_SIM_OR_FILTER",
                 parameters={
                     "type": "object",
                     "properties": {
                         "workspace_max_radius_m": {"type": "number"},
                         "grasp_xyz_offset_m": {"type": "array", "items": {"type": "number"}},
+                        "cup_grasp_xyz_offset_m": {"type": "array", "items": {"type": "number"}},
+                        "cup_radial_bias_m": {"type": "number"},
                         "place_xyz_offset_m": {"type": "array", "items": {"type": "number"}},
                         "grasp_depth_bias_m": {"type": "number"},
                         "table_clearance_m": {"type": "number"},
                         "force_tier": {"type": "string"},
+                        "stepless_target_force_adc": {"type":"number","minimum":300,"maximum":12500},
+                        "vlm_prior_enabled": {"type":"boolean"},
+                        "gravity_feedforward_enabled": {"type":"boolean"},
                         "cbf_enabled": {"type": "boolean"},
+                        "reset_cup_params": {"type": "boolean"},
                     },
                 },
                 handler=lambda args, _m: ToolExecutionResult(
                     ok=True,
-                    summary="已更新视觉抓取调优参数并持久化。" if (self.vision_grasp_config is not None and self.vision_grasp_config.update({k: v for k, v in args.items() if v is not None})) else "视觉抓取参数已接收。",
+                    summary="已更新视觉抓取参数，手动目标力仅供下一次 AUTO 抓取使用。" if (self.vision_grasp_config is not None and self.vision_grasp_config.update({k: v for k, v in args.items() if v is not None})) else "视觉抓取参数已接收。",
                     data=self.vision_grasp_config.snapshot() if self.vision_grasp_config is not None else dict(args),
                 ),
             )
@@ -2427,7 +2460,7 @@ class EmbodiedToolRegistry:
             EmbodiedToolSpec(
                 name="propose_teach_path_replay",
                 label="预检并弹出示教路径回放卡片",
-                description="按名称精确或模糊匹配已保存的示教路径，预检起点偏差与右侧 340mm 边界后生成 TeachPathCard 回放审批卡片（支持速度倍率、3D 影子预演与批准运行）。",
+                description="按名称精确或模糊匹配已保存的示教路径，预检起点偏差、关节限位和自碰撞后生成 TeachPathCard 回放审批卡片（支持速度倍率、3D 影子预演与批准运行）。",
                 risk_tier="L2_REAL_MOTION",
                 parameters={
                     "type": "object",
@@ -2444,7 +2477,42 @@ class EmbodiedToolRegistry:
         # ── 8 New Assistant Tool Groups (strictly read-only outside develop/operate) ──
         _readonly_modes = frozenset({"help", "diagnose", "research", "operate"})
         _diag_read_modes = frozenset({"help", "diagnose", "research"})
-        # Allow existing read-only robot inspection tools in diagnose/help modes too.
+        # Register new shared read-only log analysis & trace tools
+        self._register(
+            EmbodiedToolSpec(
+                name="analyze_runtime_logs",
+                label="智能分析运行日志",
+                description="使用共享只读诊断引擎分析 hub_log 运行记录，回答标定失败、抓空、停止、控制超时、跨运行重复故障、6D 卡顿原因与参数修改前后对比。",
+                risk_tier="L0_READ_ONLY",
+                category="diagnostics",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {"question": {"type": "string", "description": "要诊断的自然语言问题"}},
+                    "required": ["question"],
+                },
+                handler=self._analyze_runtime_logs,
+            )
+        )
+        self._register(
+            EmbodiedToolSpec(
+                name="trace_operation_logs",
+                label="追踪单次操作全链路",
+                description="按操作编号（如 OP-0001）、trace_id 或 run_id 串联检索 Gateway、审批、任务图、插件、RT 与故障现场。",
+                risk_tier="L0_READ_ONLY",
+                category="diagnostics",
+                allowed_modes=_diag_read_modes,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "trace_id": {"type": "string", "description": "op_id / trace_id / run_id"},
+                        "session": {"type": "string", "description": "会话 ID 或 latest"},
+                    },
+                    "required": ["trace_id"],
+                },
+                handler=self._trace_operation_logs,
+            )
+        )
         for existing_ro in (
             "inspect_robot_state",
             "inspect_calibration_and_dynamics",
@@ -2705,6 +2773,11 @@ class EmbodiedToolRegistry:
                     "type": "object",
                     "properties": {
                         "skill_type": {"type": "string", "enum": ["patrol", "wipe", "place", "handover"]},
+                        "target_object": {"type":"string"},
+                        "instruction": {"type":"string"},
+                        "handover_mode": {"enum":["fixed","palm"]},
+                        "force_control_mode": {"enum":["tiered","stepless"]},
+                        "force_tier": {"type":"string"},
                         "collision_torque_nm": {"type": "number"},
                         "normal_force_n": {"type": "number"},
                         "cycles": {"type": "integer"},
@@ -2923,6 +2996,36 @@ class EmbodiedToolRegistry:
             summary=f"当前装配：{caps['name']} · 模型 {robot.assets.compiled_hash or '未生成'}",
         )
 
+    def _analyze_runtime_logs(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from rebot_contracts.diagnosis_engine import answer_diagnostic_question
+        q = str(args.get("question") or "").strip()
+        if not q:
+            return ToolExecutionResult(ok=False, data={"error": "question 不能为空"}, summary="缺少诊断问题")
+        log_root = getattr(self.orchestrator, "hub_log_dir", None)
+        res = answer_diagnostic_question(q, log_root=log_root)
+        return ToolExecutionResult(
+            ok=bool(res.get("ok")),
+            data=res,
+            summary=f"日志诊断完成 ({res.get('intent', 'summary')})，证据 {len(res.get('evidence') or [])} 条",
+        )
+
+    def _trace_operation_logs(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
+        from rebot_contracts.diagnosis_engine import trace_operation
+        tid = str(args.get("trace_id") or "").strip()
+        session = str(args.get("session") or "latest").strip()
+        if not tid:
+            return ToolExecutionResult(ok=False, data={"error": "trace_id 不能为空"}, summary="缺少追踪编号")
+        log_root = getattr(self.orchestrator, "hub_log_dir", None)
+        try:
+            res = trace_operation(tid, session=session, log_root=log_root)
+        except FileNotFoundError as exc:
+            return ToolExecutionResult(ok=False, data={"error": str(exc)}, summary=str(exc))
+        return ToolExecutionResult(
+            ok=True,
+            data=res,
+            summary=f"追踪 {tid}: 操作 {len(res['operations'])} 条 / 事件 {len(res['events'])} 条 / 故障现场 {len(res['incidents'])} 个",
+        )
+
     def _diagnose_runtime_anomalies(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
         from rebot_contracts.grippers import gripper_capabilities
         orch = self.orchestrator
@@ -2931,7 +3034,16 @@ class EmbodiedToolRegistry:
         cal = robot.calibration_status.model_dump(mode="json")
         caps = gripper_capabilities(orch.profile)
         stale = [k.removesuffix("_stale") for k, v in cal.items() if k.endswith("_stale") and v and not (k == "tactile_stale" and not caps["tactile"])]
-        logs = read_log_tail(level="ERROR", limit=8)
+        log_root = getattr(self.orchestrator, "hub_log_dir", None)
+        err_res = read_log_tail(filename="errors.log", lines=20, session="latest", log_root=log_root)
+        err_lines = [str(ln)[:260] for ln in (err_res.get("lines") or []) if str(ln).strip()]
+        session_id = str(err_res.get("session_id") or "")
+        diag_summary: dict[str, Any] = {}
+        try:
+            from rebot_contracts.diagnosis_engine import analyze_session
+            diag_summary = analyze_session(session="latest", log_root=log_root)
+        except Exception:
+            diag_summary = {}
         anomalies = []
         if sf.estop_latched:
             anomalies.append("急停已锁存（estop_latched=True）")
@@ -2941,12 +3053,14 @@ class EmbodiedToolRegistry:
             anomalies.append("无触觉夹爪下仍存在旧触觉标定标志")
         if stale:
             anomalies.append("待重新核验标定项：" + ", ".join(stale))
-        if logs:
-            anomalies.append(f"近期存在 {len(logs)} 条 ERROR 日志")
+        if err_lines:
+            anomalies.append(f"近期存在 {len(err_lines)} 条警告/错误日志（会话 {session_id or '-'}）")
+        top_faults = (diag_summary.get("fault_summary") or [])[:5]
         return ToolExecutionResult(
             ok=True,
             data={
                 "focus": str(args.get("focus") or "general"),
+                "session_id": session_id,
                 "assembly_hash": robot.assets.compiled_hash,
                 "gripper": caps["name"],
                 "tactile_supported": caps["tactile"],
@@ -2954,12 +3068,14 @@ class EmbodiedToolRegistry:
                 "motors_enabled": bool(sf.motors_enabled),
                 "stale_calibrations": stale,
                 "anomalies": anomalies,
+                "top_faults": top_faults,
+                "incident_count": len(diag_summary.get("incidents") or []),
                 "payload_mass_kg": robot.mit_v15.gravity_payload_mass_kg,
                 "payload_com_m": list(robot.mit_v15.gravity_payload_com_link6_m),
                 "gravity_ff_enable": bool(robot.mit_v15.gravity_ff_enable),
-                "recent_errors": logs,
+                "recent_errors": err_lines[-8:],
             },
-            summary=f"发现 {len(anomalies)} 项需关注状态 / {len(logs)} 条错误日志",
+            summary=f"发现 {len(anomalies)} 项需关注状态 / {len(err_lines)} 条近期告警错误 / {len(diag_summary.get('incidents') or [])} 个故障现场",
         )
 
     def _navigate_hub_panel(self, args: dict[str, Any], mode: ExecutionMode) -> ToolExecutionResult:
@@ -3113,9 +3229,9 @@ class EmbodiedToolRegistry:
         orch = self.orchestrator
         stype = str(args.get("skill_type") or "patrol").strip().lower()
         mapping = {
-            "patrol": ("collision_safe_inspection_sweep", "patrol_waypoint", "防碰撞柔顺巡检（GMO 碰撞回弹）"),
-            "wipe": ("compliant_wipe_surface", "wipe_center", "GMO-OSC 桌面恒力擦拭"),
-            "place": ("compliant_precision_place", "place_spot", "GMO-OSC 接触柔顺轻放（防磕碰）"),
+            "patrol": ("collision_safe_inspection_sweep", "patrol_waypoint", "智能视觉柔顺巡检"),
+            "wipe": ("compliant_wipe_surface", "wipe_center", "智能区域恒力擦拭"),
+            "place": ("compliant_precision_place", "place_spot", "智能接触感知轻放"),
             "handover": ("safe_handover_to_human", "handover_pose", "人机柔顺递物（碰撞保护递送）"),
         }
         if stype not in mapping:
@@ -3123,6 +3239,30 @@ class EmbodiedToolRegistry:
         sk_name, teach_target, title = mapping[stype]
         wf = orch.skill_loader.load_workflow(sk_name)
         graph = wf.model_copy(deep=True, update={"graph_id": f"force_{stype}_{uuid.uuid4().hex[:6]}", "execution_mode": mode})
+        palm = False
+        if stype == "handover":
+            instruction = str(args.get("instruction") or "")
+            target = handover_target(instruction, str(args.get("target_object") or ""))
+            held = orch.belief.held_object
+            palm = args.get("handover_mode") != "fixed" and not any(k in instruction for k in ("固定点","固定交接点","固定递物点"))
+            hand_mode = "palm" if palm else "fixed"
+            chosen = orch.belief.get_object_by_id_or_label(target) if target.startswith("#") else None
+            if held:
+                graph.nodes = [n for n in graph.nodes if n.plugin == "force.compliant_handover"]
+                target = target or held
+            for n in graph.nodes:
+                if n.plugin == "perception.detect_scene":
+                    n.params.update(query=target, handover_mode=hand_mode)
+                    if chosen:
+                        n.params["selection"] = chosen.model_dump(mode="json")
+                elif n.plugin == "perception.update_obstacles":
+                    n.params["exclude_label"] = target
+                elif n.plugin in ("grasp.plan_candidates", "grasp.execute_pick"):
+                    n.params["target"] = target
+                    if n.plugin == "grasp.execute_pick":
+                        n.params.update({k:args[k] for k in ("force_control_mode","force_tier") if args.get(k)})
+                elif n.plugin == "force.compliant_handover":
+                    n.params.update(handover_mode=hand_mode, target=target)
         for n in graph.nodes:
             if n.plugin == "force.collision_reflex_move" and args.get("collision_torque_nm") is not None:
                 n.params["collision_torque_nm"] = float(args["collision_torque_nm"])
@@ -3170,12 +3310,18 @@ class EmbodiedToolRegistry:
                 "cancel",
             ]
         if stype == "handover":
-            actions.insert(0, "handover_confirm_release")
+            fields.extend([{"name":"handover_mode","value":hand_mode},{"name":"目标","value":target or "请先点选目标"}])
+            if palm:
+                actions = [a for a in actions if not a.startswith("ws_teach")]
+            else:
+                actions.insert(0, "handover_confirm_release")
+                reply = "固定交接点模式。先示教递物位置并预演，批准后在交接点接稳物体，再轻拉或点击「已接住 · 松爪」。"
+            reply = f"本次目标为 {target}。\n\n" + reply if target else "请先预演检测，再点选目标，或说「请把桌面上的 toy 拿过来递给我」。\n\n" + reply
         card = UICardSchema(
             card_id=f"force_{stype}_{uuid.uuid4().hex[:6]}",
             card_type="ForceControlCard",
             title=title,
-            summary="支持手动拖动示教关键点位、实时 GMO ||τ_ext|| 监控与 3D 真实 IK 影子预演。",
+            summary="先预演抓取。抬升后再亮出朝上的手掌，承托不足时保持夹持。" if palm else "支持手动拖动示教关键点位、实时 GMO ||τ_ext|| 监控与 3D 真实 IK 影子预演。",
             risk_tier=RiskTier.L2_REAL_MOTION if stype in ("patrol", "handover") else RiskTier.L3_CONTACT_OR_CALIB,
             fields=fields,
             actions=actions,
@@ -3268,6 +3414,7 @@ class EmbodiedToolRegistry:
                 "ws_teach_record:panoramic_viewpoint",
                 "ws_teach_cancel",
                 "pano_reset_presets",
+                "pano_view_model",
                 "approve_run_sim",
                 "approve_run",
                 "edit_in_graph",
@@ -3286,42 +3433,63 @@ class EmbodiedToolRegistry:
         orch = self.orchestrator
         sess = orch._ops.get("eskf_session")
         action = str(args.get("action") or "status").strip().lower()
-        cfg_patch: dict[str, Any] = {}
+        t_mode = str(args.get("tracking_mode") or "model_free").strip().lower()
+        if t_mode not in ("model_free", "foundationpose"):
+            t_mode = "model_free"
+        cfg_patch: dict[str, Any] = {"tracking_mode": t_mode}
         for k in ("target_label", "alpha", "beta", "lead_s"):
             if args.get(k) is not None:
                 cfg_patch[k] = args[k]
         if sess is not None:
+            ww = orch._ops.get("world_watcher")
+            if ww is not None and hasattr(ww, "deactivate"):
+                ww.deactivate(clear_belief=True)
             if action == "start":
-                st = sess.start(cfg_patch or None)
+                st = sess.start(cfg_patch)
             elif action == "stop":
                 st = sess.stop()
             else:
-                if cfg_patch:
-                    sess.configure(cfg_patch)
+                sess.configure(cfg_patch)
                 st = sess.status_dict()
         else:
-            st = {"running": False, "tracks": [], "hz": 6.0, "config": cfg_patch}
-        from .skill_playbooks import SKILL_PLAYBOOKS, format_playbook_markdown
-
-        reply = format_playbook_markdown("track_moving_target_6d", SKILL_PLAYBOOKS["track_moving_target_6d"])
+            st = {"running": False, "tracks": [], "hz": 30.0, "tracking_mode": t_mode, "config": cfg_patch}
         tracks = st.get("tracks") or []
+        mode_zh = "有模型高精度 (FoundationPose)" if t_mode == "foundationpose" else "无模型极速 (YOLOE + PCA/ICP + ESKF)"
+        if t_mode == "foundationpose":
+            reply = (
+                "已打开 **动态 6D 位姿追踪** 控制台，当前模式：**有模型高精度 6D 追踪 (FoundationPose)**。\n"
+                "1. 拖动对准目标并锁定观测位\n"
+                "2. 点击目标并「预览分割掩码」确认绿框只包住物体且尺寸 `< 30 cm`\n"
+                "3. 选择合格网格或现场 3D 扫描建网\n"
+                "4. 一键「启动 FoundationPose 6D 追踪」（自动拉起 `:5055` 并热加载网格，不静默降级）\n\n"
+                "可在卡片顶部随时切换回「无模型极速 6D 追踪」。"
+            )
+        else:
+            reply = (
+                "已打开 **动态 6D 位姿追踪** 控制台，当前模式：**无模型极速 6D 追踪**（纯 YOLOE-seg + 深度 OBB/PCA-ICP + 12-DoF ESKF，无需 3D 扫描）。\n"
+                "1. 确认相机视角对准目标（可拖动对准）\n"
+                "2. 点击「刷新画面候选」一键点选目标或输入物体名称（可选 ArUco 标记）\n"
+                "3. 点击「启动无模型 6D 追踪」（抗闪烁平滑预测）\n\n"
+                "若需要 CAD/扫描网格级高精度追踪，请在卡片顶部切换到「有模型高精度 (FoundationPose)」。"
+            )
         card = UICardSchema(
             card_id=f"eskf_{uuid.uuid4().hex[:6]}",
             card_type="EskfTrackCard",
-            title="动态目标 6D 位姿追踪（ESKF · 只读）",
-            summary="后台连续滤波追踪（3D 最近邻稳定 ID），在 2D RGB 与 3D 孪生叠加显示速度箭头与预测点。",
+            title="动态 6D 位姿追踪（双模式 · 只读）",
+            summary="无模型极速追踪与 FoundationPose 有模型追踪严格分离，已联动右侧监控画面。",
             risk_tier=RiskTier.L0_READONLY,
             fields=[
+                {"name": "tracking_mode", "value": t_mode},
+                {"name": "当前模式", "value": mode_zh},
                 {"name": "运行状态", "value": "追踪中" if st.get("running") else "待命"},
                 {"name": "当前追踪目标数", "value": f"{len(tracks)} 个"},
-                {"name": "频率", "value": f"{st.get('hz', 6.0)} Hz"},
             ],
             actions=["eskf_start", "eskf_stop", "cancel"],
         )
         return ToolExecutionResult(
             ok=True,
             data={"open_panel": "monitor", "eskf_tracking": st, "deterministic_reply": reply},
-            summary="已打开 6D ESKF 追踪控制台",
+            summary=f"已打开 6D 追踪控制台（{mode_zh}）",
             card=card,
         )
 

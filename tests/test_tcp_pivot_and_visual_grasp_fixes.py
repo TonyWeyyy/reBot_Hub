@@ -363,8 +363,11 @@ def test_v13_pick_closes_past_tick1_holds_through_jitter_and_releases_lease_on_a
         def send_rt_command(self, cmd: RTCommandPacket) -> None:
             sent_grip_targets.append(float(cmd.gripper_deg))
 
+        def get_tactile_guard_status(self):
+            return dict(ok=True,session_id="abort" if held_holder["h"] else None,phase="APPROACH",settled=False)
+
         def set_tactile_config(self, **_kw: Any) -> dict[str, Any]:
-            return {"ok": True, "enabled": bool(_kw.get("enabled", False))}
+            return {"ok": True, "enabled": bool(_kw.get("enabled", False)), "session_id":"abort"}
 
         def stream_joint_trajectory(self, wps: Any, **kw: Any) -> dict[str, Any]:
             holder = str(kw.get("holder", ""))
@@ -420,6 +423,12 @@ def test_v13_pick_closes_past_tick1_holds_through_jitter_and_releases_lease_on_a
         return TactileFrame(robot_id=rcfg.robot_id, seq=3, sensor_ok=True, v13_verified=True, slip_detected=True)
 
     pctx.bridge.read_tactile = _flaky_tactile  # type: ignore[attr-defined]
+    pctx.bridge.tare_tactile = lambda **kwargs: {"ok": False, "error": "offline"}
+    failed_tare = execute_tactile_pick(pctx, {"target": "cup", "grasp_id": "g_abort_test"})
+    assert failed_tare.error == "tare_failed"
+    assert "acquire:grasp_pick_close" not in call_order
+    seq_calls["n"] = 0
+    pctx.bridge.tare_tactile = lambda **kwargs: {"ok": True}
     r_pick = execute_tactile_pick(pctx, {"target": "cup", "grasp_id": "g_abort_test"})
     # Close-phase slip_detected=True at zero force must NOT false-abort as tactile_slip;
     # instead it exits cleanly as contact_unconfirmed, releases lease before abort retreat, and never lifts.
@@ -427,8 +436,9 @@ def test_v13_pick_closes_past_tick1_holds_through_jitter_and_releases_lease_on_a
     assert "release:grasp_pick_close" in call_order
     assert "stream:grasp_pick_abort" in call_order
     assert call_order.index("release:grasp_pick_close") < call_order.index("stream:grasp_pick_abort")
-    # Confirm close target sent on tick 1 was closed_deg (not open_deg).
-    assert sent_grip_targets and sent_grip_targets[0] == pytest.approx(float(rcfg.end_effector.closed_deg))
+    # Lease acquisition first holds measured opening. Only then may closing begin.
+    assert sent_grip_targets[0] == pytest.approx(float(rcfg.end_effector.open_deg))
+    assert sent_grip_targets[1] == pytest.approx(float(rcfg.end_effector.closed_deg)), sent_grip_targets[:8]
 
 
 def test_vision_grasp_execute_fails_fast_on_gripper_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -731,11 +741,11 @@ def test_v13_pick_centering_peak_limited_and_anti_crush_no_estop(
         assert rt._v13_held == ""
         assert not rt._estop_latched
 
-        # (e) Peak overshoot during closing triggers +1.2 deg bidirectional anti-crush relief WITHOUT E-Stop
+        # (e) Peak overshoot during closing triggers bounded +0.4 deg bidirectional anti-crush relief WITHOUT E-Stop
         lease = rt.acquire_lease("grasp_pick_close", ControlMode.TRAJ_TRACK)
         g_pre_relief = float(rt._gripper_cmd_deg)
         g_relieved = _step_tac(left=900.0, right=900.0, peak=1340.0)
-        assert g_relieved == pytest.approx(g_pre_relief + 1.2, abs=0.05)
+        assert g_relieved == pytest.approx(g_pre_relief + 0.4, abs=0.05)
         assert not rt._estop_latched
 
         # (f) Sustained unilateral contact (left=1000, right=0) centers smoothly / transitions safely WITHOUT E-Stop
@@ -792,6 +802,7 @@ def test_v13_execute_pick_peak_limited_success_and_rich_abort_diagnostics(tmp_pa
                 return None
 
             def acquire_motion_lease(self, holder: str, mode: ControlMode, **_kw: Any) -> Any:
+                self.holding = holder == "grasp_pick_close"
                 return SimpleNamespace(lease_id="L_TEST", holder=holder, mode=mode)
 
             def release_motion_lease(self, _lease_id: str | None = None) -> SafetyStatus:
@@ -800,8 +811,18 @@ def test_v13_execute_pick_peak_limited_success_and_rich_abort_diagnostics(tmp_pa
             def send_rt_command(self, _cmd: RTCommandPacket) -> None:
                 return None
 
+            holding = False
+
+            def get_tactile_guard_status(self):
+                if not self.holding:
+                    return dict(ok=True, session_id=None, v13_held="", phase="APPROACH")
+                # Simulate the upstream L0 verdict, not a second threshold decision in the skill.
+                sample=tac_fn()
+                return dict(ok=True,session_id="peak",v13_held="L4_standard",phase="HOLDING",
+                            settled=True,peak_limited=True,eccentric_warning=sample.right_force_adc==0)
+
             def set_tactile_config(self, **_kw: Any) -> dict[str, Any]:
-                return {"ok": True, "enabled": bool(_kw.get("enabled", False))}
+                return {"ok": True, "enabled": bool(_kw.get("enabled", False)), "session_id":"peak"}
 
             def stream_joint_trajectory(self, _wps: Any, **kw: Any) -> dict[str, Any]:
                 if str(kw.get("holder", "")) in ("grasp_pick", "grasp_pick_return") and kw.get("tactile_guard_enabled"):
@@ -861,6 +882,9 @@ def test_v13_execute_pick_peak_limited_success_and_rich_abort_diagnostics(tmp_pa
     assert r_ok.ok is True
     assert r_ok.data["close_reason"] == "verified_peak_limited_dual_contact"
     assert retreat_grips and retreat_grips[0] == pytest.approx(118.5)
+    ctx_ok.belief.set_held_object(None)  # A stale UI cannot authorize releasing a live RT hold.
+    repeated = execute_tactile_pick(ctx_ok, {"target": "toy", "grasp_id": "g_peak_test"})
+    assert not repeated.ok and repeated.error == "object_held"
 
     # 2. Eccentric peak-limited contact (irregular toy) succeeds cleanly instead of aborting asymmetric_contact
     seq_asym = {"n": 0}

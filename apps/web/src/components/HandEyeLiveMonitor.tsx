@@ -22,6 +22,34 @@ import type {
   ReBotClient,
 } from "@rebot/protocol-sdk";
 
+function IntrinsicsWizard({client, camId, ready}: {client:ReBotClient;camId:string;ready?:boolean}) {
+  const [mm, setMm] = useState(20);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const board = '<svg xmlns="http://www.w3.org/2000/svg" width="'+(mm*12)+'mm" height="'+(mm*9)+'mm" viewBox="0 0 12 9"><rect width="12" height="9" fill="white"/>'+
+    Array.from({length:70},(_,i)=> (i+Math.floor(i/10))%2===0 ? '<rect x="'+(i%10+1)+'" y="'+(Math.floor(i/10)+1)+'" width="1" height="1"/>':'').join("")+'</svg>';
+  async function act(action:string,file?:File) {
+    setBusy(true);
+    try {
+      const r = await client.checkerboard(camId, action, mm, file ? JSON.parse(await file.text()) : undefined);
+      setNote("已采 "+r.count+" 组 · 覆盖 "+r.coverage+"/9 格"+(r.intrinsics ? " · 已绑定"+(r.intrinsics.rms_px != null ? " · 误差 "+r.intrinsics.rms_px.toFixed(2)+" px":""):""));
+    } catch(err) { setNote(formatErr(err)); } finally { setBusy(false); }
+  }
+  return <details open={!ready} className="rb-stack">
+    <summary>USB 相机内参 · {ready ? "已绑定" : "请先标定或导入"}</summary>
+    <p>按原尺寸横向打印 10×7 格棋盘。量取单格边长，保持相机固定，移动棋盘至画面中央及四周，分别向左右、上下倾斜。完整入镜，至少采集 12 组并覆盖 5 格。</p>
+    <div className="rb-row" style={{flexWrap:"wrap"}}>
+      <label>方格 mm <input type="number" style={{width:65}} min={5} max={80} value={mm} onChange={e=>setMm(+e.target.value)}/></label>
+      <a download="rebot-checkerboard.svg" href={"data:image/svg+xml;charset=utf-8,"+encodeURIComponent(board)}>下载打印棋盘</a>
+      {Object.entries({capture:"采集棋盘",solve:"求解并绑定",reset:"重新采集",status:"查看进度"}).map(([key,label])=>
+        <button key={key} className="rb-mini-btn" disabled={busy} onClick={()=>void act(key)}>{label}</button>)}
+    </div>
+    <small>导入 JSON 需包含 serial、width、height、camera_matrix、dist_coeffs。更换内参会清空当前相机的旧手眼样本。</small>
+    <input type="file" accept=".json" disabled={busy} onChange={e=>{const f=e.target.files?.[0];if(f) void act("import",f)}}/>
+    <div role="status">{busy?"处理中…":note}</div>
+  </details>;
+}
+
 interface HandEyeLiveMonitorProps {
   client: ReBotClient;
   session: HandEyeSessionState;
@@ -217,6 +245,22 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
           </div>
         )}
 
+      {isEth && backend==="real" && <IntrinsicsWizard key={camId} client={client} camId={camId} ready={session.intrinsics_ready}/>}
+      {isAuto && backend==="real" && !session.auto_running && <div className="rb-stack">
+        <span>{session.drag_active ? "拖动机械臂至同一标记完整可见，扶稳后记录起点。记录会退出拖动。" :
+          session.anchor_previewed ? "已预演。确认净空并移开双手，再批准执行。" :
+          session.anchor_recorded ? "起点已记录，请点击 3D 预演并核对完整路径。" : "先开启自由拖动，将标记移到画面中央。"}</span>
+        <div className="rb-row">
+          <button className="rb-btn" disabled={!!busy || gravityGated || (isEth && !session.intrinsics_ready)}
+            onClick={()=>void runAction("anchor",async()=>{
+              const r = session.drag_active ? await client.recordHandEyeAnchor() : await client.enterHandEyeDrag();
+              onSessionUpdate?.(r.handeye_session);
+            })}>{session.drag_active ? "记录初始位置" : "开启自由拖动"}</button>
+          {session.drag_active && <button className="rb-btn" disabled={!!busy} onClick={()=>void runAction("exit",async()=>{
+            onSessionUpdate?.((await client.exitHandEyeDrag()).handeye_session);
+          })}>退出拖动</button>}
+        </div>
+      </div>}
       {/* Quick Control Bar inside Monitor */}
       <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
         {isAuto ? (
@@ -242,7 +286,7 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
                 <button
                   type="button"
                   className="rb-btn rb-btn-primary"
-                  disabled={Boolean(busy) || gravityGated}
+                  disabled={Boolean(busy) || gravityGated || (backend==="real" && !session.anchor_previewed)}
                   title={
                     gravityGated
                       ? "当前装配重力补偿待复核（gravity_stale=True），暂禁真机自动多视角标定；请先完成重力验证或使用「3D 预演」/失能手动采帧"
@@ -269,7 +313,7 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
                         ok: true,
                         text:
                           backend === "real" && executionMode === "REAL_DRY_RUN"
-                            ? "已切换实机连续模式 (REAL_AUTO) 启动多角度自动标定（以当前/正前方 40cm 视角为锚点）"
+                            ? "已切换实机连续模式 (REAL_AUTO) 启动多角度自动标定（以已记录起点为中心）"
                             : "已启动多角度自动手眼标定（以当前/正前方 40cm 视角为锚点）",
                       });
                     })
@@ -281,7 +325,7 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
                 <button
                   type="button"
                   className="rb-mini-btn"
-                  disabled={Boolean(busy)}
+                  disabled={Boolean(busy) || (backend==="real" && !session.anchor_recorded)}
                   title="仅在 3D 数字孪生中预演自动多视角扫描轨迹，不动真机"
                   onClick={() =>
                     void runAction("auto_preview", async () => {
@@ -294,7 +338,7 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
                         clear_existing: false,
                       });
                       onSessionUpdate?.(r.handeye_session);
-                      setMsg({ ok: true, text: "已生成 3D 预演轨迹，可在「3D 数字孪生」查看" });
+                      setMsg({ ok: true, text: "正在预检路径，请等待预演完成后到「3D 数字孪生」核对" });
                     })
                   }
                 >
@@ -375,8 +419,8 @@ export const HandEyeLiveMonitor: React.FC<HandEyeLiveMonitorProps> = ({
           disabled={
             Boolean(busy) ||
             (backend === "real"
-              ? (session.valid_count ?? session.sample_count) < 4
-              : session.sample_count < 4)
+              ? (session.valid_count ?? session.sample_count) < (session.mode === "eye_to_hand" ? 6 : 4)
+              : session.sample_count < (session.mode === "eye_to_hand" ? 6 : 4))
           }
           onClick={() =>
             void runAction("solve", async () => {

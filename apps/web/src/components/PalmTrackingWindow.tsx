@@ -1,3 +1,4 @@
+import { controlDefaults } from "@rebot/protocol-sdk";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertOctagon,
@@ -11,11 +12,21 @@ import {
   Square,
   X,
 } from "lucide-react";
-import type { PalmFollowV14Status, ReBotClient } from "@rebot/protocol-sdk";
+import type { HubStateSnapshot, PalmFollowV14Status, ReBotClient } from "@rebot/protocol-sdk";
+
+const gripReasons: Record<string, string> = {
+  speed_limit: "速度受限", position_lag: "实测开度跟随滞后", torque_limit: "力矩保护",
+  pressure_limit: "压力保护", v13_slip: "检测到滑移", v13_contact_lost: "夹持接触丢失",
+  pair_skew: "双指采样不同步", left_missing: "左指缺帧", right_missing: "右指缺帧",
+  both_missing: "双指缺帧", sensor_offline: "双指离线", tactile_stale: "触觉反馈过期",
+  tactile_unverified: "待核验双指", sensor_restart: "触觉传感器重启", held: "持物保护",
+  tactile_missing: "等待读取触觉", release_pending: "张爪未到位", contact: "检测到接触",
+};
 
 interface PalmTrackingWindowProps {
   client: ReBotClient;
   palm: PalmFollowV14Status;
+  safety?: HubStateSnapshot["safety"];
   backend?: string;
   minimized: boolean;
   onMinimizedChange: (v: boolean) => void;
@@ -33,14 +44,15 @@ const SPEED_OPTIONS: Array<{ level: "low" | "medium" | "high" | "full"; label: s
   { level: "full", label: "全速" },
 ];
 const GRIPPER_SPEED_OPTIONS: Array<{ level: "slow" | "medium" | "fast"; label: string; title: string }> = [
-  { level: "slow", label: "慢 90°/s", title: "慢速防抖 (90°/s)" },
-  { level: "medium", label: "中 180°/s", title: "默认均衡 (180°/s)" },
-  { level: "fast", label: "快 280°/s", title: "快速响应 (280°/s，受反馈超前<=22°保护)" },
+  { level: "slow", label: `慢 ${controlDefaults.palm_speed_deg_s.slow}°/s`, title: `慢速防抖 (${controlDefaults.palm_speed_deg_s.slow}°/s)` },
+  { level: "medium", label: `中 ${controlDefaults.palm_speed_deg_s.medium}°/s`, title: `默认均衡 (${controlDefaults.palm_speed_deg_s.medium}°/s，空载无接触加速)` },
+  { level: "fast", label: `快 ${controlDefaults.palm_speed_deg_s.fast}°/s`, title: `快速响应 (${controlDefaults.palm_speed_deg_s.fast}°/s，空载无接触加速，轻触即切回力控限矩)` },
 ];
 
 export const PalmTrackingWindow: React.FC<PalmTrackingWindowProps> = ({
   client,
   palm,
+  safety,
   backend,
   minimized,
   onMinimizedChange,
@@ -331,6 +343,11 @@ export const PalmTrackingWindow: React.FC<PalmTrackingWindowProps> = ({
           <span>推理 {palm.det_avg_ms ?? 0} ms</span>
           <span>延迟 {palm.obs_age_ms_avg ?? 0} ms</span>
           <span>夹爪 {palm.gripper_deg.toFixed(1)}° {palm.pinch_frozen ? "[移动冻结]" : "[随动]"}</span>
+          {!palm.virtual_preview && safety?.gripper_target_deg != null && (
+            <span>目标 {safety.gripper_target_deg.toFixed(1)}° · 实测 {safety.gripper_speed_deg_s?.toFixed(1) ?? "—"}°/s
+              {safety.gripper_limit_reason && " · " + (gripReasons[safety.gripper_limit_reason] ?? safety.gripper_limit_reason)}
+            </span>
+          )}
           <span>峰值速 {palm.joint_speed_max.toFixed(2)} rad/s</span>
           <span>拍数 {palm.frames_processed}/{palm.servo_ticks}</span>
           {palm.last_error && <span className="rb-text-danger">错误: {palm.last_error}</span>}

@@ -26,7 +26,7 @@ def _clamp_pos_m(raw: Any) -> list[float] | None:
         return None
     return [
         round(max(0.10, min(0.48, vals[0])), 4),
-        round(max(-0.22, min(0.32, vals[1])), 4),
+        round(max(-0.38, min(0.42, vals[1])), 4),
         round(max(0.03, min(0.28, vals[2])), 4),
     ]
 
@@ -244,6 +244,7 @@ class SortingConfigStore:
             for z in zones:
                 if z["zone_id"].lower() in low or z["name"].lower() in low:
                     return z
+            for z in zones:
                 if z.get("label_match") and z["label_match"].lower() in low:
                     return z
             if any(k in low for k in ("托盘", "盘", "tray", "box", "容器")):
@@ -259,7 +260,9 @@ class SortingConfigStore:
         clauses = [c.strip() for c in re.split(r"[，,；;。、\n]+|然后|并且|以及", text) if c.strip()]
         parsed: list[dict[str, Any]] = []
         for idx, clause in enumerate(clauses):
-            m = re.search(r"(.+?)(?:放进|放入|放到|放置到|归位到|分到|放|put\s+.+\s+(?:in|into|to))(.+)", clause, re.IGNORECASE)
+            m = re.search(r"(.+?)(?:放进|放入|放到|放置到|归位到|分到|放)(.+)", clause, re.IGNORECASE)
+            if not m:
+                m = re.search(r"\bput\s+(.+?)\s+(?:in|into|to)\s+(.+)", clause, re.IGNORECASE)
             if not m:
                 continue
             src, dst = m.group(1).strip(), m.group(2).strip()

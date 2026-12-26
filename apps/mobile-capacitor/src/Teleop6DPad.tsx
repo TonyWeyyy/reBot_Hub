@@ -3,10 +3,11 @@ import { Move } from "lucide-react";
 
 interface Teleop6DPadProps {
   armed: boolean;
+  proposeOnly?: boolean;
   onDelta: (deltaXyz: [number, number, number]) => void;
 }
 
-export const Teleop6DPad: React.FC<Teleop6DPadProps> = ({ armed, onDelta }) => {
+export const Teleop6DPad: React.FC<Teleop6DPadProps> = ({ armed, onDelta, proposeOnly = false }) => {
   const padRef = useRef<HTMLDivElement | null>(null);
   const onDeltaRef = useRef(onDelta);
   onDeltaRef.current = onDelta;
@@ -17,7 +18,7 @@ export const Teleop6DPad: React.FC<Teleop6DPadProps> = ({ armed, onDelta }) => {
 
   // Stream bounded relative delta_xyz at 5 Hz while dragging or gyro tilt is active & armed
   useEffect(() => {
-    if (!armed) {
+    if (!armed || proposeOnly) {
       setGyroOn(false);
       setKnob({ x: 0, y: 0 });
       vecRef.current = { x: 0, y: 0 };
@@ -32,7 +33,7 @@ export const Teleop6DPad: React.FC<Teleop6DPadProps> = ({ armed, onDelta }) => {
       }
     }, 200);
     return () => window.clearInterval(timer);
-  }, [armed]);
+  }, [armed, proposeOnly]);
 
   // Optional Phone IMU tilt-to-XY mapping when gyro mode toggled on
   useEffect(() => {
@@ -87,6 +88,10 @@ export const Teleop6DPad: React.FC<Teleop6DPadProps> = ({ armed, onDelta }) => {
           updateFromPointer(e.clientX, e.clientY);
         }}
         onPointerUp={() => {
+          const {x,y} = vecRef.current;
+          if (armed && proposeOnly && draggingRef.current && Math.hypot(x,y) > .14) {
+            onDeltaRef.current([Number((-y * .012).toFixed(4)), Number((x * .012).toFixed(4)), 0]);
+          }
           draggingRef.current = false;
           vecRef.current = { x: 0, y: 0 };
           setKnob({ x: 0, y: 0 });
@@ -108,13 +113,13 @@ export const Teleop6DPad: React.FC<Teleop6DPadProps> = ({ armed, onDelta }) => {
       <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 6 }}>
         <div style={{ fontSize: 11.5, fontWeight: 600 }}>平滑触控摇杆 / 陀螺仪 6D</div>
         <div style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.4 }}>
-          {armed ? "按住拖动圆盘实时控制末端 XY（松手即停）" : "请先点击上方开启 300ms 安全武装"}
+          {proposeOnly ? "拖动圆盘选择 XY 偏移，等待本机确认" : armed ? "按住拖动圆盘实时控制末端 XY（松手即停）" : "请先点击上方开启 300ms 安全武装"}
         </div>
         <button
           type="button"
           className={`rm-btn ${gyroOn ? "rm-btn-primary" : ""}`}
           style={{ fontSize: 11, padding: "6px 8px" }}
-          disabled={!armed}
+          disabled={!armed || proposeOnly}
           onClick={() => setGyroOn((v) => !v)}
         >
           {gyroOn ? "关闭手机倾角映射" : "开启手机陀螺仪倾角"}

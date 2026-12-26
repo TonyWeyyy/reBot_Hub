@@ -25,7 +25,48 @@ export interface JointState {
   monotonic_ns: number;
 }
 
+export interface TactileConfig {
+  session_id?: string | null;
+  force_tier?: string;
+  force_control_mode?: "tiered" | "stepless";
+  stepless_target_force_adc?: number | null;
+  gravity_feedforward_enabled?: boolean;
+  vlm_prior_enabled?: boolean;
+}
+
+export interface TactileProbeTelemetry {
+  stiffness_adc_per_mm: number; firmness: number; buckling_detected: boolean; samples: number;
+}
+export interface TactileSlipTelemetry {
+  slip_intensity: number; xcorr_shift: number; vibration_energy: number; edge_shift: number;
+  force_drop: number; confirmed: boolean;
+}
+export interface TactilePayloadTelemetry {
+  valid: boolean; estimated_weight_n: number; confidence: number; reason: string;
+}
+export interface TactileIncidentFrame {
+  seq?:number|null; reason_code?:string; holder?:string; age_ms?:number;
+  left_adc?:number; right_adc?:number; peak_adc?:number; repeat_polls?:number;
+}
+export interface TactileGuardStatus {
+  calibration?: {stage?: string; detail?: string; samples?: number; stable_ms?: number; total_adc?: number; failed?: boolean};
+  incident?: { first:TactileIncidentFrame; before:TactileIncidentFrame[]; after:TactileIncidentFrame[] } | null;
+  close_inhibited?:boolean;
+  ok: boolean; phase?: string; session_id?: string | null; calibration_version?: string;
+  gravity_ff_available?: boolean;
+  auto_mode?: boolean; active_tier?: string; settled?: boolean; last_block_reason?: string;
+  target_force_adc?: number | null; manual_target_force_adc?: number | null; max_target_adc?: number;
+  max_hold_force_adc?: number; recoveries?: number; eccentric_warning?: boolean;
+  probe?: TactileProbeTelemetry | null; slip?: TactileSlipTelemetry | null; payload?: TactilePayloadTelemetry | null;
+  sampling?: { poll_hz?: number; pair_hz?: number; changed_hz?: number };
+  config?: TactileConfig;
+}
+
 export interface TactileFrame {
+  sample_fresh?: boolean;
+  raw_changed?: boolean;
+  pair_valid?: boolean;
+  pair_skew_ms?: number;
   v13_verified?: boolean;
   robot_id: string;
   left_4x8: number[][];
@@ -60,6 +101,13 @@ export interface SafetyStatus {
   feedback_trusted?: boolean;
   feedback_jump_ids?: number[];
   secondary_faults?: string[];
+  home_gripper_deg?: number | null;
+  home_gripper_reason?: string;
+  arm_motionless?: boolean | null;
+  gripper_target_deg?: number | null;
+  gripper_speed_deg_s?: number | null;
+  gripper_limit_reason?: string;
+  gripper_phase?: string;
   home_status?: "idle" | "planning" | "running" | "arrived" | "arm_arrived" | "failed";
   home_error?: string;
   right_clearance_m?: number | null;
@@ -198,6 +246,8 @@ export interface HybridTaskGraphSpec {
 }
 
 export interface GraphRunState {
+  pause_requested?: boolean;
+  cancel_requested?: boolean;
   run_id: string;
   status: string;
   current_node_id: string | null;
@@ -247,6 +297,8 @@ export interface ObjectTrack6D {
   linear_vel_m_s?: [number, number, number];
   velocity_base_m_s?: [number, number, number];
   predicted_pos_m?: [number, number, number];
+  lead_position_m?: [number, number, number];
+  rpy_deg?: [number, number, number];
   speed_m_s?: number;
   confidence?: number;
   hits?: number;
@@ -255,6 +307,42 @@ export interface ObjectTrack6D {
 }
 
 export interface EskfTrackSessionState {
+  frame_seq?: number | null;
+  cam_id?: string;
+  measurement_seq?: number;
+  candidate_count?: number;
+  display_mode?: "simple" | "full" | "debug";
+  layers?: string[];
+  camera_fps?: number;
+  tracking_fps?: number;
+  output_fps?: number;
+  encode_ms?: number | null;
+  jpeg_fps?: number;
+  jpeg_latency_ms?: number | null;
+  inference_ms?: number;
+  tracker_ms?: number | null;
+  pose_backend_ms?: number | null;
+  exposure_to_inference_ms?: number;
+  render_ms?: number;
+  latency_ms?: number;
+  frame_drops?: number;
+  consecutive_misses?: number;
+  measurement_pct?: number;
+  locked_pct?: number;
+  loss_ms?: number;
+  box_visibility_pct?: number;
+  pose_jump_mm?: number;
+  relock_count?: number;
+  tracking_state?: "idle" | "searching" | "locked" | "predicting" | "reacquiring" | "lost";
+  loss_reason?: string;
+  last_measured_ts?: number | null;
+  display_target?: ObjectTrack6D | null;
+  target_query?: string;
+  backend?: string;
+  active_pose_source?: string;
+  phase?:string;
+  fps?:number;
+  dynamic?:boolean;
   running: boolean;
   hz: number;
   frame_count?: number;
@@ -287,6 +375,7 @@ export interface SortingRule {
   match_value?: string;
   zone_id?: string;
   force_tier?: string;
+  force_control_mode?: "tiered" | "stepless";
   compliant_fragile?: boolean;
 }
 
@@ -310,7 +399,11 @@ export interface SortingSessionState {
 }
 
 export interface SkillWorkspaceState {
+  progress?: Record<string,unknown>;
   config?: {
+    updated_at?:string|number;
+    contact_tasks?:Record<string,unknown>;
+    dynamic_grasp?:Record<string,unknown>;
     patrol_waypoints?: Array<{ id?: string; wp_id?: string; name: string; pos_m: [number, number, number]; q_rad?: number[] }>;
     patrol_collision_torque_nm?: number;
     wipe_patch?: { center_m?: [number, number, number]; half_extent_x_m?: number; half_extent_y_m?: number; normal_force_n?: number; cycles?: number };
@@ -359,6 +452,19 @@ export interface MitAutotuneState {
   error?: string;
 }
 
+export interface GraphParamFieldSchema {
+  label: string;
+  type: "string" | "number" | "boolean" | "select" | "json" | "taught_path";
+  default?: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  required?: boolean;
+  required_on_real?: boolean;
+  placeholder?: string;
+  options?: Array<{ value: string; label: string }>;
+}
+
 export interface PluginManifest {
   id: string;
   version: string;
@@ -369,6 +475,11 @@ export interface PluginManifest {
   outputs: string[];
   risk_tier: RiskTier;
   requires_lease: boolean;
+  composable?: boolean;
+  composability_reason?: string;
+  category_cn?: string;
+  label_cn?: string;
+  ui_schema?: { params?: Record<string, GraphParamFieldSchema> };
 }
 
 export interface SkillItem {
@@ -378,6 +489,9 @@ export interface SkillItem {
   description: string;
   triggers: string[];
   risk_tier: string;
+  composable?: boolean;
+  composability_reason?: string;
+  block_params_schema?: Record<string, GraphParamFieldSchema>;
   workflow: HybridTaskGraphSpec | null;
 }
 
@@ -445,7 +559,11 @@ export interface AgentOptions {
   image?:string; attachment?:string; web:boolean; cloud:boolean; share:boolean;
 }
 export interface AgentExtras {
-  mode?:string; plan?:string[]; sources?:string[]; job?:string; open_panel?:string; topic?:string; title?:string;
+  instruction?: string;
+  candidates?: {id: number; label: string; color: string; thumb?: string; position: number[]}[];
+  run_id?: string;
+  evidence?: {event: string; ts?: number; next?: string; metrics: Record<string, unknown>}[];
+  mode?:string; plan?:string[]; sources?:string[]; job?:string; open_panel?:string; calib_focus?:string; topic?:string; title?:string;
   research_error?:string; suggested_note?:{category:string;body:string}; tool_calls?:{tool:string;summary:string;ok:boolean}[];
 }
 export interface AgentJob {
@@ -866,6 +984,9 @@ export interface HandEyeCalibSummary {
 }
 
 export interface HandEyeSessionState {
+  anchor_recorded?: boolean;
+  anchor_previewed?: boolean;
+  intrinsics_ready?: boolean;
   active: boolean;
   stage: "idle" | "confirm_camera" | "confirm_mode" | "calibrate";
   mode: HandEyeMode;
@@ -929,6 +1050,9 @@ export interface CameraSlotAssignment {
   enabled: boolean;
   connected: boolean;
   awaiting_selection?: boolean;
+  warming?: boolean;
+  required?: boolean;
+  camera_error?: string;
   last_serial?: string;
   last_product_name?: string;
 }
@@ -1131,6 +1255,318 @@ export interface CalibrationFreshness {
   mit_gains_stale: boolean;
 }
 
+export interface LogSessionItem {
+  session_id: string;
+  path: string;
+  created_at: string;
+  ended_at?: string;
+  backend: string;
+  profile: string;
+  managed?: boolean;
+  kind?: "managed" | "legacy" | "manual_archive";
+  pinned?: boolean;
+  is_active?: boolean;
+  is_latest?: boolean;
+  deletable?: boolean;
+  size_bytes?: number;
+  age_days?: number;
+  clean_shutdown?: boolean | null;
+  unclean_shutdown?: boolean;
+  error_lines: number;
+  incident_count?: number;
+  files: Record<string, number>;
+}
+
+export interface LogRetentionPolicy {
+  enabled: boolean;
+  max_age_days: number;
+  keep_sessions: number;
+  max_total_mb: number;
+  check_interval_minutes: number;
+  include_legacy_timestamped: boolean;
+  clean_safety_events: boolean;
+  active_session_cap_ratio: number;
+  updated_at?: string;
+}
+
+export interface LogLastSweepInfo {
+  ts?: number;
+  iso?: string;
+  trigger?: string;
+  removed_sessions?: string[];
+  removed_shards?: string[];
+  removed_safety_files?: string[];
+  freed_bytes?: number;
+}
+
+export interface LogStorageStats {
+  hub_log_root: string;
+  total_bytes: number;
+  managed_bytes: number;
+  legacy_bytes: number;
+  manual_archive_bytes: number;
+  active_session_bytes: number;
+  safety_events_bytes: number;
+  session_count: number;
+  managed_count: number;
+  legacy_count: number;
+  manual_archive_count: number;
+  pinned_count: number;
+  deletable_count: number;
+  active_session_id: string;
+  quota_bytes: number;
+  usage_pct: number;
+  disk_free_bytes: number;
+  disk_total_bytes: number;
+  last_sweep?: LogLastSweepInfo | null;
+}
+
+export interface LogRetentionResponse {
+  ok: boolean;
+  policy: LogRetentionPolicy;
+  storage: LogStorageStats;
+  preview: {
+    sessions_count: number;
+    shards_count: number;
+    safety_files_count: number;
+    total_freed_bytes: number;
+  };
+}
+
+export interface LogCleanupPlanItem {
+  session_id: string;
+  kind?: string;
+  size_bytes: number;
+  age_days?: number;
+  reason: string;
+}
+
+export interface LogCleanupPlanResult {
+  ok: boolean;
+  dry_run: boolean;
+  policy: LogRetentionPolicy;
+  sessions_to_delete: LogCleanupPlanItem[];
+  active_shards_to_delete: Array<{ path: string; name: string; session_id: string; size_bytes: number; reason: string }>;
+  safety_files_to_delete: Array<{ path: string; name: string; size_bytes: number; age_days?: number; reason: string }>;
+  total_freed_bytes: number;
+  removed_sessions?: string[];
+  removed_shards?: string[];
+  removed_safety_files?: string[];
+  freed_bytes?: number;
+  last_sweep?: LogLastSweepInfo;
+}
+
+export interface LogCleanupResponse {
+  ok: boolean;
+  result: LogCleanupPlanResult;
+  storage: LogStorageStats;
+  sessions: LogSessionItem[];
+}
+
+export interface LogDeleteBatchResponse {
+  ok: boolean;
+  deleted: string[];
+  skipped: Array<{ session_id: string; reason: string }>;
+  freed_bytes: number;
+  storage: LogStorageStats;
+  sessions: LogSessionItem[];
+}
+
+export interface LogArtifactItem {
+  artifact_id: string;
+  kind: string;
+  name: string;
+  path: string;
+  size_bytes?: number;
+  incident_id?: string;
+  reason_code?: string;
+  severity?: string;
+  status?: string;
+  auto_discovered?: boolean;
+}
+
+export interface LogEventRecord {
+  ts?: number;
+  iso?: string;
+  monotonic_ns?: number;
+  pid?: number;
+  thread?: string;
+  level: string;
+  subsystem: string;
+  event: string;
+  summary: string;
+  op_id?: string;
+  trace_id?: string;
+  request_id?: string;
+  run_id?: string;
+  node_id?: string;
+  plugin_id?: string;
+  incident_id?: string;
+  reason_code?: string;
+  duration_ms?: number;
+  source?: string;
+  data?: Record<string, unknown>;
+  traceback?: string;
+}
+
+export interface LogOperationRecord {
+  ts?: number;
+  iso?: string;
+  op_id: string;
+  trace_id?: string;
+  request_id?: string;
+  run_id?: string;
+  incident_id?: string;
+  source?: string;
+  subsystem?: string;
+  action: string;
+  status: string;
+  http_status?: number | null;
+  reason_code?: string;
+  duration_ms?: number | null;
+  summary?: string;
+  phase_timings_ms?: Record<string, number>;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  legacy_synthesized?: boolean;
+}
+
+export interface LogIncidentSummary {
+  incident_id: string;
+  session_id?: string;
+  primary_reason: string;
+  primary_subsystem: string;
+  severity: string;
+  coalesced_count: number;
+  first_trigger_iso: string;
+  first_trigger_ts?: number;
+  pre_s?: number;
+  post_s?: number;
+  actual_pre_s?: number;
+  actual_post_s?: number;
+  incomplete?: boolean;
+  missing_range_note?: string;
+  total_samples?: number;
+  sample_counts?: Record<string, number>;
+  triggers?: Array<{
+    iso: string;
+    reason_code: string;
+    subsystem: string;
+    severity: string;
+    summary: string;
+    trace_id?: string;
+    op_id?: string;
+    details?: Record<string, unknown>;
+  }>;
+  linked_artifacts?: Array<{ kind: string; path: string; name: string }>;
+}
+
+export interface LogIncidentDetailResponse {
+  ok: boolean;
+  summary: LogIncidentSummary;
+  corrupted_lines: number;
+  sample_count: number;
+  rt_series: Array<{
+    t_rel_s: number | null;
+    seq?: number;
+    mode?: string;
+    q_act_rad?: number[];
+    q_cmd_rad?: number[];
+    tau_act_nm?: number[];
+    track_err_deg?: number | null;
+    gripper_deg?: number | null;
+    latency_ms?: number | null;
+  }>;
+  tactile_series: Array<{
+    t_rel_s: number | null;
+    left_adc?: number | null;
+    right_adc?: number | null;
+    total_adc?: number | null;
+    peak_adc?: number | null;
+    age_ms?: number | null;
+    pair_skew_ms?: number | null;
+    slip?: boolean;
+  }>;
+}
+
+export interface LogDiagnosisAnalysis {
+  session_id: string;
+  is_legacy: boolean;
+  overview: {
+    created_at: string;
+    ended_at: string;
+    duration_s: number | null;
+    backend: string;
+    profile: string;
+    clean_shutdown?: boolean | null;
+    unclean_shutdown?: boolean;
+    git?: { commit?: string; branch?: string; dirty?: boolean; dirty_files_count?: number };
+    assembly_hash?: string;
+    total_events: number;
+    normal_428_filtered: number;
+    pulse_ok_count: number;
+    pulse_fail_count: number;
+    corrupted_lines?: Record<string, number>;
+  };
+  stats: {
+    error_count: number;
+    warning_count: number;
+    incident_count: number;
+    slow_request_count: number;
+    total_operations: number;
+    operation_status_counts: Record<string, number>;
+    operation_success_rate_pct: number | null;
+  };
+  fault_summary: Array<{
+    level: string;
+    reason_code: string;
+    event: string;
+    subsystem: string;
+    count: number;
+    first_iso: string;
+    last_iso: string;
+    sample_summary: string;
+    advice: string;
+  }>;
+  causal_timeline: Array<{
+    iso: string;
+    level: string;
+    subsystem: string;
+    event: string;
+    reason_code: string;
+    op_id: string;
+    incident_id: string;
+    summary: string;
+    correlation: string;
+    linked_to: string;
+  }>;
+  performance: {
+    rt_hz_avg: number | null;
+    rt_p99_max_ms: number | null;
+    rt_overruns: number;
+    cpu_peak_pct: number | null;
+    mem_peak_pct: number | null;
+    disk_free_min_gb: number | null;
+    slow_requests: Array<{
+      iso: string;
+      path: string;
+      elapsed_ms: number;
+      phase_timings_ms?: Record<string, number> | null;
+      summary: string;
+    }>;
+  };
+  grasp_funnel: Record<string, number>;
+  config_changes: Array<{ iso: string; event: string; subsystem: string; summary: string }>;
+  incidents: LogIncidentSummary[];
+  artifacts: LogArtifactItem[];
+  advice: {
+    confirmed_facts: string[];
+    possible_causes: string[];
+    missing_evidence: string[];
+    next_checks: string[];
+  };
+}
+
 export type TeachSessionState =
   | "idle"
   | "armed"
@@ -1288,6 +1724,9 @@ export interface HubCameraInfo {
   serial?: string;
   usb_port?: string;
   awaiting_selection?: boolean;
+  warming?: boolean;
+  required?: boolean;
+  camera_error?: string;
 }
 
 export interface PalmFollowV14Status {
@@ -1364,6 +1803,8 @@ export interface DigitalTwinTeleopV15Status {
   align_err_deg: number;
   max_speed_deg_s: number;
   q_des_rad: number[];
+  measured_gripper_deg?: number | null;
+  pulse_age_ms?: number | null;
   gripper_des_deg: number;
   gripper_closed_deg?: number;
   gripper_open_deg?: number;
@@ -1485,6 +1926,19 @@ export interface VisionGraspConfig {
   selected_target: string;
   destination: string;
   home_before_detect: boolean;
+  workspace_max_radius_m?: number;
+  workspace_min_m?: number[];
+  workspace_max_m?: number[];
+  grasp_xyz_offset_m?: [number, number, number];
+  cup_grasp_xyz_offset_m?: [number, number, number];
+  cup_radial_bias_m?: number;
+  place_xyz_offset_m?: [number, number, number];
+  grasp_depth_bias_m?: number;
+  table_clearance_m?: number;
+  force_control_mode?: "tiered" | "stepless" | string;
+  force_tier?: string;
+  cbf_enabled?: boolean;
+  confirm_rehearsal?: boolean;
   observation_pose_rad?: number[] | null;
   observation_pose_deg?: number[] | null;
   observation_pose_saved_at?: number | null;
@@ -1548,6 +2002,10 @@ export interface TwinRehearsalPlan {
 }
 
 export interface TwinPointCloudResponse {
+  obstacles?: ObstacleField;
+  objects?: HubStateSnapshot["detected_objects"];
+  views?: [number,number,number][];
+  unseen?: [number,number,number][];
   ok: boolean;
   count: number;
   frame: string;
@@ -1586,7 +2044,10 @@ export interface VisionGraspSessionState {
 }
 
 export interface HubStateSnapshot {
+  control_parameters?: import("./controlParameters").ControlParameters;
+  sampled_at_ms?: number;
   has_tactile?: boolean;
+  gripper_range?: { closed_deg: number; open_deg: number };
   assembly_hash?: string;
   app_version?: string;
   robot_id: string;
@@ -1596,6 +2057,7 @@ export interface HubStateSnapshot {
   cameras?: HubCameraInfo[];
   joint_state: JointState;
   tactile: TactileFrame;
+  tactile_guard?: TactileGuardStatus;
   safety: SafetyStatus;
   detected_objects: DetectedObject[];
   obstacles: ObstacleField;
@@ -1642,6 +2104,7 @@ export interface HubStateSnapshot {
   recording?: { active: boolean; file_id: string };
   voice?: VoiceStatusSnapshot;
   world_watcher?: WorldWatcherStatus;
+  vision_models?: VisionModelsStatus;
   free_teach?: FreeTeachStatus;
   gravity_comp_test?: GravityCompTestStatus;
   handeye_session?: HandEyeSessionState;
@@ -1655,6 +2118,19 @@ export interface HubStateSnapshot {
     watchdog: MobileWatchdogStatus;
     companion: CompanionSnapshot;
   };
+}
+
+export interface VisionModelsStatus {
+  mode: "on_demand" | string;
+  idle_timeout_s: number;
+  any_loaded: boolean;
+  active_consumers: string[];
+  yoloe: { loaded: boolean; device: string; idle_s: number | null; classes_count: number };
+  graspnet: { loaded: boolean; idle_s: number | null };
+  anygrasp: { loaded: boolean; idle_s: number | null };
+  foundationpose: { managed_running: boolean; idle_s: number | null };
+  last_unload_ts?: number;
+  last_unloaded?: string[];
 }
 
 export type CartesianImpedanceSubmode = "damped_gravity" | "impedance";

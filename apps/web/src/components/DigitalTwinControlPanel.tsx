@@ -51,6 +51,17 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
   const [localPivotRollAmp, setLocalPivotRollAmp] = useState<number>(50);
   const [localPivotPeriod, setLocalPivotPeriod] = useState<number>(8);
   const lastTxRef = useRef<number>(0);
+  const pendingTimerRef = useRef<number | null>(null);
+  const pendingPayloadRef = useRef<Parameters<ReBotClient["sendTwinTeleopCommand"]>[0] | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Sync local sliders when backend state resets/syncs or when panel is not actively sliding
   useEffect(() => {
@@ -118,9 +129,29 @@ export const DigitalTwinControlPanel: React.FC<DigitalTwinControlPanelProps> = (
 
   const sendThrottled = (payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0]) => {
     const now = performance.now();
-    if (now - lastTxRef.current < 35) return;
-    lastTxRef.current = now;
-    void client.sendTwinTeleopCommand(payload).catch(() => undefined);
+    const elapsed = now - lastTxRef.current;
+    if (elapsed >= 50) {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+      pendingPayloadRef.current = null;
+      lastTxRef.current = now;
+      void client.sendTwinTeleopCommand(payload).catch(() => undefined);
+      return;
+    }
+    pendingPayloadRef.current = { ...(pendingPayloadRef.current ?? {}), ...payload };
+    if (pendingTimerRef.current === null) {
+      pendingTimerRef.current = window.setTimeout(() => {
+        pendingTimerRef.current = null;
+        const p = pendingPayloadRef.current;
+        pendingPayloadRef.current = null;
+        if (p) {
+          lastTxRef.current = performance.now();
+          void client.sendTwinTeleopCommand(p).catch(() => undefined);
+        }
+      }, 50 - elapsed);
+    }
   };
 
   if (!palm?.active && !twin?.active) {

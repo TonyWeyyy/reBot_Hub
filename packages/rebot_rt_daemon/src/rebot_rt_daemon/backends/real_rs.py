@@ -67,6 +67,7 @@ class RealB601RSBackend(ArmBackend):
     def __init__(self, robot_cfg: RobotConfig) -> None:
         self.cfg = robot_cfg
         self.right_wall = None
+        self._rt_owned = False
         self._watch = None
         self._io_lock = threading.Lock()
         self._ctrl = None
@@ -137,11 +138,7 @@ class RealB601RSBackend(ArmBackend):
 
     def _effective_stale_cap_s(self) -> float:
         base = float(self.cfg.mit_v15.feedback_max_age_s)
-        if self.right_wall is not None and getattr(self.right_wall, "accepted", False):
-            delay = float(getattr(self.right_wall, "delay", 0.0) or 0.0)
-            if delay > 0.0:
-                base = min(base, delay * 0.70)
-        return float(min(0.040, max(0.020, base)))
+        return float(min(0.035, max(0.020, base)))
 
     def _snapshot(self, valid, faults, extra=None):
         payload = {"hardware_faults": faults, "status_codes": list(self._last_status_codes)}
@@ -275,7 +272,7 @@ class RealB601RSBackend(ArmBackend):
 
     def enable(self) -> None:
         from .feedback_watch import FeedbackWatch
-        if self.right_wall is None:
+        if not self._rt_owned:
             raise RuntimeError("请通过 RT 服务使能电机")
         if not (self.cfg.mit_v15.feedback_cache and self.cfg.mit_v15.feedback_trusted):
             raise RuntimeError("需要完整实时反馈")

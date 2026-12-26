@@ -150,6 +150,9 @@ class ReBotSensorDaemon:
         self._shm_prefix = shm_prefix
 
         self._stop_evt = threading.Event()
+        self.background_cameras = False
+        self.camera_starting = set()
+        self._camera_openers = []
         self._cam_stop_evt = threading.Event()
         # Only lifecycle callers take this lock. A capture may still need _cam_lock
         # to publish its last frame while rebind/stop waits for it to exit.
@@ -194,6 +197,8 @@ class ReBotSensorDaemon:
         self._last_state_attach_ts: float = 0.0
         self._tactile_owns_shm = False
         self._handeye_lock = threading.RLock()
+        self._joint_samples = deque(maxlen=40)
+        self._joint_lock = threading.Lock()
         self._t_cam2tcp_cache: dict[str, np.ndarray] = {}
         self._t_cam2base_cache: dict[str, np.ndarray] = {}
         self._t_comp_cache: dict[str, np.ndarray] = {}
@@ -286,23 +291,49 @@ class ReBotSensorDaemon:
             self._shm_state_reader = None
         return self._shm_state_reader
 
-    def _read_live_t_cam2base(self, cam_cfg: CameraConfig) -> list[float]:
+    def sample_joints(self, state):
+        with self._joint_lock:
+            if not self._joint_samples or state.monotonic_ns > self._joint_samples[-1].monotonic_ns:
+                self._joint_samples.append(state)
+
+    def joint_at_exposure(self, timestamp_ns, latest):
+        """Nearest real sample, within both freshness bounds and the same safety epoch."""
+        if latest is not None:
+            self.sample_joints(latest)
+            if latest.m6_fault_latched or latest.estop_latched:
+                return latest
+        now = time.monotonic_ns()
+        with self._joint_lock:
+            if not self._joint_samples:
+                return None
+            current = self._joint_samples[-1]
+            return min((j for j in self._joint_samples
+                        if 0 <= now-j.monotonic_ns < 100_000_000
+                        and abs(timestamp_ns-j.monotonic_ns) <= 100_000_000
+                        and j.active_mode == current.active_mode
+                        and j.safety_fault_epoch == current.safety_fault_epoch
+                        and j.m6_fault_latched == current.m6_fault_latched
+                        and j.estop_latched == current.estop_latched),
+                       key=lambda j: abs(timestamp_ns-j.monotonic_ns), default=None)
+
+    def _read_live_t_cam2base(self, cam_cfg: CameraConfig, timestamp_ns=None) -> list[float]:
         if cam_cfg.role == "eye_in_hand":
             T_cam2tcp = self._load_t_cam2tcp(cam_cfg).copy()
             comp = self._t_comp_cache.get(cam_cfg.cam_id)
             reader = self._ensure_state_reader()
             if reader is not None:
                 st = reader.read()
-                if st is not None:
+                if timestamp_ns is not None and self.background_cameras:
+                    st = self.joint_at_exposure(timestamp_ns, st)
+                if st is not None and 0 <= time.monotonic_ns()-st.monotonic_ns < 100_000_000:
                     T_tcp2base = np.asarray(_quat_pos_to_mat4(st.tcp_pos_m, st.tcp_quat_wxyz), dtype=np.float64).reshape(4, 4)
                     T_cam2base = T_tcp2base @ T_cam2tcp
                     if comp is not None:
                         # Apply hand-eye residual compensation in BASE frame (matches rebot_grasp camera_utils.py)
                         T_cam2base[:3, 3] += comp
                     return T_cam2base.flatten().tolist()
-            if comp is not None:
-                T_cam2tcp[:3, 3] += comp
-            return T_cam2tcp.flatten().tolist()
+            # A camera-to-TCP transform cannot substitute for camera-to-base.
+            return np.eye(4).flatten().tolist()
         if cam_cfg.role == "eye_to_hand":
             T_cam2base = self._load_t_cam2base_static(cam_cfg).copy()
             comp = self._t_comp_cache.get(cam_cfg.cam_id)
@@ -469,7 +500,7 @@ class ReBotSensorDaemon:
                 with self._handeye_lock:
                     if epoch != self._camera_epoch:
                         continue
-                    transform = self._read_live_t_cam2base(cam_cfg)
+                    transform = self._read_live_t_cam2base(cam_cfg, frame.monotonic_ns)
                 seq += 1
                 meta = CameraFrameMeta(
                     cam_id=cam_cfg.cam_id,
@@ -498,6 +529,7 @@ class ReBotSensorDaemon:
                         if epoch != self._camera_epoch or stop_evt.is_set():
                             continue
                         self.camera_warming.discard(cam_cfg.cam_id)
+                        self.camera_errors.pop(cam_cfg.cam_id, None)
                     fresh_depth = frame.depth_m is not None and getattr(driver, "depth_new", True)
                     now = time.monotonic()
                     history.add(now, fresh_depth)
@@ -540,6 +572,7 @@ class ReBotSensorDaemon:
             if (
                 payload.get("model") != "V13.1"
                 or payload.get("report_sha256") != v13.DIGEST
+                or payload.get("calibration_version",v13.VERSION)!=v13.VERSION
                 or list(payload.get("serials") or []) != list(v13.SERIALS)
                 or not isinstance(gains, list)
                 or len(gains) != 2
@@ -587,7 +620,9 @@ class ReBotSensorDaemon:
                 raise RuntimeError(self._tare_error)
 
     def _tactile_loop(self, driver: BaseTactileDriver, channel: ShmTactileChannel) -> None:
-        period = 1.0 / max(5.0, float(self.robot_cfg.tactile_hz))
+        start = time.monotonic()
+        polls = pairs = changes = 0
+        self.tactile_rates = {}
         seq = 0
         from rebot_contracts import v13
         strict = v13.installed(self.profile) and not self.force_mock
@@ -602,6 +637,7 @@ class ReBotSensorDaemon:
 
         while not self._stop_evt.is_set() and not self._tactile_stop.is_set():
             t0 = time.perf_counter()
+            period = 1/max(5.,min(float(self.robot_cfg.tactile_hz),getattr(driver,"effective_hz",50.)))
             if self._rebind_tactile.is_set():
                 self._rebind_tactile.clear()
                 strict = v13.installed(self.profile) and not self.force_mock
@@ -646,6 +682,8 @@ class ReBotSensorDaemon:
                     )
                     # Wait a short backoff after hub drop so USB has time to re-enumerate
                     self._tactile_opened = False
+                    self._verified_pair = False
+                    monitor.reset()
                     if self._pair_stage in ("left", "right"):
                         self._pair_epoch += 1
                         self._pair_stage = "tare"
@@ -659,6 +697,7 @@ class ReBotSensorDaemon:
                             restored = self._restore_persisted_tactile_calibration(driver, strict=True)
                         else:
                             driver.tare(samples=5)
+                        self._pair_epoch += 1
                         self._tactile_opened = True
                         reconnect_fail_logged = False
                         log_hub_event(
@@ -740,7 +779,28 @@ class ReBotSensorDaemon:
                     self._pair_epoch += 1
                     self._pair_stage = "tare"
                 tf.v13_verified = self._verified_pair and frame_healthy
-                tf.slip_detected = monitor.update(tf)
+                tf.slip_detected = monitor.observe_pair(tf, getattr(driver, "last_raw_changed", True))
+            if not frame_healthy:
+                detail = str(getattr(driver, "last_error_detail", ""))
+                skew_lim = float(getattr(driver, "pair_skew_limit_ms", max(35.0, 2000.0 / max(1, getattr(driver, "effective_hz", 50)))))
+                tf.sensor_error = (
+                    "sensor_offline" if not driver_healthy else
+                    "pair_skew" if getattr(driver, "pair_skew_ms", 0) > skew_lim else
+                    next((s for s in ("left_missing", "right_missing", "both_missing") if detail.startswith(s)), "pair_incomplete")
+                )
+            tf.calibration_tag = v13.TAG
+            tf.raw_changed = frame_healthy and getattr(driver,"last_raw_changed",True)
+            tf.sample_fresh = tf.pair_valid = frame_healthy
+            tf.pair_skew_ms = getattr(driver,"pair_skew_ms",0.)
+            polls += 1
+            pairs += int(frame_healthy)
+            changes += int(tf.raw_changed)
+            elapsed = time.monotonic()-start
+            if elapsed >= 1.:
+                self.tactile_rates = dict(poll_hz=polls/elapsed,pair_hz=pairs/elapsed,changed_hz=changes/elapsed,
+                                          pair_skew_ms=tf.pair_skew_ms,calibration_version=v13.VERSION)
+                start = time.monotonic()
+                polls = pairs = changes = 0
             prev_cop_l = tf.cop_left_rc
             prev_cop_r = tf.cop_right_rc
             prev_total = tf.total_force_adc
@@ -752,6 +812,17 @@ class ReBotSensorDaemon:
             if rem > 0.0:
                 self._stop_evt.wait(timeout=rem)
 
+    def reload_v13_calibration(self) -> bool:
+        """Hot-reload V13.1 gains onto the live SEN0705 driver without closing serial ports."""
+        driver = self.tactile_driver
+        if driver is None:
+            return False
+        if hasattr(driver, "set_gains"):
+            driver.set_gains(*v13.GAINS)
+        elif hasattr(driver, "left_gain") and hasattr(driver, "right_gain"):
+            driver.left_gain, driver.right_gain = float(v13.GAINS[0]), float(v13.GAINS[1])
+        return True
+
     def get_camera_hardware_info(self) -> dict[str, dict[str, Any]]:
         with self._cam_lock:
             return {cid: dict(info) for cid, info in self.camera_hardware_info.items()}
@@ -762,6 +833,7 @@ class ReBotSensorDaemon:
         *,
         allow_required_skip: bool = False,
         skip_manual_bind: bool = False,
+        background: bool = False,
     ) -> dict[str, Any]:
         self._cam_stop_evt = threading.Event()
         self.active_cameras.clear()
@@ -788,9 +860,18 @@ class ReBotSensorDaemon:
         for cam_cfg in cameras:
             if (
                 skip_manual_bind
+                and not self.force_mock
                 and not cam_cfg.required
                 and cam_cfg.driver == "uvc"
-                and (cam_cfg.manual_bind_on_startup or cam_cfg.mount_slot in ("front", "side"))
+                and (
+                    cam_cfg.manual_bind_on_startup
+                    or cam_cfg.mount_slot in ("front", "side")
+                    or (
+                        not (cam_cfg.serial or "").strip()
+                        and not (cam_cfg.device or "").strip()
+                        and not (cam_cfg.usb_port or "").strip()
+                    )
+                )
             ):
                 want_ser = (cam_cfg.serial or "").strip()
                 unique_match = (
@@ -816,96 +897,151 @@ class ReBotSensorDaemon:
                     summary=f"External UVC camera {cam_cfg.cam_id} auto-bound by unique serial {want_ser}",
                     data={"cam_id": cam_cfg.cam_id, "mount_slot": cam_cfg.mount_slot, "serial": want_ser},
                 )
-            drv = None
-            try:
-                drv = create_camera_driver(cam_cfg, force_mock=self.force_mock)
-                drv.open()
-                hw = (drv.hardware_info() if hasattr(drv, "hardware_info") else {}) or {}
-                if isinstance(hw, dict) and hw:
-                    with self._cam_lock:
-                        self.camera_hardware_info[cam_cfg.cam_id] = dict(hw)
-                    if not self.force_mock:
-                        det_model = str(hw.get("detected_model") or "").strip()
-                        if det_model:
-                            cam_cfg.product_name = det_model
-                        det_serial = str(hw.get("serial") or "").strip()
-                        if det_serial and not cam_cfg.serial:
-                            cam_cfg.serial = det_serial
-                        det_dev = str(hw.get("device") or "").strip()
-                        if det_dev:
-                            cam_cfg.device = det_dev
-                        det_port = str(hw.get("usb_port") or "").strip()
-                        if det_port:
-                            cam_cfg.usb_port = det_port
-                log_hub_event(
-                    "sensor_daemon",
-                    "camera_opened",
-                    level="INFO",
-                    summary=f"Camera {cam_cfg.cam_id} opened ({cam_cfg.driver} requested={cam_cfg.width}x{cam_cfg.height}@{cam_cfg.fps}, color={hw.get('color_profile')}, depth={hw.get('depth_profile')}, mock={self.force_mock})",
-                    data={
-                        "cam_id": cam_cfg.cam_id,
-                        "driver": cam_cfg.driver,
-                        "detected_model": (hw.get("detected_model") if isinstance(hw, dict) else "") or cam_cfg.product_name,
-                        "device": cam_cfg.device,
-                        "serial": cam_cfg.serial,
-                        "usb_port": cam_cfg.usb_port,
-                        "mock": self.force_mock,
-                    },
-                )
-            except Exception as exc:
-                # SDK open may have acquired the device before failing to start a stream.
-                if drv is not None:
-                    try:
-                        drv.close()
-                    except Exception as close_exc:
-                        self._cam_drivers[cam_cfg.cam_id] = drv
-                        log_hub_event("sensor_daemon", "camera_close_failed", level="WARNING",
-                                      summary=f"{cam_cfg.cam_id}: {close_exc}")
-                self.camera_errors[cam_cfg.cam_id] = str(exc)
-                if cam_cfg.required and not allow_required_skip:
-                    log_hub_event(
-                        "sensor_daemon",
-                        "camera_open_failed",
-                        level="ERROR",
-                        summary=f"Camera {cam_cfg.cam_id} open failed (required={cam_cfg.required}): {exc}",
-                        data={"cam_id": cam_cfg.cam_id, "driver": cam_cfg.driver, "device": cam_cfg.device, "serial": cam_cfg.serial},
-                        exc=exc,
-                    )
-                    raise
-                log_hub_event(
-                    "sensor_daemon",
-                    "camera_open_failed" if cam_cfg.required else "camera_optional_skipped",
-                    level="WARNING" if cam_cfg.required else "INFO",
-                    summary=f"Camera {cam_cfg.cam_id} not connected (required={cam_cfg.required}): {exc}",
-                    data={"cam_id": cam_cfg.cam_id, "driver": cam_cfg.driver, "device": cam_cfg.device, "serial": cam_cfg.serial},
-                )
-                if not cam_cfg.required:
-                    self.skipped_optional_cameras.append(cam_cfg.cam_id)
-                continue
-            self._cam_drivers[cam_cfg.cam_id] = drv
-            ring = ShmCameraRingBuffer(
-                cam_cfg.cam_id,
-                width=cam_cfg.width,
-                height=cam_cfg.height,
-                slots=4,
-                create=True,
-                prefix=f"{self._shm_prefix}_cam",
-            )
-            self.cam_rings[cam_cfg.cam_id] = ring
-            self.active_cameras.append(cam_cfg.cam_id)
-            cam_stop = threading.Event()
-            self._cam_stop_evts[cam_cfg.cam_id] = cam_stop
-            t = threading.Thread(
-                target=self._camera_loop,
-                args=(cam_cfg, drv, ring, cam_stop),
-                daemon=True,
-                name=f"rebot-cam-{cam_cfg.cam_id}",
-            )
-            t.start()
-            self._cam_threads.append(t)
-            self._cam_threads_by_id[cam_cfg.cam_id] = t
+            if background:
+                self.camera_starting.add(cam_cfg.cam_id)
+                t = threading.Thread(target=self._open_background, args=(cam_cfg, self._cam_stop_evt),
+                                     daemon=True, name=f"open-{cam_cfg.cam_id}")
+                self._camera_openers.append(t)
+                t.start()
+            else:
+                self._attach_camera(cam_cfg, allow_required_skip)
         self._bound_cameras = [c.model_copy(deep=True) for c in cameras]
         return self._camera_result()
+
+    def _driver(self, cfg):
+        if self.background_cameras:
+            from .cameras.isolated import IsolatedCamera
+            stopped = self._cam_stop_evt
+            return IsolatedCamera(cfg, lambda: stopped.is_set() or self._stop_evt.is_set())
+        return create_camera_driver(cfg, force_mock=self.force_mock)
+
+    def _open_background(self, cfg, stop):
+        cid = cfg.cam_id
+        while not stop.is_set():
+            drv = self._driver(cfg)
+            try:
+                drv.open()
+                while not stop.is_set():
+                    if not self._cam_lifecycle_lock.acquire(timeout=.05):
+                        continue
+                    try:
+                        if stop.is_set() or cid in self._exclusively_released:
+                            return
+                        self.camera_warming.add(cid)
+                        self._attach_camera(cfg, True, drv)
+                        if cid not in self.active_cameras:
+                            raise RuntimeError(self.camera_errors.get(cid) or "相机尚未就绪")
+                        self.camera_errors.pop(cid, None)
+                        self.camera_starting.discard(cid)
+                        drv = None  # ownership transferred to capture loop
+                        return
+                    finally:
+                        self._cam_lifecycle_lock.release()
+            except Exception as exc:
+                if not stop.is_set():
+                    msg = str(exc) or type(exc).__name__
+                    if self.camera_errors.get(cid) != msg:
+                        log_hub_event("sensor_daemon", "camera_open_failed", level="WARNING",
+                                      summary=f"{cid}: {msg}")
+                    self.camera_errors[cid] = msg
+                    self.camera_starting.discard(cid)
+            finally:
+                if drv is not None:
+                    drv.close()
+            if not cfg.required and not cfg.serial:
+                break
+            if stop.wait(5 if cfg.required else 15):
+                break
+
+    def _attach_camera(self, cam_cfg, allow_required_skip, drv=None):
+        try:
+            if drv is None:
+                drv = self._driver(cam_cfg)
+                drv.open()
+            hw = (drv.hardware_info() if hasattr(drv, "hardware_info") else {}) or {}
+            if isinstance(hw, dict) and hw:
+                with self._cam_lock:
+                    self.camera_hardware_info[cam_cfg.cam_id] = dict(hw)
+                if not self.force_mock:
+                    det_model = str(hw.get("detected_model") or "").strip()
+                    if det_model:
+                        cam_cfg.product_name = det_model
+                    det_serial = str(hw.get("serial") or "").strip()
+                    if det_serial and not cam_cfg.serial:
+                        cam_cfg.serial = det_serial
+                    det_dev = str(hw.get("device") or "").strip()
+                    if det_dev:
+                        cam_cfg.device = det_dev
+                    det_port = str(hw.get("usb_port") or "").strip()
+                    if det_port:
+                        cam_cfg.usb_port = det_port
+            log_hub_event(
+                "sensor_daemon",
+                "camera_opened",
+                level="INFO",
+                summary=f"Camera {cam_cfg.cam_id} opened ({cam_cfg.driver} requested={cam_cfg.width}x{cam_cfg.height}@{cam_cfg.fps}, color={hw.get('color_profile')}, depth={hw.get('depth_profile')}, mock={self.force_mock})",
+                data={
+                    "cam_id": cam_cfg.cam_id,
+                    "driver": cam_cfg.driver,
+                    "detected_model": (hw.get("detected_model") if isinstance(hw, dict) else "") or cam_cfg.product_name,
+                    "device": cam_cfg.device,
+                    "serial": cam_cfg.serial,
+                    "usb_port": cam_cfg.usb_port,
+                    "mock": self.force_mock,
+                },
+            )
+        except Exception as exc:
+            # SDK open may have acquired the device before failing to start a stream.
+            if drv is not None:
+                try:
+                    drv.close()
+                except Exception as close_exc:
+                    self._cam_drivers[cam_cfg.cam_id] = drv
+                    log_hub_event("sensor_daemon", "camera_close_failed", level="WARNING",
+                                  summary=f"{cam_cfg.cam_id}: {close_exc}")
+            self.camera_errors[cam_cfg.cam_id] = str(exc)
+            if cam_cfg.required and not allow_required_skip:
+                log_hub_event(
+                    "sensor_daemon",
+                    "camera_open_failed",
+                    level="ERROR",
+                    summary=f"Camera {cam_cfg.cam_id} open failed (required={cam_cfg.required}): {exc}",
+                    data={"cam_id": cam_cfg.cam_id, "driver": cam_cfg.driver, "device": cam_cfg.device, "serial": cam_cfg.serial},
+                    exc=exc,
+                )
+                raise
+            log_hub_event(
+                "sensor_daemon",
+                "camera_open_failed" if cam_cfg.required else "camera_optional_skipped",
+                level="WARNING" if cam_cfg.required else "INFO",
+                summary=f"Camera {cam_cfg.cam_id} not connected (required={cam_cfg.required}): {exc}",
+                data={"cam_id": cam_cfg.cam_id, "driver": cam_cfg.driver, "device": cam_cfg.device, "serial": cam_cfg.serial},
+            )
+            if not cam_cfg.required:
+                self.skipped_optional_cameras.append(cam_cfg.cam_id)
+            return
+        ring = ShmCameraRingBuffer(
+            cam_cfg.cam_id,
+            width=cam_cfg.width,
+            height=cam_cfg.height,
+            slots=4,
+            create=True,
+            prefix=f"{self._shm_prefix}_cam",
+        )
+        self._cam_drivers[cam_cfg.cam_id] = drv
+        self.cam_rings[cam_cfg.cam_id] = ring
+        self.active_cameras.append(cam_cfg.cam_id)
+        cam_stop = threading.Event()
+        self._cam_stop_evts[cam_cfg.cam_id] = cam_stop
+        t = threading.Thread(
+            target=self._camera_loop,
+            args=(cam_cfg, drv, ring, cam_stop),
+            daemon=True,
+            name=f"rebot-cam-{cam_cfg.cam_id}",
+        )
+        t.start()
+        self._cam_threads.append(t)
+        self._cam_threads_by_id[cam_cfg.cam_id] = t
 
     def _camera_result(self) -> dict[str, Any]:
         missing = [c.cam_id for c in self._bound_cameras if c.required and c.cam_id not in self.active_cameras]
@@ -932,7 +1068,8 @@ class ReBotSensorDaemon:
                 cond.notify_all()
         self.active_cameras.clear()
         self.camera_warming.update(self.cam_rings)
-        threads = list(dict.fromkeys([*self._cam_threads, *self._cam_threads_by_id.values()]))
+        self.camera_starting.clear()
+        threads = list(dict.fromkeys([*self._camera_openers, *self._cam_threads, *self._cam_threads_by_id.values()]))
         deadline = time.monotonic() + self._cam_join_timeout_s
         for thread in threads:
             thread.join(timeout=max(0., deadline - time.monotonic()))
@@ -960,6 +1097,7 @@ class ReBotSensorDaemon:
 
     def _release_cameras_locked(self) -> None:
         self._cleanup_pending = None
+        self._camera_openers.clear()
         self._cam_threads.clear()
         self._cam_threads_by_id.clear()
         self._cam_stop_evts.clear()
@@ -994,6 +1132,9 @@ class ReBotSensorDaemon:
     def release_camera_exclusive(self, cam_id: str, timeout_s: float = 3.0) -> CameraConfig | None:
         """Stop and close a single camera driver so a dedicated worker can open the USB device exclusively."""
         with self._cam_lifecycle_lock:
+            if self.background_cameras and (cam_id in self.camera_starting or cam_id in self.camera_errors
+                                            or cam_id in self.camera_warming):
+                raise RuntimeError(f"{cam_id} 尚未就绪，请先恢复相机")
             existing = self._exclusively_released.get(cam_id)
             if existing is not None:
                 return existing.model_copy(deep=True)
@@ -1069,7 +1210,7 @@ class ReBotSensorDaemon:
             opened = False
             attempts = max(1, int(retries))
             for attempt in range(attempts):
-                drv = create_camera_driver(cam_cfg, force_mock=self.force_mock)
+                drv = self._driver(cam_cfg)
                 try:
                     drv.open()
                     opened = True
@@ -1261,12 +1402,13 @@ class ReBotSensorDaemon:
 
         try:
             with self._cam_lifecycle_lock:
-                if self._cam_threads or self._cam_drivers:
+                if self._camera_openers or self._cam_threads or self._cam_drivers:
                     raise RuntimeError("旧相机未释放，禁止重复启动")
                 self._start_cameras_locked(
                     self.profile.cameras,
-                    allow_required_skip=False,
+                    allow_required_skip=self.background_cameras,
                     skip_manual_bind=not self.force_mock,
+                    background=self.background_cameras,
                 )
 
             self.reconfigure_tactile()

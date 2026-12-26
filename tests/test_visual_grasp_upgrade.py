@@ -207,7 +207,7 @@ def test_detect_scene_objects_threshold_and_classes_mock(tmp_path: Path) -> None
 
 def test_plan_grasp_candidates_strict_engines_and_sidecup(monkeypatch: Any, tmp_path: Path) -> None:
     store = VisionGraspConfigStore(tmp_path / "vg_plan.json")
-    store.update({"grasp_algorithm": "graspnet", "use_sidecup": False})
+    store.update({"grasp_algorithm": "graspnet", "use_sidecup": False, "cup_grasp_xyz_offset_m": [0.0, 0.0, 0.0]})
     bridge, ctx = _make_runtime(tmp_path, "plan_strict", vision_config_store=store)
     try:
         # Run mock detect + OBB once to grab an actual B601-RS IK-feasible grasp template
@@ -246,13 +246,18 @@ def test_plan_grasp_candidates_strict_engines_and_sidecup(monkeypatch: Any, tmp_
         assert res_gn.data["use_sidecup"] is False
         assert calls == ["graspnet"]
 
-        # 2. Explicit use_sidecup=True adds sidecup candidate(s)
+        # Test dispatch with a deterministic candidate. The ordinary mock RGB-D
+        # scene need not meet the side-cup depth/shape gates (covered by v218).
+        def fake_sidecup(obj, **kwargs):
+            calls.append("sidecup")
+            return [make_cand("sidecup")]
+        monkeypatch.setattr("rebot_grasp_plugins.grasp_planner.estimate_sidecup_grasps", fake_sidecup)
         calls.clear()
         res_sc = plan_grasp_candidates(ctx, {"target": "blue_cup", "algorithm": "obb", "use_sidecup": True})
         assert res_sc.ok
         assert res_sc.data["use_sidecup"] is True
-        assert calls == ["obb"]
-        assert res_sc.data["raw_candidate_count"] >= 2
+        assert calls == ["sidecup", "obb"]
+        assert res_sc.data["raw_candidate_count"] == 2
 
         # 3. Strict failure: AnyGrasp unavailable must NOT silently fall back to OBB
         def fail_ag(obj: DetectedObject, **kwargs: Any) -> list[GraspCandidate]:
@@ -346,9 +351,12 @@ def test_teleop_move_ready_and_all_four_skills_home_first(tmp_path: Path) -> Non
         assert len(nodes) >= 5, f"{sk_name} missing observe-first nodes"
         assert nodes[0]["id"] == "open_jaw" and nodes[0]["plugin"] == "teleop.gripper_set"
         assert nodes[0]["params"]["action"] == "open"
-        assert nodes[1]["id"] == "move_home" and nodes[1]["plugin"] == "teleop.move_ready"
+        assert nodes[1]["id"] == nodes[0]["next"] and nodes[1]["plugin"] == "teleop.move_ready"
         assert nodes[1]["params"].get("use_vision_obs_pose") is True
         assert float(nodes[1]["params"].get("settle_s", 0.0)) > 0.0
+        if sk_name=="tabletop_bin_sorting":
+            assert nodes[2]["plugin"]=="sorting.plan_batch" and nodes[2]["params"]["rescan"]
+            continue
         assert (
             nodes[2]["id"].startswith("detect") or nodes[2]["id"].startswith("scan")
         ) and nodes[2]["plugin"] in (

@@ -107,6 +107,11 @@ export const TwinVisualGraspBar: React.FC<TwinVisualGraspBarProps> = ({
 
   return (
     <div className="rb-twin-vg-dock">
+      {snapshot?.tactile_guard?.session_id && <div className="rb-twin-safety-strip">
+        AUTO · {snapshot.tactile_guard.phase} · {snapshot.tactile_guard.target_force_adc?.toFixed(0)} ADC
+        {snapshot.tactile_guard.probe?.buckling_detected && " · 屈曲保护"}
+        {snapshot.tactile_guard.last_block_reason}
+      </div>}
       {staleCalibs.length > 0 && (
         <div className="rb-twin-safety-strip is-warn" role="alert">
           <span className="rb-twin-safety-badge">

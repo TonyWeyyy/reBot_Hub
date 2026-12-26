@@ -446,6 +446,11 @@ class TcpPivotController:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
             path = Path(session_dir) / f"tcp_pivot_trace_{stamp}.csv"
             fp = path.open("w", encoding="utf-8", newline="")
+            try:
+                from rebot_contracts.hub_logging import register_artifact
+                register_artifact("tcp_pivot_csv", path, tag=str(stamp))
+            except Exception:
+                pass
             writer = csv.writer(fp)
             writer.writerow(_TRACE_HEADER)
             fp.flush()
@@ -483,7 +488,8 @@ class TcpPivotController:
             return float(np.clip(self.config.gripper_deg, lo, hi))
         if self.config.close_gripper:
             return float(np.clip(self._closed_deg, lo, hi))
-        return float(np.clip(self._closed_deg, lo, hi))
+        anchor_g = getattr(self, "_anchor_gripper_deg", self._open_deg)
+        return float(np.clip(anchor_g, lo, hi))
 
     def set_anchor(
         self,
@@ -494,6 +500,10 @@ class TcpPivotController:
         reset_trace: bool = True,
         now_mono: float = 0.0,
     ) -> None:
+        if fb_gripper_deg is not None and math.isfinite(float(fb_gripper_deg)):
+            self._anchor_gripper_deg = float(fb_gripper_deg)
+        elif not hasattr(self, "_anchor_gripper_deg"):
+            self._anchor_gripper_deg = float(self._open_deg)
         q_arr = np.asarray(q_ref, dtype=np.float64).reshape(6).copy()
         p_v, R_v, _ = virtual_tcp_fk_and_jacobian_3d(
             self.dyn.fk_and_jacobian, q_arr, self.config.tcp_offset_xyz_m

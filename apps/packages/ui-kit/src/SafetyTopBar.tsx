@@ -123,24 +123,29 @@ export const SafetyTopBar: React.FC<SafetyTopBarProps> = ({
   // Report exact pixel bounds of draggable header regions to Qt6 native QML drag handlers
   useEffect(() => {
     if (!isQtDesktopRuntime()) return;
+    let rafId = 0;
     const syncZones = () => {
-      const brandR = brandRef.current?.getBoundingClientRect();
-      const leftR = leftRef.current?.getBoundingClientRect();
-      const rightR = rightRef.current?.getBoundingClientRect();
-      if (!leftR || !rightR) return;
-      const brandEnd = Math.round(brandR ? brandR.right : 82);
-      const centerStart = Math.round(leftR.right + 6);
-      const centerEnd = Math.round(rightR.left - 6);
-      const w = window as WinBridgeWindow;
-      if (w.__rebotSetDragZones) {
-        w.__rebotSetDragZones(brandEnd, centerStart, centerEnd);
-      } else {
-        try {
-          console.debug(`__REBOT_DRAG__:${brandEnd},${centerStart},${centerEnd}`);
-        } catch {
-          /* ignore */
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const brandR = brandRef.current?.getBoundingClientRect();
+        const leftR = leftRef.current?.getBoundingClientRect();
+        const rightR = rightRef.current?.getBoundingClientRect();
+        if (!leftR || !rightR) return;
+        const brandEnd = Math.round(brandR ? brandR.right : 82);
+        const centerStart = Math.round(leftR.right + 6);
+        const centerEnd = Math.round(rightR.left - 6);
+        const w = window as WinBridgeWindow;
+        if (w.__rebotSetDragZones) {
+          w.__rebotSetDragZones(brandEnd, centerStart, centerEnd);
+        } else {
+          try {
+            console.debug(`__REBOT_DRAG__:${brandEnd},${centerStart},${centerEnd}`);
+          } catch {
+            /* ignore */
+          }
         }
-      }
+      });
     };
     syncZones();
     const ro = new ResizeObserver(syncZones);
@@ -149,6 +154,7 @@ export const SafetyTopBar: React.FC<SafetyTopBarProps> = ({
     if (rightRef.current) ro.observe(rightRef.current);
     window.addEventListener("resize", syncZones);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener("resize", syncZones);
     };
@@ -162,14 +168,14 @@ export const SafetyTopBar: React.FC<SafetyTopBarProps> = ({
   const estop = Boolean(safety?.estop_latched);
   const m6Fault = Boolean(safety?.m6_fault_latched);
   const enabled = Boolean(safety?.motors_enabled);
-  const backendName = snapshot?.backend || "mujoco";
+  const backendName = connected ? snapshot?.backend : undefined;
   const isRealBackend = backendName === "real";
   const modeName = safety ? CONTROL_MODE_NAMES[safety.active_mode] ?? String(safety.active_mode) : "OFFLINE";
-  const maxTemp = safety?.max_mos_temp_c ?? 25.0;
+  const maxTemp = safety?.max_mos_temp_c ?? NaN;
   const recording = Boolean(snapshot?.recording?.active);
   const vram = snapshot?.vram_status;
   const vramUsedGb = Math.round((vram?.hw_used_mb || 0) / 1024);
-  const vramTotalGb = Math.max(1, Math.round((vram?.total_mb || 49140) / 1024));
+  const vramTotalGb = Math.max(1, Math.round((vram?.total_mb || 0) / 1024));
   const vramPct = Math.min(100, Math.max(10, Math.round((vramUsedGb / vramTotalGb) * 100)));
 
   return (
@@ -189,14 +195,14 @@ export const SafetyTopBar: React.FC<SafetyTopBarProps> = ({
         <span
           className={`rb-backend-badge rb-mono ${isRealBackend ? "is-real" : "is-sim"}`}
           title={
-            isRealBackend
+            !backendName ? "等待工作站实时数据" : isRealBackend
               ? "当前运行在 48V B601-RS 真实硬件后端 (can0) · Sim 模式已锁定"
               : `当前运行在仿真后端 (${backendName}) · 零真机碰撞风险`
           }
           data-no-drag="true"
         >
-          <span className={`rb-status-dot ${isRealBackend ? (estop || m6Fault ? "err" : "warn") : "ok"}`} />
-          {isRealBackend ? "REAL · CAN0" : `SIM · ${backendName.toUpperCase()}`}
+          <span className={`rb-status-dot ${!backendName ? "err" : isRealBackend ? (estop || m6Fault ? "err" : "warn") : "ok"}`} />
+          {!backendName ? "离线 · 未知" : isRealBackend ? "REAL · CAN0" : `SIM · ${backendName.toUpperCase()}`}
         </span>
 
         <span className="rb-topbar-divider" />
@@ -230,9 +236,9 @@ export const SafetyTopBar: React.FC<SafetyTopBarProps> = ({
           <span className={`rb-status-dot ${!connected || estop || m6Fault ? "err" : enabled ? "ok" : "warn"}`} />
           <span className="rb-telemetry-mode">{m6Fault && !estop ? "M6_FAULT" : modeName}</span>
           <span className="rb-cap-sep" />
-          <span className={maxTemp > 75 ? "rb-text-danger" : ""} title={`电机最高 MOS 温度 · 显存 ${vramUsedGb}/${vramTotalGb}G (${vramPct}%)`}>
+          <span className={maxTemp > 75 ? "rb-text-danger" : ""} title={!vram?.total_mb ? "实时显存未知" : `电机最高 MOS 温度 · 显存 ${vramUsedGb}/${vramTotalGb}G (${vramPct}%)`}>
             <Thermometer size={11} style={{ verticalAlign: "-1.5px", marginRight: 2 }} />
-            {isRealBackend && (!enabled || !safety?.can_feedback_fresh) ? "—" : maxTemp.toFixed(0) + "°C"}
+            {!connected || !Number.isFinite(maxTemp) || (isRealBackend && (!enabled || !safety?.can_feedback_fresh)) ? "未知" : maxTemp.toFixed(0) + "°C"}
           </span>
         </div>
       </div>

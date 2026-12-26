@@ -32,8 +32,19 @@ from typing import Any
 class _DesktopSessionLogger:
     """Zero-dependency logger for .envs/desktop writing into `<hub_root>/hub_log/<session>/desktop_qt.log`."""
 
+    _DEDUP_WINDOW_S = 60.0
+    _MAX_FILE_BYTES = 20 * 1024 * 1024
+    _BACKUP_COUNT = 3
+
     def __init__(self, hub_root: Path, *, backend: str, profile: str) -> None:
+        import re as _re
         self._lock = threading.Lock()
+        self._dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._secret_pats = (
+            (_re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1***REDACTED***"),
+            (_re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "sk-***REDACTED***"),
+            (_re.compile(r"(?i)\b(api[_-]?key|token|secret|password|x-rebot-token|x-rebot-approval)\s*([=:])\s*([^\s&;,\"'}\]]{4,})"), r"\1\2***REDACTED***"),
+        )
         env_s = os.environ.get("REBOT_LOG_SESSION_DIR", "").strip()
         if env_s:
             self.session_dir = Path(env_s).expanduser().resolve()
@@ -44,6 +55,10 @@ class _DesktopSessionLogger:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             self.session_dir = log_root / f"{ts}_desktop_{backend}"
             self.session_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                (self.session_dir / ".rebot_managed").write_text("managed_by=rebot_hub\n", encoding="utf-8")
+            except OSError:
+                pass
             latest = log_root / "latest"
             tmp = log_root / f".latest.tmp.{os.getpid()}"
             try:
@@ -62,35 +77,93 @@ class _DesktopSessionLogger:
         self.events_path.touch(exist_ok=True)
         self.log("INFO", "desktop_init", f"Qt6 desktop session attached (profile={profile}, backend={backend})")
 
+    def _redact(self, text: str) -> str:
+        out = str(text)
+        for pat, repl in self._secret_pats:
+            out = pat.sub(repl, out)
+        return out[:1200]
+
+    def _append_locked(self, target: Path, line: str) -> None:
+        import fcntl as _fcntl
+        lock_path = target.parent / f".{target.name}.lock"
+        blob = line.encode("utf-8", errors="replace")
+        with lock_path.open("a+b") as lfh:
+            try:
+                _fcntl.flock(lfh.fileno(), _fcntl.LOCK_EX)
+            except OSError:
+                pass
+            try:
+                if target.is_file() and target.stat().st_size + len(blob) > self._MAX_FILE_BYTES:
+                    for idx in range(self._BACKUP_COUNT, 0, -1):
+                        src = target if idx == 1 else target.with_name(f"{target.name}.{idx - 1}")
+                        dst = target.with_name(f"{target.name}.{idx}")
+                        if src.exists():
+                            try:
+                                os.replace(src, dst)
+                            except OSError:
+                                pass
+                with target.open("ab") as fh:
+                    fh.write(blob)
+                    fh.flush()
+            finally:
+                try:
+                    _fcntl.flock(lfh.fileno(), _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
     def log(self, level: str, event: str, message: str, data: dict[str, Any] | None = None) -> None:
         lvl = (level or "INFO").strip().upper()
         if lvl == "WARN":
             lvl = "WARNING"
+        safe_msg = self._redact(message)
+        now_mono = time.monotonic()
         now_dt = datetime.now()
         ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S") + f".{now_dt.microsecond // 1000:03d}"
-        line = f"{ts_str} | {lvl:<7s} | pid={os.getpid()} | desktop_qt | [{event}] {message}\n"
-        rec: dict[str, Any] = {
-            "ts": round(time.time(), 4),
-            "iso": now_dt.isoformat(timespec="milliseconds"),
-            "pid": os.getpid(),
-            "thread": threading.current_thread().name,
-            "level": lvl,
-            "subsystem": "desktop_qt",
-            "event": event,
-            "summary": str(message)[:1200],
-        }
-        if data:
-            rec["data"] = data
-        ev_line = json.dumps(rec, ensure_ascii=False) + "\n"
+        repeat_count = 1
+        first_iso = now_dt.isoformat(timespec="milliseconds")
         with self._lock:
+            if lvl in ("WARNING", "ERROR", "CRITICAL"):
+                sig = (lvl, event, safe_msg[:160])
+                entry = self._dedup.get(sig)
+                if entry and (now_mono - entry["last_mono"]) < self._DEDUP_WINDOW_S:
+                    entry["count"] += 1
+                    entry["last_mono"] = now_mono
+                    entry["last_iso"] = first_iso
+                    # Emit compact rollup on powers of 10 or every 20 repeats
+                    if entry["count"] not in (2, 5, 10, 20, 50, 100) and entry["count"] % 100 != 0:
+                        return
+                    repeat_count = entry["count"]
+                    first_iso = entry["first_iso"]
+                else:
+                    if len(self._dedup) > 128:
+                        self._dedup.clear()
+                    self._dedup[sig] = {"first_iso": first_iso, "last_iso": first_iso, "last_mono": now_mono, "count": 1}
+
+            suffix = f" (repeat={repeat_count}, first={first_iso})" if repeat_count > 1 else ""
+            line = f"{ts_str} | {lvl:<7s} | pid={os.getpid()} | desktop_qt | [{event}] {safe_msg}{suffix}\n"
+            rec: dict[str, Any] = {
+                "ts": round(time.time(), 4),
+                "iso": now_dt.isoformat(timespec="milliseconds"),
+                "monotonic_ns": time.monotonic_ns(),
+                "pid": os.getpid(),
+                "thread": threading.current_thread().name,
+                "level": lvl,
+                "subsystem": "desktop_qt",
+                "event": event,
+                "summary": safe_msg + suffix,
+                "log_session_id": self.session_dir.name,
+            }
+            payload = dict(data) if data else {}
+            if repeat_count > 1:
+                payload.update({"repeat_count": repeat_count, "first_iso": first_iso})
+            if payload:
+                rec["data"] = payload
+            ev_line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
             try:
-                with self.qt_log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line)
+                self._append_locked(self.qt_log_path, line)
                 if lvl in ("WARNING", "ERROR", "CRITICAL"):
-                    with self.err_log_path.open("a", encoding="utf-8") as efh:
-                        efh.write(line)
-                with self.events_path.open("a", encoding="utf-8") as jfh:
-                    jfh.write(ev_line)
+                    self._append_locked(self.err_log_path, line)
+                self._append_locked(self.events_path, ev_line)
             except OSError:
                 pass
 
@@ -317,6 +390,10 @@ Window {
 
     Connections {
         target: bridge
+        function onStartupMessage(content) {
+            win.pageReady = false
+            wv.loadHtml(content, "about:blank")
+        }
         function onNavigateRequested(uri) {
             wv.url = uri
         }
@@ -341,7 +418,7 @@ Window {
     }
     Shortcut {
         sequence: "Ctrl+R"
-        onActivated: wv.reloadAndBypassCache()
+        onActivated: bridge.retryStartup()
     }
 
     WebEngineView {
@@ -374,7 +451,13 @@ Window {
             }
         }
 
+        onUrlChanged: if (String(url) === "about:blank#retry" && bridge) bridge.retryStartup()
         onLoadingChanged: function(loadRequest) {
+            if (bridge && loadRequest.status === WebEngineView.LoadFailedStatus && String(loadRequest.url).indexOf("http") === 0) {
+                win.pageReady = false
+                wv.loadHtml(bridge.splashHtml(), "about:blank")
+                bridge.retryStartup()
+            }
             if (loadRequest.status === WebEngineView.LoadSucceededStatus && bridge) {
                 win.pageReady = String(loadRequest.url).indexOf("http") === 0
                 bridge.syncDisplayHz()
@@ -765,6 +848,7 @@ def main() -> None:
         """Bridges QML window lifecycle, dynamic OS refresh-rate tracking, and drop-proof backend teardown."""
 
         navigateRequested = pyqtSignal(str)
+        startupMessage = pyqtSignal(str)
         evalJsRequested = pyqtSignal(str)
 
         def __init__(
@@ -780,6 +864,8 @@ def main() -> None:
             self._hz = clamp_display_hz(initial_hz)
             self._pacer_code = build_dynamic_hz_pacer_js(self._hz)
             self._backend_proc = managed_backend_proc
+            self._retry = threading.Event()
+            self._startup_lock = threading.Lock()
             self._logger = session_logger
             self._closing = False
             self._win: Any = None
@@ -813,7 +899,9 @@ def main() -> None:
             if hasattr(win, "screen") and win.screen() is not None:
                 self._bind_screen(win.screen())
 
+            from desktop_startup import monitor_backend
             threading.Thread(target=self._wait_and_load_url, daemon=True).start()
+            threading.Thread(target=monitor_backend, args=(self,), daemon=True).start()
 
         def _bind_screen(self, screen: Any) -> None:
             if self._bound_screen is screen:
@@ -839,21 +927,18 @@ def main() -> None:
             self._pacer_code = build_dynamic_hz_pacer_js(hz)
             self.syncDisplayHz()
 
+        @pyqtSlot()
+        def retryStartup(self) -> None:
+            self._retry.set()
+            threading.Thread(target=self._wait_and_load_url, daemon=True).start()
+
         def _wait_and_load_url(self) -> None:
-            health_url = f"{self.url}/api/health"
-            bust_url = f"{self.url}/?_ts={int(time.time())}"
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline and not self._closing:
+            from desktop_startup import wait_ready
+            if self._startup_lock.acquire(False):
                 try:
-                    with urllib.request.urlopen(health_url, timeout=1.0) as resp:
-                        if resp.status == 200:
-                            self.navigateRequested.emit(bust_url)
-                            return
-                except Exception:
-                    pass
-                time.sleep(0.20)
-            if not self._closing:
-                self.navigateRequested.emit(bust_url)
+                    wait_ready(self, args.backend, args.profile, self.startupMessage.emit, self.navigateRequested.emit)
+                finally:
+                    self._startup_lock.release()
 
         @pyqtSlot()
         def triggerEstop(self) -> None:
@@ -906,40 +991,10 @@ def main() -> None:
 
     backend_proc: subprocess.Popen[bytes] | None = None
     if not args.attach_only:
-        import json as _json
-
-        already_up = False
-        try:
-            with urllib.request.urlopen(f"{url.rstrip('/')}/api/health", timeout=0.6) as resp:
-                if resp.status == 200:
-                    payload = _json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
-                    live_backend = str(payload.get("backend", ""))
-                    if live_backend and live_backend != args.backend:
-                        print(
-                            f"[ReBot Desktop] ERROR: Port {args.port} already hosts backend='{live_backend}', "
-                            f"refusing to silently attach requested backend='{args.backend}'. "
-                            f"Stop the existing process or pass --port / --attach-only.",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        sys.exit(2)
-                    if payload.get("rt_connected") is False:
-                        live_pid = payload.get("pid", "unknown")
-                        print(
-                            f"[ReBot Desktop] ERROR: Existing backend on port {args.port} (pid={live_pid}, "
-                            f"backend='{live_backend or args.backend}') has a disconnected RT daemon; "
-                            f"refusing to silently attach. Stop the existing process and restart.",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        sys.exit(2)
-                    already_up = True
-        except SystemExit:
-            raise
-        except Exception:
-            already_up = False
-
-        if not already_up:
+        from desktop_startup import reserve_startup
+        # Keep this descriptor alive until process teardown has completed.
+        launch_guard = reserve_startup(args.port)
+        if launch_guard is not None:
             use_real_sensors = bool(args.real_sensors or args.backend == "real")
             rebot_bin = hub_root / ".envs" / "hub" / "bin" / "rebot"
             cmd = [
@@ -1007,23 +1062,6 @@ def main() -> None:
                 except OSError:
                     time.sleep(0.1)
 
-    def _sweep_owned_ipc_artifacts() -> None:
-        # Sweep stale POSIX SHM & Unix sockets left behind only after our backend process group is dead
-        shm_dir = Path("/dev/shm")
-        if shm_dir.is_dir():
-            for p in shm_dir.glob("rebot_shm_*"):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        sock_dir = Path("/tmp/rebot_hub")
-        if sock_dir.is_dir():
-            for p in sock_dir.glob("*.sock"):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
     try:
         app.exec()
     finally:
@@ -1070,8 +1108,22 @@ def main() -> None:
                 except Exception:
                     pass
             _wait_port_free(args.port, timeout_s=4.0)
-            _sweep_owned_ipc_artifacts()
-        dlog.log("INFO", "desktop_teardown_complete", "Desktop shell and backend teardown finished cleanly")
+            # IPC owners unlink their own resources. Other workstations may still be live.
+        backend_rc = backend_proc.returncode if backend_proc is not None else None
+        if backend_rc not in (None, 0):
+            dlog.log(
+                "WARNING",
+                "desktop_exit_abnormal",
+                f"Backend exited with non-zero code {backend_rc}",
+                data={"backend_returncode": backend_rc},
+            )
+        else:
+            dlog.log(
+                "INFO",
+                "desktop_teardown_complete",
+                "Desktop shell and backend teardown finished cleanly",
+                data={"backend_returncode": backend_rc},
+            )
 
 
 if __name__ == "__main__":

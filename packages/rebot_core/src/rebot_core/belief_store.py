@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import Any
@@ -35,6 +36,7 @@ class BeliefStore:
         self.grasp_target_id: int | None = None
         self.grasp_target_label: str = ""
         self.held_object: str | None = None
+        self.held_geometry = None
         self.shadow_trajectory: list[list[float]] = []
         self.shadow_tcp_path: list[list[float]] = []
         self.twin_rehearsal: dict[str, Any] | None = None
@@ -62,6 +64,24 @@ class BeliefStore:
 
     def update_detections(self, objects: list[DetectedObject]) -> None:
         with self._lock:
+            if self.grasp_target_id is not None:
+                # A numeric detection ID can be reused by the next frame.
+                # Invalidate cached poses and rehearsal together on identity
+                # loss or physical drift (>2 cm position / >2.5 cm size), while
+                # tolerating normal sub-centimeter real RGB-D jitter.
+                def _same_physical_target(a: DetectedObject, b: DetectedObject) -> bool:
+                    if a.label != b.label or a.color_tag != b.color_tag:
+                        return False
+                    pos_d = math.dist(a.position_base_m, b.position_base_m)
+                    size_d = max(abs(x - y) for x, y in zip(a.size_3d_m, b.size_3d_m))
+                    return pos_d <= 0.020 and size_d <= 0.025
+
+                before = self.get_object_by_id_or_label(self.grasp_target_id)
+                after = [o for o in objects if o.obj_id == self.grasp_target_id]
+                if before is None or len(after) != 1 or not _same_physical_target(before, after[0]):
+                    self.update_grasps([])
+                    self.clear_twin_rehearsal()
+                    self.clear_shadow_trajectory()
             self.detected_objects = list(objects)
             valid_ids = {int(o.obj_id) for o in self.detected_objects}
             for k in list(self._detection_masks.keys()):
@@ -115,19 +135,14 @@ class BeliefStore:
         with self._lock:
             self.grasp_candidates = list(candidates)
             self.selected_grasp = selected or (candidates[0] if candidates else None)
-            if not candidates:
-                self.grasp_target_id = None
-                self.grasp_target_label = ""
-            else:
-                if target_obj_id is not None:
-                    self.grasp_target_id = int(target_obj_id)
-                if target_label:
-                    self.grasp_target_label = str(target_label)
+            self.grasp_target_id = int(target_obj_id) if candidates and target_obj_id is not None else None
+            self.grasp_target_label = str(target_label) if candidates and target_label else ""
             self.last_updated_ns = time.monotonic_ns()
 
     def set_held_object(self, label: str | None) -> None:
         with self._lock:
             self.held_object = label
+            self.held_geometry = None
             self.last_updated_ns = time.monotonic_ns()
 
     def set_shadow_trajectory(

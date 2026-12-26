@@ -35,6 +35,7 @@ class WorldWatcher:
         hz: float = 3.0,
         on_tick: Any = None,
         vision_config_store: VisionGraspConfigStore | None = None,
+        should_yield_fn: Any = None,
     ) -> None:
         self.registry = registry
         self.bridge = bridge
@@ -45,24 +46,28 @@ class WorldWatcher:
         self.hz = max(0.5, min(10.0, float(hz)))
         self._on_tick = on_tick
         self.vision_config_store = vision_config_store
+        self._should_yield_fn = should_yield_fn
         self.last_detector_backend: str = "mock"
         self.last_planner_layer: str = "obb"
         self.last_planner_diagnostic: str = ""
 
         self._lock = threading.RLock()
         self._scan_lock = threading.Lock()
-        self._enabled = True
+        # Strict on-demand mode: never load/run YOLOE on Hub startup.
+        self._enabled = False
+        self._owner = ""
         self._stop_evt = threading.Event()
         self._wake_evt = threading.Event()
         self._pending_scan: dict[str, Any] | None = None
         self._thread: threading.Thread | None = None
         self._tick_count = 0
-        self._paused_reason = ""
+        self._paused_reason = "on_demand_idle"
         self._suspend_depth = 0
         self._suspend_reason = ""
         self._last_tick_ts = 0.0
         self._last_objects_count = 0
         self._last_grasps_count = 0
+        self._last_manual_scan_ts = 0.0
 
     def start(self) -> None:
         with self._lock:
@@ -93,13 +98,100 @@ class WorldWatcher:
             }
         self._wake_evt.set()
 
-    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+    def _clear_belief_overlays(self) -> None:
+        try:
+            if hasattr(self.belief, "update_detections"):
+                self.belief.update_detections([])
+            elif hasattr(self.belief, "detected_objects"):
+                self.belief.detected_objects = []
+            if hasattr(self.belief, "update_grasps"):
+                self.belief.update_grasps([])
+            if hasattr(self.belief, "clear_twin_rehearsal"):
+                self.belief.clear_twin_rehearsal()
+            if hasattr(self.belief, "clear_shadow_trajectory"):
+                self.belief.clear_shadow_trajectory()
+        except Exception:
+            pass
+        if callable(self._on_tick):
+            try:
+                self._on_tick()
+            except Exception:
+                pass
+
+    def clear_detections(self) -> dict[str, Any]:
+        with self._lock:
+            self._pending_scan = None
+            self._last_objects_count = 0
+            self._last_grasps_count = 0
+            self._last_manual_scan_ts = 0.0
+            self.last_planner_diagnostic = ""
+        self._clear_belief_overlays()
+        return self.status_dict()
+
+    def pause(self, reason: str = "paused") -> None:
+        with self._lock:
+            self._suspend_depth += 1
+            if reason:
+                self._suspend_reason = str(reason)
+            self._paused_reason = f"suspended:{self._suspend_reason}"
+
+    def resume(self) -> None:
+        with self._lock:
+            self._suspend_depth = max(0, self._suspend_depth - 1)
+            if self._suspend_depth == 0:
+                self._suspend_reason = ""
+                if str(self._paused_reason).startswith("suspended:"):
+                    self._paused_reason = "on_demand_idle" if not self._enabled else ""
+
+    def activate_for(
+        self,
+        owner: str,
+        *,
+        trigger_scan: bool = False,
+        run_selected_planner: bool = True,
+        target_query: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._enabled = True
+            self._owner = str(owner or "active")
+            self._paused_reason = ""
+        if trigger_scan:
+            self.request_scan_soon(
+                run_selected_planner=run_selected_planner,
+                target_query=target_query,
+            )
+        return self.status_dict()
+
+    def deactivate(self, *, owner: str = "", clear_belief: bool = True) -> dict[str, Any]:
+        with self._lock:
+            if owner and self._owner and self._owner != owner:
+                return self.status_dict()
+            self._enabled = False
+            self._owner = ""
+            self._pending_scan = None
+            self._paused_reason = "on_demand_idle"
+            self._last_objects_count = 0
+            self._last_grasps_count = 0
+            self.last_planner_diagnostic = ""
+        if clear_belief:
+            self._clear_belief_overlays()
+        return self.status_dict()
+
+    def set_enabled(self, enabled: bool, *, clear_belief: bool = False) -> dict[str, Any]:
         with self._lock:
             self._enabled = bool(enabled)
             if not self._enabled:
+                self._owner = ""
+                self._pending_scan = None
                 self._paused_reason = "manually_disabled"
+                if clear_belief:
+                    self._last_objects_count = 0
+                    self._last_grasps_count = 0
             else:
+                self._owner = self._owner or "manual"
                 self._paused_reason = ""
+        if not enabled and clear_belief:
+            self._clear_belief_overlays()
         return self.status_dict()
 
     @contextmanager
@@ -149,7 +241,11 @@ class WorldWatcher:
                     return self.status_dict()
                 if not self._enabled:
                     with self._lock:
-                        self._paused_reason = "manually_disabled"
+                        self._paused_reason = self._paused_reason or "on_demand_idle"
+                    return self.status_dict()
+                if callable(self._should_yield_fn) and self._should_yield_fn():
+                    with self._lock:
+                        self._paused_reason = "exclusive_feature_active"
                     return self.status_dict()
                 arm_block = self._arm_idle_block_reason()
                 if arm_block:
@@ -268,9 +364,11 @@ class WorldWatcher:
                 if callable(self._on_tick):
                     self._on_tick()
                 with self._lock:
-                    self._paused_reason = ""
+                    self._paused_reason = "" if self._enabled else "on_demand_idle"
                     self._tick_count += 1
                     self._last_tick_ts = time.time()
+                    if force:
+                        self._last_manual_scan_ts = self._last_tick_ts
                     self._last_objects_count = len(objs)
                     self._last_grasps_count = len(self.belief.grasp_candidates)
             except Exception as exc:
@@ -306,6 +404,7 @@ class WorldWatcher:
         with self._lock:
             return {
                 "enabled": self._enabled,
+                "owner": self._owner,
                 "running": bool(self._thread is not None and self._thread.is_alive()),
                 "paused": bool(self._paused_reason),
                 "paused_reason": self._paused_reason,
@@ -315,4 +414,5 @@ class WorldWatcher:
                 "last_tick_ts": self._last_tick_ts,
                 "last_objects_count": self._last_objects_count,
                 "last_grasps_count": self._last_grasps_count,
+                "has_manual_detections": bool(self._last_manual_scan_ts > 0.0 and len(self.belief.detected_objects) > 0),
             }

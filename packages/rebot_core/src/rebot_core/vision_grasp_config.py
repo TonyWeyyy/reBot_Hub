@@ -46,6 +46,21 @@ VALID_GRASP_ALGORITHMS: tuple[str, ...] = ("obb", "graspnet", "anygrasp")
 VALID_ACTION_MODES: tuple[str, ...] = ("pick_only", "pick_and_place")
 VALID_MOTION_SPEEDS: tuple[str, ...] = ("slow", "standard", "fast", "turbo")
 
+ORIGINAL_CUP_GRASP_XYZ_OFFSET_M: list[float] = [-0.015, 0.0, 0.015]
+ORIGINAL_CUP_RADIAL_BIAS_M: float = -0.010
+ORIGINAL_CUP_SENSOR_PAD_OFFSET_M: float = 0.0171
+
+DEFAULT_VISION_GRASP_ADVANCED: dict[str, Any] = {
+    "workspace_max_radius_m": 0.42,
+    "grasp_xyz_offset_m": [0.0, 0.0, 0.0],
+    "cup_grasp_xyz_offset_m": list(ORIGINAL_CUP_GRASP_XYZ_OFFSET_M),
+    "cup_radial_bias_m": ORIGINAL_CUP_RADIAL_BIAS_M,
+    "place_xyz_offset_m": [0.0, 0.0, 0.0],
+    "grasp_depth_bias_m": 0.0,
+    "table_clearance_m": 0.010,
+    "cbf_enabled": True,
+}
+
 VISION_GRASP_SPEED_PRESETS: dict[str, dict[str, Any]] = {
     "slow": {
         "key": "slow",
@@ -200,10 +215,18 @@ class VisionGraspConfigStore:
             "workspace_min_m": [0.08, -0.30, 0.02],
             "workspace_max_m": [0.42, 0.35, 0.55],
             "grasp_xyz_offset_m": [0.0, 0.0, 0.0],
+            "cup_grasp_xyz_offset_m": list(ORIGINAL_CUP_GRASP_XYZ_OFFSET_M),
+            "cup_radial_bias_m": ORIGINAL_CUP_RADIAL_BIAS_M,
             "place_xyz_offset_m": [0.0, 0.0, 0.0],
             "grasp_depth_bias_m": 0.0,
             "table_clearance_m": 0.010,
-            "force_tier": "auto",
+            "force_control_mode": "tiered",
+            "last_force_tier": "L4_standard",
+            "force_tier": "L4_standard",
+            "stepless_target_force_adc": None,
+            "gravity_feedforward_enabled": False,
+            "vlm_prior_enabled": True,
+            "auto_grasp_overrides": {},
             "cbf_enabled": True,
             "confirm_rehearsal": True,
             "observation_pose_rad": None,
@@ -234,6 +257,7 @@ class VisionGraspConfigStore:
         # v2.0 policy: NEVER persist selected_target to disk (user must always set target explicitly).
         payload = dict(self._data)
         payload["selected_target"] = ""
+        payload["stepless_target_force_adc"] = None
         tmp = self._path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._path)
@@ -273,7 +297,13 @@ class VisionGraspConfigStore:
             self._data["destination"] = str(patch["destination"]).strip()
         if "workspace_max_radius_m" in patch and patch["workspace_max_radius_m"] is not None:
             self._data["workspace_max_radius_m"] = round(max(0.18, min(0.50, float(patch["workspace_max_radius_m"]))), 3)
-        for vec_key in ("workspace_min_m", "workspace_max_m", "grasp_xyz_offset_m", "place_xyz_offset_m"):
+        for vec_key in (
+            "workspace_min_m",
+            "workspace_max_m",
+            "grasp_xyz_offset_m",
+            "cup_grasp_xyz_offset_m",
+            "place_xyz_offset_m",
+        ):
             raw_v = patch.get(vec_key)
             if isinstance(raw_v, (list, tuple)) and len(raw_v) == 3:
                 try:
@@ -286,14 +316,39 @@ class VisionGraspConfigStore:
                         self._data[vec_key] = vals
                 except Exception:
                     pass
+        if "cup_radial_bias_m" in patch and patch["cup_radial_bias_m"] is not None:
+            self._data["cup_radial_bias_m"] = round(max(-0.03, min(0.03, float(patch["cup_radial_bias_m"]))), 4)
         if "grasp_depth_bias_m" in patch and patch["grasp_depth_bias_m"] is not None:
             self._data["grasp_depth_bias_m"] = round(max(-0.03, min(0.03, float(patch["grasp_depth_bias_m"]))), 4)
         if "table_clearance_m" in patch and patch["table_clearance_m"] is not None:
             self._data["table_clearance_m"] = round(max(0.002, min(0.06, float(patch["table_clearance_m"]))), 4)
-        if "force_tier" in patch and patch["force_tier"] is not None:
-            ft = str(patch["force_tier"]).strip()
-            if ft in ("auto", "L1_ultra_soft", "L2_soft", "L3_gentle", "L4_standard", "L5_firm", "L6_max"):
-                self._data["force_tier"] = ft
+        if patch.get("force_tier") is not None or patch.get("force_control_mode") is not None:
+            from rebot_contracts.v13 import resolve_force, normalize_tier
+            tier = resolve_force(patch, self._data)
+            if not persist and patch.get("last_force_tier"):
+                last = normalize_tier(patch["last_force_tier"])
+                if last != "auto":
+                    self._data["last_force_tier"] = last
+            if tier != "auto":
+                self._data["last_force_tier"] = tier
+            self._data.update(force_tier=tier, force_control_mode="stepless" if tier == "auto" else "tiered",
+                              stepless_target_force_adc=None)
+        if "stepless_target_force_adc" in patch and persist:
+            target = patch["stepless_target_force_adc"]
+            if target is not None and (
+                not 300 <= float(target) <= 12500 or self._data["force_tier"] != "auto"
+            ):
+                raise ValueError("手动目标力要求 AUTO 且在 300–12500 ADC")
+            self._data["stepless_target_force_adc"] = None if target is None else float(target)
+        for key in ("gravity_feedforward_enabled", "vlm_prior_enabled"):
+            if key in patch and isinstance(patch[key], bool):
+                self._data[key] = patch[key]
+        if "auto_grasp_overrides" in patch:
+            from rebot_contracts import AutoGraspConfig
+
+            self._data["auto_grasp_overrides"] = AutoGraspConfig.model_validate(
+                patch["auto_grasp_overrides"]
+            ).model_dump(exclude_unset=True)
         if "cbf_enabled" in patch and patch["cbf_enabled"] is not None:
             self._data["cbf_enabled"] = bool(patch["cbf_enabled"])
         if "confirm_rehearsal" in patch and patch["confirm_rehearsal"] is not None:
@@ -350,6 +405,13 @@ class VisionGraspConfigStore:
         if persist:
             self._save_unlocked()
 
+    def consume_stepless_target(self) -> float | None:
+        """Take a pending manual target once, immediately before a real AUTO close."""
+        with self._lock:
+            target = self._data["stepless_target_force_adc"]
+            self._data["stepless_target_force_adc"] = None
+            return target
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             snap = copy.deepcopy(self._data)
@@ -380,6 +442,16 @@ class VisionGraspConfigStore:
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            if patch.get("reset_advanced"):
+                self._apply_patch_unlocked(copy.deepcopy(DEFAULT_VISION_GRASP_ADVANCED), persist=False)
+            if patch.get("reset_cup_params"):
+                self._apply_patch_unlocked(
+                    {
+                        "cup_grasp_xyz_offset_m": list(ORIGINAL_CUP_GRASP_XYZ_OFFSET_M),
+                        "cup_radial_bias_m": ORIGINAL_CUP_RADIAL_BIAS_M,
+                    },
+                    persist=False,
+                )
             if patch.get("reset_classes"):
                 self._data["classes"] = list(DEFAULT_VISION_GRASP_CLASSES)
             if patch.get("add_classes"):
@@ -392,7 +464,12 @@ class VisionGraspConfigStore:
                 new_name = str(rn.get("new") or rn.get("to") or "").strip()
                 if old_name and new_name:
                     self.rename_class(old_name, new_name)
-            self._apply_patch_unlocked(patch, persist=True)
+            previous = copy.deepcopy(self._data)
+            try:
+                self._apply_patch_unlocked(patch, persist=True)
+            except (ValueError, TypeError, OSError):
+                self._data = previous
+                raise
             return copy.deepcopy(self._data)
 
     def add_classes(self, items: list[str]) -> dict[str, Any]:

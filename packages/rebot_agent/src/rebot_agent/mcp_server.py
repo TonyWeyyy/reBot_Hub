@@ -47,6 +47,8 @@ def create_rebot_mcp_server(
             except Exception as exc:
                 return json.dumps({"ok": False, "error": f"Invalid params_json: {exc}"}, ensure_ascii=False)
             mode = ExecutionMode(execution_mode) if execution_mode in ExecutionMode._value2member_map_ else default_execution_mode
+            if bridge.backend_name == "real" and mode != ExecutionMode.REAL_DRY_RUN:
+                return json.dumps({"ok": False, "error": "local_confirmation_required"})
             ctx = PluginExecutionContext(
                 bridge=bridge,
                 belief=belief,

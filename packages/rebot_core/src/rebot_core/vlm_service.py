@@ -89,6 +89,117 @@ class VLMService:
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[str] | None = None
         self._last_error = ""
+        self._health_cache = (0.,{})
+        self._inference = threading.BoundedSemaphore(1)
+
+    def assess_physical_grasp(self, label, size_3d_m=None, rgb_u8=None, *, timeout_s=1.85):
+        """One deadline across providers. A late worker has no reference to a live grasp."""
+        from rebot_contracts import GraspPrior
+
+        name = label.lower()
+        fragile = any(k in name for k in _FRAGILE_KEYWORDS)
+        tiny = bool(size_3d_m is not None and min(size_3d_m) < 0.025)
+        rigid = any(k in name for k in _HEAVY_RIGID_KEYWORDS)
+        fallback = GraspPrior(
+            firmness=0.15 if fragile or tiny else 0.6 if rigid else 0.35,
+            fragility=4 if fragile or tiny else 3,
+        )
+        if timeout_s <= 0 or not self._inference.acquire(False):
+            return fallback
+        done = threading.Event()
+        result = []
+        deadline = time.monotonic() + min(1.85, timeout_s)
+
+        def request():
+            try:
+                if self._health_cache[0] < time.monotonic():
+                    self._health_cache = (time.monotonic() + 5, self.health_local(0.25))
+                models = self._health_cache[1].get("models") or []
+                providers = [("local", self.vllm_url, "", models[0])] if models else []
+                # Cloud is opt-in even when credentials are present.
+                if os.getenv("REBOT_GRASP_CLOUD") == "1":
+                    for name, url, key, model in (
+                        (
+                            "dashscope",
+                            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                            "DASHSCOPE_API_KEY",
+                            "qwen-vl-plus",
+                        ),
+                        (
+                            "gemini",
+                            "https://generativelanguage.googleapis.com/v1beta/openai",
+                            "GEMINI_API_KEY",
+                            "gemini-2.5-flash",
+                        ),
+                        (
+                            "openai",
+                            os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+                            "OPENAI_API_KEY",
+                            os.getenv("REBOT_GRASP_MODEL", "gpt-4o-mini"),
+                        ),
+                    ):
+                        if os.getenv(key) and url.startswith("https://"):
+                            providers.append((name, url, os.environ[key], model))
+                content = [
+                    dict(
+                        type="text",
+                        text="Estimate physical properties. Return only JSON with firmness (0..1), fragility (integer 1..5, 5 most fragile), friction_mu (0.1..1). Object: "
+                        + json.dumps([label, size_3d_m]),
+                    )
+                ]
+                if rgb_u8 is not None and providers:
+                    import cv2
+
+                    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR))
+                    if ok:
+                        content.append(
+                            dict(
+                                type="image_url",
+                                image_url=dict(
+                                    url="data:image/jpeg;base64," + base64.b64encode(buf).decode()
+                                ),
+                            )
+                        )
+                for source, url, key, model in providers:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        headers = {"Content-Type": "application/json"}
+                        if key:
+                            headers["Authorization"] = "Bearer " + key
+                        req = urllib.request.Request(
+                            url.rstrip("/") + "/chat/completions",
+                            json.dumps(
+                                dict(
+                                    model=model,
+                                    messages=[dict(role="user", content=content)],
+                                    temperature=0,
+                                    max_tokens=120,
+                                )
+                            ).encode(),
+                            headers,
+                        )
+                        with urllib.request.urlopen(req, timeout=min(remaining, 1.1)) as resp:
+                            raw = json.loads(resp.read(65536))["choices"][0]["message"]["content"]
+                        obj = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
+                        result.append(
+                            GraspPrior(
+                                source=source,
+                                firmness=obj["firmness"],
+                                fragility=max(fallback.fragility, obj["fragility"]),
+                                friction_mu=obj["friction_mu"],
+                            )
+                        )
+                        return
+                    except (ValueError, TypeError, KeyError, IndexError, OSError):
+                        continue
+            finally:
+                self._inference.release()
+                done.set()
+
+        threading.Thread(target=request, daemon=True, name="grasp-prior").start()
+        return result[0] if done.wait(max(0, deadline - time.monotonic())) and result else fallback
 
     def health_local(self, timeout_s: float = 0.4) -> dict[str, Any]:
         req = urllib.request.Request(f"{self.vllm_url}/models", method="GET")

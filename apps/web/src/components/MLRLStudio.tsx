@@ -93,6 +93,8 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
   // RL controls
   const [rlEngine, setRlEngine] = useState<"sim2real_ppo_sac" | "hil_serl_online" | "bc_to_rl_finetune">("sim2real_ppo_sac");
   const [actionMode, setActionMode] = useState<"residual_osc" | "delta_tcp" | "residual_over_bc" | "delta_q">("residual_osc");
+  const [warmstartBcId, setWarmstartBcId] = useState<string>("");
+  const [arm102SerialPort, setArm102SerialPort] = useState<string>("/dev/ttyUSB0");
   const [activeGauntlet, setActiveGauntlet] = useState<GauntletReport | null>(null);
 
   const refreshAll = useCallback(async () => {
@@ -608,11 +610,16 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
       {/* Card 2: RL Training + T0-T3 Gauntlet Gate + 1-Click PolicyPlugin Registration */}
       <div className="rb-card">
         <div className="rb-card-head">
-          <span className="rb-card-title">
-            <Brain size={14} className="rb-text-accent" />
-            同构 Sim/Real RL 训练 · T0–T3 Sim2Real Gauntlet 门禁 · 一键注册 Agent 插件 (D18)
-          </span>
-          <span className="rb-pill rb-mono">L0 SafeActionWrapper: r≤0.42m · F≤3200</span>
+            <span className="rb-card-title">
+              <Brain size={14} className="rb-text-accent" />
+              同构 Sim/Real RL 训练 · T0–T3 Sim2Real Gauntlet 门禁 · 一键注册 Agent 插件 (D18)
+            </span>
+            <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+              <span className="rb-pill rb-pill-warn rb-mono" title="当前内置轻量闭环训练器仅输出合成曲线/演示检查点，正式训练请切换到隔离 Worker">
+                合成演示训练器
+              </span>
+              <span className="rb-pill rb-mono">L0 SafeActionWrapper: r≤0.42m · F≤3200</span>
+            </div>
         </div>
 
         <div className="rb-row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -647,6 +654,21 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
             <option value="residual_over_bc">动作空间: residual_over_bc</option>
             <option value="delta_q">动作空间: delta_q</option>
           </select>
+          {rlEngine === "bc_to_rl_finetune" && (
+            <select
+              className="rb-select rb-mono"
+              aria-label="热启动 BC 检查点"
+              value={warmstartBcId}
+              onChange={(e) => setWarmstartBcId(e.target.value)}
+            >
+              <option value="">热启动 BC 模型（可选/默认最新）</option>
+              {(mlops?.jobs ?? []).map((jb) => (
+                <option key={jb.job_id} value={jb.job_id}>
+                  {jb.job_id} ({jb.policy_arch.toUpperCase()})
+                </option>
+              ))}
+            </select>
+          )}
           <button
             className="rb-btn rb-btn-primary"
             disabled={Boolean(busy)}
@@ -656,6 +678,7 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
                   task_name: "pick_blue_cup_residual",
                   engine: rlEngine,
                   action_mode: actionMode,
+                  warmstart_bc_id: rlEngine === "bc_to_rl_finetune" ? warmstartBcId : "",
                   total_iterations: 8,
                   synchronous: true,
                 });
@@ -885,11 +908,26 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
                     </td>
                     <td>
                       <div className="rb-row" style={{ gap: 4, flexWrap: "nowrap" }}>
+                        {d.device_id === "arm102_leader" && (
+                          <input
+                            className="rb-input rb-mono"
+                            style={{ width: 108, padding: "2px 6px", fontSize: 11 }}
+                            title="ARM102 主从臂 USB 串口路径（如 /dev/ttyUSB0 或 /dev/ttyACM0）"
+                            placeholder="/dev/ttyUSB0"
+                            value={arm102SerialPort}
+                            onChange={(e) => setArm102SerialPort(e.target.value)}
+                          />
+                        )}
                         <button
                           className="rb-mini-btn"
                           disabled={Boolean(busy)}
                           onClick={() =>
                             void runAction(`arm_${d.device_id}`, async () => {
+                              if (!d.armed && isRealBackend) {
+                                const msg = `即将武装真机遥操设备「${d.label}」，请确认主从姿态已对齐（角差 ≤ 8°）且周围无障碍。`;
+                                const ok = onConfirm ? await onConfirm({ title: "真机遥操武装确认", description: msg, tone: "danger" }) : window.confirm(msg);
+                                if (!ok) return;
+                              }
                               const res = await client.armTeleopDevice({ device_id: d.device_id, arm: !d.armed });
                               setTeleopDevices(res.devices);
                               setNotice(res.summary);
@@ -904,7 +942,13 @@ export const MLRLStudio: React.FC<MLRLStudioProps> = ({
                             disabled={Boolean(busy)}
                             onClick={() =>
                               void runAction(`stream_${d.device_id}`, async () => {
-                                const res = await client.startTeleopStream(d.device_id);
+                                if (isRealBackend) {
+                                  const msg = `即将启动「${d.label}」硬件拉流并驱动机械臂跟随（经 v15 5-Line 限速过滤），确认继续？`;
+                                  const ok = onConfirm ? await onConfirm({ title: "真机遥操拉流确认", description: msg, tone: "danger" }) : window.confirm(msg);
+                                  if (!ok) return;
+                                }
+                                const serial = d.device_id === "arm102_leader" ? arm102SerialPort.trim() : "";
+                                const res = await client.startTeleopStream(d.device_id, serial);
                                 setTeleopHw(res.hardware);
                                 setNotice(`已启动 ${d.label} 硬件采集线程（全量经 v15 5-Line 限速过滤）。`);
                               })

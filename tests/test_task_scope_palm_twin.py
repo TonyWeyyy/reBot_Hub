@@ -50,8 +50,12 @@ def test_rt_ordinary_motion_exempt_and_protected_start_refused(profile,tmp_path,
         fb = rt.backend.read_feedback()
         assert min(rt.right_wall.clearances(fb.q_act)) < 0
         assert not rt._observe_wall(fb,fb.q_act,fb.dq_act,.005)
-        with pytest.raises(RuntimeError,match="right_wall"):
-            rt.acquire_lease("grasp_pick",ControlMode.TRAJ_TRACK)
+        lease_cal = rt.acquire_lease("gravity_comp_test", ControlMode.TRAJ_TRACK)
+        assert rt._guarded
+        rt.release_lease(lease_cal.lease_id)
+        grasp = rt.acquire_lease("grasp_pick",ControlMode.TRAJ_TRACK)
+        assert not rt._guarded
+        rt.release_lease(grasp.lease_id)
         for name in ("auto_handeye_calib","palm_follow_v14_home","digital_twin_v15"):
             lease = rt.acquire_lease(name,ControlMode.TRAJ_TRACK)
             assert rt.get_safety_status().motion_safety_scope == "normal"
@@ -187,8 +191,7 @@ def test_camera_mode_restored(profile,fail_fast):
 
 def test_original_palm_limits(profile):
     cfg=_load_v14_cfg_for_profile(profile)
-    # Right boundary (-Y) is clamped inside the physical -0.340 m wall with 40 mm reserve.
-    assert cfg.safety.workspace_min[1] == pytest.approx(-0.30)
+    assert cfg.safety.workspace_min[1] == pytest.approx(profile.primary_robot().safety_shield.workspace_min_m[1])
     assert max(cfg.safety.max_vel_joints) == 2.5
     assert [2.5*v for v in PalmFollowV14Service.SPEEDS.values()] == [.625,1.25,1.875,2.5]
 
@@ -277,7 +280,7 @@ def test_independent_camera_window():
 
 def test_v15_gravity_gate_independent_from_wall(twin):
     sf = twin.bridge.get_safety_status()
-    assert not sf.right_wall_verified
+    sf.right_wall_verified = False
     sf.gravity_stale = True
     assert action(twin,"sync")["ok"]
     assert action(twin,"preview")["ok"]
@@ -400,16 +403,16 @@ def test_palm_real_start_reports_gravity_stale_and_blocks_before_home(profile, m
     bridge.stream_joint_trajectory.assert_not_called()
 
 
-def test_palm_ws_right_wall_clamp_and_tactile_offline_error_and_startup_noop(profile, tmp_path, monkeypatch):
+def test_palm_ws_profile_and_tactile_offline_error_and_startup_noop(profile, tmp_path, monkeypatch):
     from pathlib import Path
     from rebot_contracts import v13
     from rebot_core.runtime_bridge import HubRuntimeBridge
     from rebot_sensor_daemon.tactile.sen0705_rs485 import SEN0705TactileDriver
     from rebot_teleop_plugins.palm_follow_v14 import _load_v14_cfg_for_profile
 
-    # 1. Palm workspace min Y is clamped inside the physical -0.340 m right wall
+    # 1. Palm uses the ordinary workspace.
     cfg = _load_v14_cfg_for_profile(profile)
-    assert cfg.safety.workspace_min[1] >= -0.30 - 1e-6
+    assert cfg.safety.workspace_min[1] == profile.primary_robot().safety_shield.workspace_min_m[1]
 
     # 2. V13 tactile offline/re-enumerating raises transient OSError, NOT serial mismatch RuntimeError
     drv = SEN0705TactileDriver(left_port="/dev/nonexistent_tac_l", right_port="/dev/nonexistent_tac_r")
@@ -580,7 +583,7 @@ def test_pinch_mapper_normalized_ratio_and_motion_threshold():
     from rebot_teleop_plugins.v14_core import pinch_ratio_and_px
 
     mapper = PinchGripperMapper(closed_deg=0.0, open_deg=280.0)
-    assert mapper.move_speed_threshold == pytest.approx(0.25)
+    assert mapper.move_speed_threshold == pytest.approx(1.20)
 
     # Distance-invariant ratio: 0.22 -> closed, 1.00 -> open (slew-limited to <= 360 deg/s to avoid CAN J7 jump)
     mapper.seed(140.0)
@@ -597,8 +600,9 @@ def test_pinch_mapper_normalized_ratio_and_motion_threshold():
     g_open_step1 = mapper.update(None, 2.0, 0.25, pinch_ratio=1.00)
     assert g_open_step1 is not None and 140.0 < g_open_step1 <= 146.0
 
-    # Freezes above threshold (0.50 > 0.35)
-    assert mapper.update(None, 2.1, 0.50, pinch_ratio=0.22) is None
+    # The configured boundary is inclusive; the next higher sample freezes.
+    assert mapper.update(None, 2.05, 1.20, pinch_ratio=1.00) is not None
+    assert mapper.update(None, 2.1, 1.21, pinch_ratio=0.22) is None
     assert mapper.frozen_by_motion is True
 
     # Pixel fallback remains functional and slew-limited
@@ -820,14 +824,14 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
         assert rt._gripper_cmd_deg == pytest.approx(218.6, abs=0.1)
         assert last_mit[0] is not None
         g_pos, g_vel, g_kp, g_kd, g_tau = last_mit[0]
-        assert g_vel == 0.0
+        assert g_vel == pytest.approx(math.radians(-280.0))
         assert g_kd >= 1.8
         assert g_kp * abs(g_pos - math.radians(rt.backend.gripper_deg)) <= spec["torque"] + 1e-3
 
-        # Regression: staying clamped at fb.gripper_deg - max_delta with stationary feedback keeps safe kd7 >= 1.8
+        # Even in free air, stalled feedback cannot accumulate a wind-up beyond the torque envelope.
         fb_fixed = 220.0
         max_delta_deg = math.degrees(spec["torque"] / max(m7.kp * spec["kp"], 0.001))
-        for step_seq in range(2, 6):
+        for step_seq in range(2, 20):
             rt.backend.gripper_deg = fb_fixed
             box["tac"] = TactileFrame(seq=step_seq, sensor_ok=True, v13_verified=True, monotonic_ns=time.monotonic_ns())
             rt._last_cmd_rx_mono = time.monotonic()
@@ -836,12 +840,15 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
             assert rt._gripper_cmd_deg == pytest.approx(expected_g, abs=0.1)
             assert last_mit[0] is not None
             assert last_mit[0][3] >= 1.8
+            assert math.radians(-280.0) - 1e-6 <= last_mit[0][1] <= 0.0
             assert last_mit[0][2] * abs(last_mit[0][0] - math.radians(fb_fixed)) <= spec["torque"] + 1e-3
+            if step_seq * 1.4 > max_delta_deg:
+                assert last_mit[0][1] == 0.0
 
         # Touch >= 0.75 * touch immediately reverts damping back to full m7.kd
         rt.backend.gripper_deg = rt._gripper_cmd_deg
         box["tac"] = TactileFrame(
-            seq=5,
+            seq=20,
             sensor_ok=True,
             v13_verified=True,
             monotonic_ns=time.monotonic_ns(),
@@ -853,6 +860,7 @@ def test_visual_servo_v13_free_air_fast_close_damping_and_touch_revert(profile, 
         rt._last_cmd_rx_mono = time.monotonic()
         rt._control_step(0.005)
         assert last_mit[0] is not None
+        assert last_mit[0][1] == 0.0  # no free-air feedforward after contact
         assert last_mit[0][3] == pytest.approx(float(m7.kd))
         assert not rt._estop_latched
     finally:

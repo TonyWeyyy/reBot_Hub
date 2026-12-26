@@ -13,7 +13,18 @@ from rebot_gateway import ReBotGatewayContext, create_gateway_app
 PROFILE = get_hub_root() / "configs" / "profiles" / "b601_rs_gemini305_soft_tactile.yaml"
 
 
-def test_phase4_world_watcher_urdf_hotswap_and_guided_calibrations(tmp_path: Path) -> None:
+def test_phase4_world_watcher_urdf_hotswap_and_guided_calibrations(tmp_path: Path, monkeypatch) -> None:
+    real_ra = Path("/home/tony/wey/rebot_assets/robot_assets")
+    iso_ra = tmp_path / "robot_assets"
+    iso_ra.mkdir(parents=True, exist_ok=True)
+    for child in real_ra.iterdir():
+        if child.name == "compiled":
+            continue
+        dst = iso_ra / child.name
+        if not dst.exists():
+            dst.symlink_to(child)
+    (iso_ra / "compiled").mkdir(exist_ok=True)
+    monkeypatch.setenv("REBOT_ASSETS_ROOT", str(tmp_path))
     ctx = ReBotGatewayContext(
         PROFILE,
         backend="mock",
@@ -23,6 +34,7 @@ def test_phase4_world_watcher_urdf_hotswap_and_guided_calibrations(tmp_path: Pat
         datasets_root=tmp_path / "ds",
         rl_checkpoints_root=tmp_path / "rl_ckpts",
         generated_plugins_dir=tmp_path / "gen_plugins",
+        persist_profile_changes=False,
         shm_prefix=f"rebot_p4_{tmp_path.name[-6:]}",
         socket_path=tmp_path / "rt.sock",
     )
@@ -31,7 +43,10 @@ def test_phase4_world_watcher_urdf_hotswap_and_guided_calibrations(tmp_path: Pat
         app = create_gateway_app(ctx)
         client = TestClient(app)
 
-        # 1. WorldWatcher 3Hz background loop populates scene & auto-pauses when holding object
+        # 1. WorldWatcher starts disabled (strict on-demand mode), then populates scene once activated
+        st0 = client.get("/api/state").json()
+        assert st0["world_watcher"]["enabled"] is False
+        client.post("/api/perception/world_watcher", json={"enabled": True, "scan_now": False})
         deadline = time.monotonic() + 2.5
         st = client.get("/api/state").json()
         while time.monotonic() < deadline and st.get("world_watcher", {}).get("tick_count", 0) < 1:

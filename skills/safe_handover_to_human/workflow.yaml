@@ -13,6 +13,7 @@ nodes:
     params:
       cam_id: "wrist_rgbd"
       use_depth_fusion: true
+      handover_mode: palm
     next: "update_obstacles"
   - id: "update_obstacles"
     kind: "action"
@@ -40,12 +41,16 @@ nodes:
     plugin: "grasp.execute_pick"
     params:
       target: ""
-      force_tier: "auto"
+      return_to_observe: false
+      cbf_enabled: true
+      handover_pick: true
     next: "handover"
   - id: "handover"
     kind: "action"
     plugin: "force.compliant_handover"
     params:
+      handover_mode: palm
+      require_held: true
       pull_torque_nm: 1.5
       collision_torque_nm: 2.6
       wait_timeout_s: 15.0

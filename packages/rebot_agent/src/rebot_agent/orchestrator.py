@@ -34,6 +34,10 @@ from .react_engine import EmbodiedReActEngine
 from .skill_loader import SkillLoader
 from .tool_registry import EmbodiedToolRegistry
 
+from rebot_contracts.intent import approves, emergency, non_action, normalized, RESET
+from .scene_intent import resolve
+
+
 REFLEX_ESTOP_TOKENS = ("急停", "紧急停止", "立刻停", "马上停", "停下", "stop now", "estop", "e-stop", "emergency stop")
 REFLEX_HOME_TOKENS = ("安全归位", "安全回零", "机械臂回零", "机械臂归零", "回到零位", "回零", "safe home", "safe_home")
 _REFLEX_HOME_EXCLUSIONS = ("触觉", "传感器", "零偏", "指垫", "标零", "tactile", "设置", "标定", "保存", "修改", "新")
@@ -48,7 +52,7 @@ _NEG_BIE_RE = re.compile(r"(?<![识类分特区级])别(?![的致人])")
 
 
 def _has_non_action_marker(low: str) -> bool:
-    return any(m in low for m in _NON_ACTION_MARKERS) or bool(_NEG_BIE_RE.search(low))
+    return non_action(low) or any(m in low for m in _NON_ACTION_MARKERS)
 _PRESERVE_STATIC_SKILLS = {
     "tabletop_bin_sorting",
     "scene_scan_and_obstacle_map",
@@ -65,6 +69,10 @@ _PRESERVE_STATIC_SKILLS = {
 
 def _extract_force_override(text: str) -> str | None:
     low = text.lower()
+    if any(k in low for k in ("auto","无级","自动调力","自动感知")):
+        return "auto"
+    if "l4" in low:
+        return "L4_standard"
     if any(k in low for k in ("l1", "ultra_fragile", "最轻", "极轻", "豆腐", "草莓")):
         return "L1_ultra_fragile"
     if any(k in low for k in ("l2", "fragile", "轻一点", "再轻", "易碎", "纸杯", "鸡蛋")):
@@ -79,42 +87,12 @@ def _extract_force_override(text: str) -> str | None:
 
 
 def _extract_target_and_dest(text: str, belief: BeliefStore) -> tuple[str, str]:
-    low = text.lower()
-    target = ""
-    dest = "tray"
-    # Match against currently detected objects first
-    for obj in belief.detected_objects:
-        if f"#{obj.obj_id}" in low or obj.label.lower() in low or obj.color_tag.lower() in low:
-            if not target:
-                target = obj.label
-            elif obj.label != target:
-                dest = obj.label
-    # Keyword matching only when explicitly named in instruction (v2.0: NEVER default to blue_cup!)
-    if not target:
-        for kw, mapped in (
-            ("蓝杯", "blue_cup"),
-            ("杯子", "cup"),
-            ("水杯", "cup"),
-            ("cup", "cup"),
-            ("方块", "block"),
-            ("block", "block"),
-            ("瓶", "bottle"),
-            ("bottle", "bottle"),
-        ):
-            if kw in low:
-                target = mapped
-                break
-    if any(k in low for k in ("托盘", "盘", "tray")):
-        dest = "tray"
-    elif any(k in low for k in ("盒", "box")):
-        dest = "box"
-    elif any(k in low for k in ("左", "left")):
-        dest = "left_zone"
-    elif any(k in low for k in ("右", "right")):
-        dest = "right_zone"
-    else:
-        dest = ""
-    return target, dest
+    target, dest, _, ambiguous = resolve(text, belief)
+    return ("" if ambiguous else target), dest
+
+
+# Routed to the dynamic 6D skill, never to static visual grasp intent parsing.
+DYNAMIC_GRASP_KEYWORDS = ("动态抓取", "动态抓放", "动态拦截", "抓移动", "预测避障抓放", "动态目标抓取")
 
 
 @dataclass
@@ -182,6 +160,10 @@ class ReBotAgentOrchestrator:
         self.hub_log_dir = hub_log_dir
         self.pending_graphs: dict[str, HybridTaskGraphSpec] = {}
         self._approval_lock = threading.RLock()
+        self._proposal_times = {}
+        self._conversations = {}
+        self.propose_motion = None
+        self.propose_graph = None
         self.pending_teach_replay: dict[str, Any] | None = None
         self._last_pending_approval_kind: str = ""
         self._pending_duplicate_teach_name: str = ""
@@ -273,8 +255,14 @@ class ReBotAgentOrchestrator:
         )
 
     def _register_pending_graph(self, graph: HybridTaskGraphSpec) -> None:
+        with self._approval_lock:
+            self._register_locked(graph)
+
+    def _register_locked(self, graph):
         self.clear_teach_approval()
-        self.pending_graphs[graph.graph_id] = graph
+        self._proposal_times = {k: v for k, v in self._proposal_times.items() if k in self.pending_graphs}
+        self._proposal_times[graph.graph_id] = time.monotonic()
+        self.pending_graphs[graph.graph_id] = graph.model_copy(deep=True)
         self._last_pending_approval_kind = "graph"
         while len(self.pending_graphs) > 32:
             oldest_key = next(iter(self.pending_graphs))
@@ -450,7 +438,7 @@ class ReBotAgentOrchestrator:
     def _check_reflex(self, message: str) -> tuple[str, str] | None:
         low = message.strip().lower()
         # E-Stop ALWAYS fires (fail-safe: never suppressed by phrasing)
-        if any(tok in low for tok in REFLEX_ESTOP_TOKENS):
+        if emergency(message):
             st = self.bridge.trigger_estop(source="agent_reflex")
             self.clear_teach_approval()
             self.engine.cancel()
@@ -459,21 +447,27 @@ class ReBotAgentOrchestrator:
                     self._on_estop()
                 except Exception:
                     pass
-            return "estop", f"已触发 L0 全局急停锁存（HOLD_GRAVITY，电机未断电坠落，模式={st.active_mode.name}）。"
+            if getattr(st, "rt_connected", True) is False or getattr(st, "estop_latched", True) is False:
+                return "estop_unconfirmed", "未收到实时控制器的急停锁存回执，请核对现场急停装置。"
+            return "estop", f"已触发 L0 全局急停锁存（模式={st.active_mode.name}）。"
         # Non-estop physical reflexes must NOT trigger on questions or negations
-        if _has_non_action_marker(low):
+        if _has_non_action_marker(low) or non_action(low):
             return None
         # Explicit Skills Library launches (`[skill:<name>]`) open interactive approval cards;
         # never let a skill slug (e.g. `safe_home_parking`) fire an unapproved physical reflex.
         if low.startswith("[skill:"):
             return None
-        if any(tok in low for tok in REFLEX_CLEAR_ESTOP_TOKENS):
-            try:
-                st = self.bridge.clear_estop()
-            except RuntimeError as exc:
-                return "clear_estop_failed", f"急停暂时无法复位：{exc}"
-            return "clear_estop", f"已复位急停锁存（当前模式={st.active_mode.name}）。"
-        if any(tok in low for tok in REFLEX_HOME_TOKENS) and not any(ex in low for ex in _REFLEX_HOME_EXCLUSIONS):
+        if normalized(low) in RESET:
+            return "local_confirmation_required", "急停复位请在本机确认卡操作。"
+        if self.bridge.backend_name == "real":
+            if any(tok in low for tok in REFLEX_PAUSE_TOKENS):
+                self.engine.pause()
+                return "pause_graph", "已请求暂停，请核对任务状态。"
+            if any(tok in low for tok in REFLEX_CANCEL_TOKENS):
+                self.engine.cancel()
+                return "cancel_graph", "已请求中止任务。"
+            return None
+        if re.sub(r"^(?:请|帮我|请帮我|现在|马上|立即)+", "", normalized(low)) in REFLEX_HOME_TOKENS:
             self.engine.cancel()
             try:
                 st = self.bridge.safe_home(disable_on_done=False)
@@ -725,6 +719,8 @@ class ReBotAgentOrchestrator:
         if pending and decision in (*_REJECT_TOKENS, "取消回放", "取消示教回放", "取消"):
             self.clear_teach_approval(pending["card_id"])
             return _make_resp(f"已取消回放示教路径 `{pending['name']}`。", action="teach_replay_cancelled")
+        if self.bridge.backend_name == "real":
+            return _make_resp("真机动作请使用本机确认卡。", action="local_confirmation_required")
         if pending and decision in _APPROVE_TOKENS:
             mode = execution_mode
             if self.bridge.backend_name == "real" and mode == ExecutionMode.SIM_RUN:
@@ -741,7 +737,7 @@ class ReBotAgentOrchestrator:
                 msg = f"已完成示教路径 `{pending['name']}` 的回放。"
             return _make_resp(msg, action="teach_replay", extra=result)
 
-        if self.pending_graphs and self._last_pending_approval_kind == "graph" and any(tok in low for tok in _APPROVE_TOKENS):
+        if self.pending_graphs and self._last_pending_approval_kind == "graph" and approves(low):
             latest_gid = list(self.pending_graphs.keys())[-1]
             pending_g = self.pending_graphs[latest_gid]
             if (
@@ -760,7 +756,7 @@ class ReBotAgentOrchestrator:
                 return _make_resp(
                     f"待执行任务图 `{latest_gid}` 暂无法启动：{exc}",
                     action="approve_blocked",
-                    extra={"graph_id": latest_gid, "open_panel": "motors" if "right_wall" in str(exc) else "graph"},
+                    extra={"graph_id": latest_gid, "open_panel": "calib" if "right_wall" in str(exc) else "graph"},
                 )
             return _make_resp(
                 f"已口头批准并启动任务图 `{pending_g.graph_id}`（{len(pending_g.nodes)} 节点，模式=`{execution_mode.value}`，run_id=`{res['run_id']}`）。运行中随时可说「暂停任务」或「立刻急停」。",
@@ -768,7 +764,7 @@ class ReBotAgentOrchestrator:
                 extra={"approved_run_id": res["run_id"], "graph_id": pending_g.graph_id},
             )
 
-        if self.pending_graphs and any(tok in low for tok in _REJECT_TOKENS):
+        if self.pending_graphs and normalized(low) in _REJECT_TOKENS:
             latest_gid = list(self.pending_graphs.keys())[-1]
             self.pending_graphs.pop(latest_gid, None)
             return _make_resp(f"已取消待审批任务图 `{latest_gid}`。", action="reject_pending_graph")
@@ -2106,7 +2102,10 @@ class ReBotAgentOrchestrator:
         if skill_name in _PRESERVE_STATIC_SKILLS:
             return g
 
-        target, dest = _extract_target_and_dest(instruction, self.belief)
+        target, dest, choices, ambiguous = resolve(instruction, self.belief)
+        if ambiguous:
+            target = ""
+        selected = f"#{choices[0].obj_id}" if len(choices) == 1 and not ambiguous else target
         force_override = _extract_force_override(instruction)
         open_vocab_query = re.sub(
             r"(请|帮我|帮忙|识别并抓取|找一下|开放词表|任意物体|放到托盘|放到左边|放到右边|抓取|抓起|拿起|轻一点)",
@@ -2122,11 +2121,19 @@ class ReBotAgentOrchestrator:
             elif node.plugin == "perception.update_obstacles":
                 node.params["exclude_label"] = target
             elif node.plugin == "grasp.plan_candidates":
-                node.params["target"] = target if skill_name != "open_vocab_pick_and_place" else open_vocab_query
+                node.params["target"] = selected if skill_name != "open_vocab_pick_and_place" else open_vocab_query
+                if selected.startswith("#") and len(choices) == 1 and skill_name != "open_vocab_pick_and_place":
+                    obj = choices[0]
+                    node.params["expected_object"] = {"id": obj.obj_id, "label": obj.label, "color": obj.color_tag}
             elif node.plugin == "grasp.execute_pick":
-                node.params["target"] = target if skill_name != "open_vocab_pick_and_place" else open_vocab_query
+                node.params["target"] = selected if skill_name != "open_vocab_pick_and_place" else open_vocab_query
                 if force_override:
                     node.params["force_tier"] = force_override
+                adc = re.search(r"(?<![.0-9-])([0-9]+(?:[.][0-9]+)?)\s*adc\b",low)
+                if adc and 300 <= float(adc[1]) <= 12500:
+                    node.params.update(force_tier="auto",stepless_target_force_adc=float(adc[1]))
+                if "薄壁" in low or "容易变形" in low:
+                    node.params["grasp_prior"]={"firmness":.12,"fragility":5,"source":"agent"}
             elif node.plugin == "grasp.execute_place":
                 node.params["destination"] = dest
                 if dest == "left_zone":
@@ -2322,9 +2329,9 @@ class ReBotAgentOrchestrator:
         t0: float,
     ) -> AgentTurnResponse | None:
         low = message.strip().lower()
-        if not self.pending_graphs or self._last_pending_approval_kind != "graph" or _has_non_action_marker(low):
+        if self.bridge.backend_name == "real" or not self.pending_graphs or self._last_pending_approval_kind != "graph" or _has_non_action_marker(low):
             return None
-        if any(tok in low for tok in _APPROVE_TOKENS):
+        if approves(low):
             latest_gid = list(self.pending_graphs.keys())[-1]
             pending_g = self.pending_graphs[latest_gid]
             if (
@@ -2351,7 +2358,7 @@ class ReBotAgentOrchestrator:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 extra={"approved_run_id": res["run_id"], "graph_id": pending_g.graph_id},
             )
-        if any(tok in low for tok in _REJECT_TOKENS):
+        if normalized(low) in _REJECT_TOKENS:
             latest_gid = list(self.pending_graphs.keys())[-1]
             self.pending_graphs.pop(latest_gid, None)
             return AgentTurnResponse(
@@ -2511,7 +2518,7 @@ class ReBotAgentOrchestrator:
     def _parse_visual_grasp_rehearse_intent(cls, message: str) -> tuple[str, str] | None:
         raw = message.strip()
         low = raw.lower()
-        if not low or _has_non_action_marker(low):
+        if not low or _has_non_action_marker(low) or any(k in low for k in DYNAMIC_GRASP_KEYWORDS):
             return None
         has_twin_kw = any(k in low for k in ("孪生", "预演", "shadow preview", "rehearse", "数字孪生", "虚拟抓取", "仿真抓取"))
         has_grasp_kw = any(k in low for k in ("抓", "拿", "夹", "取", "放", "grasp", "pick"))
@@ -2528,7 +2535,7 @@ class ReBotAgentOrchestrator:
         """
         raw = message.strip()
         low = raw.lower()
-        if not low or _has_non_action_marker(low):
+        if not low or _has_non_action_marker(low) or any(k in low for k in DYNAMIC_GRASP_KEYWORDS):
             return None
         exclude_tokens = (
             "视觉抓取",
@@ -2677,7 +2684,52 @@ class ReBotAgentOrchestrator:
         t0 = time.perf_counter()
         turn_id = f"turn_{uuid.uuid4().hex[:8]}"
         # Stop requests bypass classification, indexing, and language model calls.
-        if not any(token in message.lower() for token in REFLEX_ESTOP_TOKENS):
+        low = normalized(message)
+        def respond(action, reply, **extra):
+            return AgentTurnResponse(turn_id=turn_id, tier="reflex", reply=reply,
+                                     reflex_action=action, extra=extra)
+        if emergency(message):
+            action, reply = self._check_reflex(message)
+            return respond(action, reply)
+        if low in RESET or (self.bridge.backend_name == "real" and low in (
+                *REFLEX_HOME_TOKENS, "归位", "go home", "回到原点", *REFLEX_RESUME_TOKENS, "继续", "resume",
+                "使能电机", "确认使能实机电机", "开启电机", "enable motors", "失能电机", "关闭电机", "disable motors")):
+            route = ("robot/clear_estop" if low in RESET else
+                     "graph/resume" if low in (*REFLEX_RESUME_TOKENS, "继续", "resume") else
+                     "robot/enable" if low in ("使能电机", "确认使能实机电机", "开启电机", "enable motors") else
+                     "robot/disable" if low in ("失能电机", "关闭电机", "disable motors") else "robot/safe_home")
+            proposal = self.propose_motion(route, source) if self.propose_motion and self.bridge.backend_name == "real" else None
+            return respond("local_confirmation_required", "未执行动作，请在本机工作站确认。", proposal=proposal)
+        if self.bridge.backend_name == "real" and low in _REJECT_TOKENS:
+            return respond("select_proposal", "请在待审批卡上拒绝对应方案，运行中任务不会受影响。")
+        if self.bridge.backend_name == "real" and approves(low):
+            return respond("local_confirmation_required", "语音和文字仅可提案，请在本机确认对应任务。")
+        # A gravity diagnostic wizard only describes the procedure. Opening it
+        # must not be confused with approving a run.
+        diagnostic = (execution_mode == ExecutionMode.REAL_DRY_RUN and
+                      bool(re.fullmatch(r"(?:我想)?启动重力补偿测试一下是否还会下坠", low)))
+        _has_decision_or_neg = any(
+            tok in low
+            for tok in (*_APPROVE_TOKENS, "不批准", "没批准", "未批准", "disapprove", "unapproved", "不要", "先别", "禁止", "don't", "do not", "never")
+        )
+        _is_help_or_diag_q = (not _has_decision_or_neg) and bool(
+            re.search(
+                r"为什么.*(?:失败|不行|报错|卡住|抓不到)|(?:失败|报错|异常).*原因|(?:怎么|如何)(?:用|使用|操作|设置|标定|开启|配置)|教程|步骤|帮助",
+                low,
+            )
+        )
+        if not diagnostic and not _is_help_or_diag_q and low not in _REJECT_TOKENS and (non_action(low) or (
+                any(tok in low for tok in _APPROVE_TOKENS) and not approves(low))) and re.search(
+                r"批准|执行|回零|归位|急停|使能|运动|启动|恢复|继续|抓取|回放|approve|confirm|home|resume|replay|enable|pick|拿起|放进|grab|夹紧|开爪|闭爪", low):
+            return respond("non_action", "未执行任何动作。请使用明确的任务指令或打开对应的操作卡。")
+        if re.search(r"抓|拿|放进|pick|grab|#", low) and not low.startswith("[skill:"):
+            _, _, choices, ambiguous = resolve(low, self.belief)
+            if ambiguous:
+                from .scene_intent import candidate_cards
+                labels = "、".join(f"#{o.obj_id} {o.label}" for o in choices)
+                return respond("select_target", f"请核对当前画面并指定完整目标编号。{labels or '目标已不在画面中'}",
+                               instruction=message, candidates=candidate_cards(choices, self.bridge))
+        if not emergency(message):
             mode = detect(message, options)
             if mode == "help" and not options.get("remote") and not options.get("attachment") and not options.get("image"):
                 info = self._camera_or_palm_info(message.lower())
@@ -2709,6 +2761,58 @@ class ReBotAgentOrchestrator:
                 on_event({"type": "token", "delta": reply})
             self.memory.append_turn("assistant", reply, {"tier": "reflex", "action": action})
             return self._log_turn(message, execution_mode, resp)
+
+        if self.bridge.backend_name == "real":
+            def _emit_real(resp: AgentTurnResponse) -> AgentTurnResponse:
+                if on_event is not None:
+                    try:
+                        if resp.proposed_graph is not None:
+                            on_event({"type": "graph", "graph": resp.proposed_graph.model_dump(mode="json")})
+                        if resp.approval_card is not None:
+                            on_event({"type": "card", "card": resp.approval_card.model_dump(mode="json")})
+                        if resp.reply:
+                            on_event({"type": "token", "delta": resp.reply})
+                    except Exception:
+                        pass
+                return self._log_turn(message, execution_mode, resp)
+
+            # 1) Diagnostic / failure / status queries stay strictly read-only.
+            if re.search(r"诊断|故障|状态|失败|报错|抓不到|卡住|diagnos|status|fail", low):
+                return _emit_real(self._real_diagnostic_reply(turn_id))
+            # 2) Short follow-up refinements stay in proposal flow.
+            if low in ("换成左边那个", "换成右边那个", "再轻一点", "继续刚才的任务"):
+                return _emit_real(self._real_proposal(message, execution_mode, turn_id, options, source, on_event))
+            # 3) Read-only hand-eye wizard step confirmations.
+            he_confirm_resp = self._check_pending_handeye_confirmation(
+                message, execution_mode, turn_id=turn_id, t0=t0
+            )
+            if he_confirm_resp is not None:
+                self.memory.append_turn("assistant", he_confirm_resp.reply, {"tier": he_confirm_resp.tier, "action": he_confirm_resp.reflex_action})
+                return _emit_real(he_confirm_resp)
+            # 4) Restore rich interactive wizards & side-panel routing (proposal-only; motors still require local 428 confirmation).
+            # Block direct verbal sub-commands that previously called moving ops directly inside _try_deterministic_interactive_wizard.
+            _direct_real_mutating_words = (
+                "记录夹爪闭合", "设为夹爪闭合", "标记夹爪闭合", "保存夹爪闭合",
+                "记录夹爪张开", "设为夹爪张开", "标记夹爪张开", "保存夹爪张开",
+                "保存夹爪设置", "保存夹爪开合", "保存夹爪行程", "确认保存夹爪",
+                "保存当前位置为home", "保存home", "保存 home", "确认保存home", "设为home", "保存为home",
+                "测试home", "移动到home", "回到新home", "测试移动到home",
+                "采集手眼样本", "采集标定样本", "拍一组手眼", "采手眼样本", "capture handeye",
+                "求解手眼标定", "计算手眼标定", "保存手眼标定", "solve handeye",
+                "清空手眼样本", "清除手眼样本", "重置手眼样本",
+            )
+            if not any(k in low for k in _direct_real_mutating_words):
+                det_resp = self._try_deterministic_interactive_wizard(
+                    message, execution_mode, turn_id=turn_id, t0=t0
+                )
+                if det_resp is not None:
+                    self.memory.append_turn(
+                        "assistant",
+                        det_resp.reply,
+                        {"tier": det_resp.tier, "action": det_resp.reflex_action, "skill": det_resp.matched_skill},
+                    )
+                    return _emit_real(det_resp)
+            return _emit_real(self._real_proposal(message, execution_mode, turn_id, options, source, on_event))
 
         # Resolve the most recently presented teach approval before an older
         # pending graph can consume the same spoken confirmation.
@@ -2886,13 +2990,9 @@ class ReBotAgentOrchestrator:
                 {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in graph.nodes]},
             ]
             if wall_blocked:
-                card_actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
-                card_fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
-                card_summary = (
-                    f"命中 Habit 技能 `{matched.name}`（{len(graph.nodes)} 节点，已锁定模式={eff_mode.value}）。"
-                    f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已禁止；"
-                    "可点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
-                )
+                card_actions = ["open_calibration", "approve_run_sim", "cancel"]
+                card_fields.append({"name": "技能校验", "value": wall_reason})
+                card_summary = f"命中 Habit 技能 `{matched.name}`，但展开校验失败：{wall_reason}"
             else:
                 card_actions = (
                     ["approve_run_real", "approve_run_sim", "edit_in_graph", "cancel"]
@@ -2914,7 +3014,7 @@ class ReBotAgentOrchestrator:
                     f"已命中 `{matched.title}`，但当前真机尚未完成 **右侧 340 mm 边界现场验收**（{wall_reason}），"
                     "L0 门禁暂不允许真机执行。\n"
                     f"- 本卡片已锁定为 **3D Dry-Run 预演**（`{eff_mode.value}`），可安全点击 **「仅 3D 预演」**。\n"
-                    "- 请点击 **「前往右侧边界现场验收」**（电机与总线 → 右侧边界现场验收）录入实测并保存后，再重新发起真机标定。"
+                    "- 请点击 **「前往右侧边界现场验收」**（标定中心 → 专项安全设置）录入实测并保存后，再重新发起真机标定。"
                 )
             elif matched.name == "auto_handeye_calibration":
                 he_p = next((n.params for n in graph.nodes if n.plugin == "calibration.auto_handeye"), {})
@@ -3036,12 +3136,9 @@ class ReBotAgentOrchestrator:
                 {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in proposed_graph.nodes]},
             ]
             if wall_blocked:
-                llm_actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
-                llm_fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
-                llm_summary = (
-                    f"后端={llm_res.backend_used} | {len(proposed_graph.nodes)} 节点 | 已锁定模式={eff_mode.value}"
-                    f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已锁定。"
-                )
+                llm_actions = ["open_calibration", "approve_run_sim", "cancel"]
+                llm_fields.append({"name": "技能校验", "value": wall_reason})
+                llm_summary = f"后端={llm_res.backend_used} | 展开校验失败：{wall_reason}"
             else:
                 llm_actions = ["approve_run", "edit_in_graph", "cancel"]
                 llm_summary = f"后端={llm_res.backend_used} | {len(proposed_graph.nodes)} 节点 | 模式={eff_mode.value}"
@@ -3134,6 +3231,9 @@ class ReBotAgentOrchestrator:
             return self._launch_skill_via_agent(
                 skill_name, extra_note, execution_mode, turn_id=turn_id, t0=t0
             )
+
+        if any(k in low for k in DYNAMIC_GRASP_KEYWORDS):
+            return self._launch_skill_via_agent("dynamic_6d_cbf_pick_place",raw,execution_mode,turn_id=turn_id,t0=t0)
 
         # ── 2) Gripper open/close range calibration wizard (never swallowed by gripper_set) ──
         if calib_ops is not None:
@@ -3323,19 +3423,10 @@ class ReBotAgentOrchestrator:
                         {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in graph.nodes]},
                     ]
                     if wall_blocked:
-                        card_actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
-                        card_fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
-                        card_summary = (
-                            f"命中 Habit 技能 `{matched.name}`（{len(graph.nodes)} 节点，已锁定模式={eff_mode.value}）。"
-                            f"\n⚠️ 右侧 340 mm 边界尚未完成现场验收（{wall_reason}），真机执行已禁止；"
-                            "可点击「仅 3D 预演」进行 Dry-Run 预演，或前往「电机与总线 → 右侧边界现场验收」录入实测并保存后再执行真机。"
-                        )
-                        reply = (
-                            f"已命中 `{matched.title}`，但当前真机尚未完成 **右侧 340 mm 边界现场验收**（{wall_reason}），"
-                            "L0 门禁暂不允许真机执行。\n"
-                            f"- 本卡片已锁定为 **3D Dry-Run 预演**（`{eff_mode.value}`），可安全点击 **「仅 3D 预演」**。\n"
-                            "- 请点击 **「前往右侧边界现场验收」**（电机与总线 → 右侧边界现场验收）录入实测并保存后，再重新发起真机标定。"
-                        )
+                        card_actions = ["open_calibration", "approve_run_sim", "cancel"]
+                        card_fields.append({"name": "技能校验", "value": wall_reason})
+                        card_summary = f"命中 Habit 技能 `{matched.name}`，但展开校验失败：{wall_reason}"
+                        reply = f"技能 `{matched.title}` 校验失败：{wall_reason}"
                     else:
                         card_actions = (
                             ["approve_run_real", "approve_run_sim", "edit_in_graph", "cancel"]
@@ -3435,9 +3526,14 @@ class ReBotAgentOrchestrator:
                     extra=res.data or {},
                 )
 
-        if any(k in low for k in ("动态追踪", "6d追踪", "6d 位姿追踪", "eskf追踪", "启动追踪")):
+        if any(k in low for k in ("动态追踪", "6d追踪", "6d 位姿追踪", "6d位姿追踪", "动态6d", "动态 6d", "6d姿态追踪", "eskf追踪", "启动追踪", "无模型追踪", "foundationpose")):
             act = "start" if any(k in low for k in ("启动", "开启", "开始")) else ("stop" if "停止" in low else "status")
-            res = self.tool_registry.execute("open_eskf_tracking_console", {"action": act}, execution_mode=execution_mode)
+            t_mode = "foundationpose" if any(k in low for k in ("foundationpose", "有模型", "网格模型", "3d扫描", "3d 扫描")) else "model_free"
+            res = self.tool_registry.execute(
+                "open_eskf_tracking_console",
+                {"action": act, "tracking_mode": t_mode},
+                execution_mode=execution_mode,
+            )
             if res.ok and res.card is not None:
                 return _make(
                     str((res.data or {}).get("deterministic_reply") or res.summary),
@@ -3445,6 +3541,42 @@ class ReBotAgentOrchestrator:
                     matched_skill="track_moving_target_6d",
                     approval_card=res.card,
                     extra=res.data or {},
+                )
+
+        if any(
+            k in low
+            for k in (
+                "触觉空载归零",
+                "触觉归零",
+                "触觉标定",
+                "标定触觉",
+                "校准触觉",
+                "左右指核验",
+                "sen0705标定",
+                "sen0705 标定",
+                "tactile zero",
+                "tactile calib",
+            )
+        ):
+            return self._launch_skill_via_agent(
+                "auto_tactile_zero_calib", raw, execution_mode, turn_id=turn_id, t0=t0
+            )
+
+        if (
+            any(k in low for k in ("视觉抓取", "启动视觉抓取", "打开视觉抓取", "智能视觉抓取", "visual grasp"))
+            and not any(k in low for k in ("放到", "放进", "放入"))
+        ):
+            vres = self.tool_registry.execute(
+                "open_visual_grasp_wizard", {"pose_choice": "ask"}, execution_mode=execution_mode
+            )
+            if vres.ok and vres.card is not None:
+                vdata = vres.data or {}
+                return _make(
+                    str(vdata.get("deterministic_reply") or vres.summary),
+                    action="vision_grasp_wizard",
+                    matched_skill="pick_and_place_tactile",
+                    approval_card=vres.card,
+                    extra=vdata,
                 )
 
         if any(k in low for k in ("全景桌面扫描", "全景扫描", "多视角扫描", "3d避障建模", "障碍物建模")):
@@ -3490,7 +3622,7 @@ class ReBotAgentOrchestrator:
         )
         for stype, kws in force_nl_map:
             if any(k in low for k in kws):
-                res = self.tool_registry.execute("open_force_skill_wizard", {"skill_type": stype}, execution_mode=execution_mode)
+                res = self.tool_registry.execute("open_force_skill_wizard", {"skill_type": stype, "instruction": raw}, execution_mode=execution_mode)
                 if res.ok and res.card is not None:
                     return _make(
                         str((res.data or {}).get("deterministic_reply") or res.summary),
@@ -3548,7 +3680,6 @@ class ReBotAgentOrchestrator:
             "auto_handeye_calibration": "hand_eye",
             "auto_gravity_friction_calib": "gravity_friction",
             "gravity_comp_test": "gravity_comp_test",
-            "auto_tactile_zero_calib": "tactile_zero",
         }
         if skill_name in wizard_map:
             wargs: dict[str, Any] = {"wizard_type": wizard_map[skill_name]}
@@ -3567,6 +3698,7 @@ class ReBotAgentOrchestrator:
             return _resp(
                 det_reply,
                 action=f"skill_wizard_{wizard_map[skill_name]}",
+                proposed_graph=wiz_res.proposed_graph,
                 approval_card=wiz_res.card,
                 extra=wdata,
             )
@@ -3636,10 +3768,31 @@ class ReBotAgentOrchestrator:
                 approval_card=res.card,
                 extra=res.data or {},
             )
+        if skill_name == "dynamic_6d_cbf_pick_place":
+            graph = self.skill_loader.load_workflow(skill_name).model_copy(deep=True,
+                update={"graph_id": f"dynamic_{uuid.uuid4().hex[:8]}", "execution_mode":execution_mode})
+            self._register_pending_graph(graph)
+            card = UICardSchema(card_id=graph.graph_id,card_type="EskfTrackCard",
+                title="动态目标 6D 预测避障抓放",summary="锁定目标和容器，检查动态路径后再批准单次执行。",
+                risk_tier=RiskTier.L3_CONTACT_OR_CALIB,
+                fields=[{"name":"graph_id","value":graph.graph_id},{"name":"dynamic","value":True},
+                        {"name":"instruction","value":extra_note}],
+                actions=["approve_run_sim","approve_run","edit_in_graph","cancel"])
+            return _resp("先在画面中选择目标与容器，再检查拦截和搬运路径。现场验收前仅支持预演。",
+                         action="skill_dynamic_grasp",approval_card=card,proposed_graph=graph,extra={"open_panel":"monitor"})
         if skill_name == "track_moving_target_6d":
+            note_low = str(extra_note or "").lower()
+            t_mode = (
+                "foundationpose"
+                if any(k in note_low for k in ("foundationpose", "有模型", "网格", "3d扫描", "3d 扫描"))
+                else "model_free"
+            )
+            args_eskf: dict[str, Any] = {"action": "status", "tracking_mode": t_mode}
+            if extra_note and not any(k in note_low for k in ("foundationpose", "有模型", "无模型")):
+                args_eskf["target_label"] = extra_note
             res = self.tool_registry.execute(
                 "open_eskf_tracking_console",
-                {"action": "status", "target_label": extra_note} if extra_note else {"action": "status"},
+                args_eskf,
                 execution_mode=execution_mode,
             )
             return _resp(
@@ -3649,8 +3802,24 @@ class ReBotAgentOrchestrator:
                 extra=res.data or {},
             )
 
-        # Drag-teach interactive session
+        # Drag-teach interactive session (on real backend, open card without auto-entering FREE_TEACH)
         if skill_name == "kinesthetic_drag_teach":
+            if getattr(self.bridge, "backend_name", "") == "real":
+                card = UICardSchema(
+                    card_id=f"teach_ready_{turn_id}",
+                    card_type="TeachSessionCard",
+                    title="交互式拖动示教会话",
+                    summary="请在工作站本机确认开启重力补偿自由拖动示教（支持 Space 录点/暂停、G 切换夹爪、Enter 保存）。",
+                    risk_tier=RiskTier.L2_REAL_MOTION,
+                    fields=[{"name": "status", "value": "idle"}],
+                    actions=["teach_session_open", "teach_session_finish"],
+                )
+                return _resp(
+                    "已打开 **拖动示教控制台**。为确保真机安全，请在本机点击 **「开启自由拖动」** 并完成确认后再拖动机械臂。",
+                    action="skill_drag_teach_card",
+                    approval_card=card,
+                    extra={"open_panel": "skills"},
+                )
             res = self.tool_registry.execute("start_drag_teach_session", {}, execution_mode=execution_mode)
             if res.ok and res.card is not None:
                 return _resp(
@@ -3727,19 +3896,20 @@ class ReBotAgentOrchestrator:
                 approval_card=card,
             )
         if skill_name == "auto_tactile_zero_calib":
-            card = UICardSchema(
-                card_id=f"tactile_calib_{turn_id}",
-                card_type="TactileCalibCard",
-                title="渐进式 6 步触觉标定向导",
-                summary="步骤 1-3 为核心必做（完成即写入并热重载 tactile_v13_calib.json），步骤 4-6 为进阶可选（可跳过）。",
-                risk_tier=RiskTier.L1_SIM_OR_FILTER,
-                fields=[],
-                actions=["tactile_wiz_step:1"],
+            wiz_res = self.tool_registry.execute(
+                "open_calibration_wizard",
+                {"wizard_type": "tactile_zero"},
+                execution_mode=execution_mode,
             )
+            wdata = dict(wiz_res.data or {})
+            wdata.setdefault("open_panel", "calib")
+            wdata.setdefault("calib_focus", "tactile")
             return _resp(
-                "已打开 **渐进式 6 步触觉标定向导**：\n- **步骤 1-3（必做）**：空载归零与噪声底检 → 左右指尖触碰与方向确认 → 左右等力对压平衡 $\\sqrt{L\\cdot R}$；\n- **步骤 4-6（可选）**：3 锚点 L1–L6、推拉力计 g→N、2D 滑移阈值。",
+                "已打开 **7 步触觉标定向导** 并同步切换右侧 **「标定与调参」→ SEN0705 触觉归零与左右指核验** 面板。\n"
+                "请先清空夹爪，再依次执行 **1. 空载归零** → **2. 轻按左指核验** → **3. 轻按右指核验**；步骤 4–7（增益配平 / 3 锚点 L1–L6 / ADC↔N 力曲线 / 2D 滑移验证）均为带图文指引的进阶交互向导，可选可跳过。",
                 action="skill_tactile_calib_card",
-                approval_card=card,
+                approval_card=wiz_res.card,
+                extra=wdata,
             )
         if skill_name == "tcp_pivot_multi_pose":
             card = UICardSchema(
@@ -3781,9 +3951,9 @@ class ReBotAgentOrchestrator:
             {"name": "nodes", "value": [f"{n.id}:{n.plugin}" for n in graph.nodes]},
         ]
         if wall_blocked:
-            actions = ["open_wall_acceptance", "approve_run_sim", "cancel"]
-            fields.append({"name": "右侧边界门禁", "value": f"待现场验收（{wall_reason}）· 仅可 3D 预演"})
-            summary = f"技能 `{matched.title}` 已就绪，但右侧 340 mm 边界待验收，当前仅可 3D Dry-Run 预演。"
+            actions = ["open_calibration", "approve_run_sim", "cancel"]
+            fields.append({"name": "技能校验", "value": wall_reason})
+            summary = f"技能 `{matched.title}` 校验失败：{wall_reason}"
         else:
             actions = ["approve_run", "edit_in_graph", "cancel"]
             summary = f"技能「{matched.title}」· {matched.description}（{len(graph.nodes)} 节点 · 模式={eff_mode.value}）"
@@ -3812,29 +3982,134 @@ class ReBotAgentOrchestrator:
         extra_meta = {"open_panel": pb["panel"]} if pb and pb.get("panel") else {}
         return _resp(reply, action="skill_approval_card", proposed_graph=graph, approval_card=card, extra=extra_meta)
 
+    def _real_diagnostic_reply(self, turn_id: str) -> AgentTurnResponse:
+        result = self.tool_registry.execute("inspect_robot_state", {})
+        snap = self.engine.snapshot()
+        failures = [f"{k} · {n['error'] or n['summary']}" for k, n in snap["nodes"].items()
+                    if n["status"] == "failed"]
+        from rebot_contracts.hub_logging import get_active_log_session_dir
+        from rebot_contracts.diagnostics import run_diagnosis
+        from collections import deque
+        session = get_active_log_session_dir()
+        lines = ()
+        if session:
+            try:
+                with (session / "events.jsonl").open(encoding="utf-8", errors="replace") as f:
+                    lines = deque(f, maxlen=1200)
+            except OSError:
+                pass
+        advice, facts = run_diagnosis(snap, lines)
+        if failures and not advice:
+            advice.append("当前运行缺少足够的关联证据，暂时无法判定原因。")
+        return AgentTurnResponse(turn_id, "habit", "\n".join([result.summary, *failures, *advice]),
+                                 extra={"run_id": snap["run_id"], "state": result.data, "evidence": facts})
+
+    def _real_proposal(self, message, mode, turn_id, options, source, on_event):
+        """Keep language inputs on the read/plan side of the actuator boundary."""
+        low = normalized(message)
+        sid = options.get("session_id") or source
+        if re.search(r"诊断|故障|状态|失败|diagnos|status|fail", low):
+            return self._real_diagnostic_reply(turn_id)
+        if low in ("换成左边那个", "换成右边那个", "再轻一点", "继续刚才的任务"):
+            previous = self._conversations.get(sid)
+            if options.get("remote") or not previous or time.monotonic() - previous[0] > 60 or previous[1] not in self.pending_graphs:
+                return AgentTurnResponse(turn_id, "habit", "原提案已失效，请重新指定目标。")
+            message = previous[2]
+            if low == "再轻一点":
+                message = re.sub(r"(?i)l[1-6]|[0-9.]+\s*adc", "", message) + " 最轻"
+            elif "换成" in low:
+                message = low[2] + "边" + re.sub(r"#\d+|左边|右边", "", message)
+            self.reject_pending_graph(previous[1])
+        explicit = re.match(r"^\[skill:([a-zA-Z0-9_-]+)\]", message)
+        matched = self.skill_loader.match_habit_skill(message)
+        name = explicit[1] if explicit else matched.name if matched else ""
+        if not name and re.search(r"抓取|放进|拿起|pick|grab", message.lower()):
+            name = "pick_and_place_tactile"
+        if not name or name not in {s.name for s in self.skill_loader.list_skills() if s.has_workflow}:
+            if self.llm_router.has_live_llm():
+                return self.react_engine.run(message, execution_mode=ExecutionMode.REAL_DRY_RUN,
+                    turn_id=turn_id, t0=time.perf_counter(), source=source, on_event=on_event)
+            return AgentTurnResponse(turn_id, "habit", "请从技能库选择任务或补充目标和目的地。")
+        from rebot_contracts.grippers import skill_available
+        if not skill_available(self.profile, name):
+            return AgentTurnResponse(turn_id, "habit", "当前装配不支持此技能。")
+        graph = self._customize_graph_for_instruction(self.skill_loader.load_workflow(name), message, mode, skill_name=name)
+        validation = self.engine.validate_graph(graph)
+        if not validation["ok"]:
+            return AgentTurnResponse(turn_id, "habit", "；".join(validation["errors"]))
+        self._register_pending_graph(graph)
+        if (self.propose_graph and (options.get("remote") or source.startswith("voice"))
+                and mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP)):
+            self.propose_graph(graph.graph_id, mode.value)
+        if not options.get("remote"):
+            self._conversations[sid] = (time.monotonic(), graph.graph_id, message)
+            if len(self._conversations) > 64:
+                self._conversations.pop(next(iter(self._conversations)))
+        from .skill_playbooks import SKILL_PLAYBOOKS
+        pb = SKILL_PLAYBOOKS.get(name)
+        extra_meta = {"open_panel": pb["panel"]} if pb and pb.get("panel") else {}
+        card = UICardSchema(card_id=f"approve_{graph.graph_id}", card_type="ApprovalCard",
+            title=f"待本机确认 · {name}", summary=f"{len(graph.nodes)} 个步骤 · {mode.value}",
+            risk_tier=RiskTier(validation["risk_tier"]), fields=[
+                {"name": "graph_id", "value": graph.graph_id}, {"name": "mode", "value": mode.value},
+                {"name": "nodes", "value": [n.plugin for n in graph.nodes]}],
+            actions=(["approve_run_real", "approve_run_sim", "cancel"] if name in
+                     {"palm_vision_tracking", "digital_twin_teleop_v15"} else
+                     ["approve_run_sim", "approve_run", "edit_in_graph", "cancel"]))
+        return AgentTurnResponse(turn_id, "habit", "已生成任务提案。请核对目标、参数和预演结果，真机动作需本机确认。",
+            proposed_graph=graph, approval_card=card, matched_skill=name, extra=extra_meta)
+
+    def reject_pending_graph(self, graph_id):
+        with self._approval_lock:
+            self._proposal_times.pop(graph_id, None)
+            return self.pending_graphs.pop(graph_id, None) is not None
+
     def approve_and_run(
         self,
         graph_id: str,
         *,
         execution_mode: ExecutionMode | None = None,
+        force_tier: str | None = None,
+        force_control_mode: str | None = None,
     ) -> dict[str, Any]:
         raw_graph = self.pending_graphs.get(graph_id)
         if raw_graph is None:
             log_hub_event("agent", "approve_missing_graph", level="WARNING", summary=f"Pending graph not found: {graph_id}")
             raise KeyError(f"Pending graph not found: {graph_id}")
-        graph = raw_graph.model_copy(update={"execution_mode": execution_mode}) if execution_mode is not None else raw_graph
+        graph = raw_graph.model_copy(deep=True)
+        if execution_mode is not None:
+            graph.execution_mode = execution_mode
+        from rebot_contracts.authorization import apply_grasp_force
+        apply_grasp_force(graph, force_tier, force_control_mode)
+        preview = graph.execution_mode in (ExecutionMode.REAL_DRY_RUN, ExecutionMode.SIM_RUN)
+        bridge = getattr(self, "bridge", None)
+        if getattr(bridge, "backend_name", None) == "real" and not preview:
+            from rebot_contracts.authorization import motion_approval
+            if not motion_approval.get():
+                raise ValueError("真机任务需选定执行模式并在本机确认")
         # Preflight right-wall check BEFORE popping so a rejected approval never deletes the pending graph.
         if hasattr(self.engine, "check_wall_preflight"):
             self.engine.check_wall_preflight(graph, graph.execution_mode)
-        self.pending_graphs.pop(graph_id, None)
-        calib_ops = self._ops.get("calib_ops")
-        if calib_ops is not None and hasattr(calib_ops, "release_interactive_gravity_if_active"):
-            calib_ops.release_interactive_gravity_if_active(reason=f"approve:{graph.graph_id}")
+        if hasattr(self.engine, "validate_start"):
+            self.engine.validate_start(graph)
+        with self._approval_lock:
+            if self.pending_graphs.get(graph_id) is not raw_graph:
+                raise KeyError("提案已撤销或已被消费")
+            if time.monotonic() - self._proposal_times.get(graph_id, time.monotonic()) > 300:
+                self.reject_pending_graph(graph_id)
+                raise ValueError("提案已过期，请重新规划")
+            self.pending_graphs.pop(graph_id)
         try:
             run_id = self.engine.start_async(graph)
         except Exception:
-            self.pending_graphs[graph_id] = raw_graph
+            with self._approval_lock:
+                self.pending_graphs.setdefault(graph_id, raw_graph)
             raise
+        if preview and graph.execution_mode == ExecutionMode.REAL_DRY_RUN:
+            # Keep a fresh proposal for the subsequent operator review. Calls
+            # racing with this preview still hold the consumed object identity.
+            with self._approval_lock:
+                self.pending_graphs.setdefault(graph_id, raw_graph.model_copy(deep=True))
         log_hub_event(
             "agent",
             "graph_approved",

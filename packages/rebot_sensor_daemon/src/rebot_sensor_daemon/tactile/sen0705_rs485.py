@@ -23,6 +23,8 @@ Hardware topology:
 from __future__ import annotations
 
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 from typing import Any
@@ -263,6 +265,12 @@ class SEN0705TactileDriver(BaseTactileDriver):
         self._ser_left: Any = None
         self._ser_right: Any = None
         self._dual_port_mode: bool = False
+        self._pair_lock = threading.RLock()
+        self._workers = None
+        self._previous_pair = None
+        self.pair_skew_ms = 0.
+        self.last_raw_changed = True
+        self.effective_hz = 50.
         self.active_ports: dict[str, str] = {}
         self.resolved_ports: dict[str, str] = {}
         self.adapter_chips: dict[str, str] = {}
@@ -284,6 +292,22 @@ class SEN0705TactileDriver(BaseTactileDriver):
             if s is not None and bool(getattr(s, "is_open", True)):
                 return True
         return False
+
+    @property
+    def pair_skew_limit_ms(self) -> float:
+        """Allow normal Linux USB/GPU scheduling jitter between dual CH343P 100 Hz threads."""
+        if float(self.effective_hz) >= 80.0:
+            return 25.0
+        return float(max(20.0, 1000.0 / max(1.0, float(self.effective_hz))))
+
+    def set_gains(self, left_gain: float, right_gain: float) -> None:
+        lg = float(left_gain)
+        rg = float(right_gain)
+        if not (np.isfinite(lg) and np.isfinite(rg) and 0.35 <= lg <= 2.5 and 0.35 <= rg <= 2.5):
+            raise ValueError(f"触觉增益超出安全范围 [0.35, 2.5]: left={lg}, right={rg}")
+        with self._pair_lock:
+            self.left_gain = lg
+            self.right_gain = rg
 
     @property
     def is_healthy(self) -> bool:
@@ -475,6 +499,8 @@ class SEN0705TactileDriver(BaseTactileDriver):
         self.adapter_chips = {}
         self.device_info = {}
         lp, rp, dual = self._resolve_target_ports()
+        if dual and lp and rp and Path(lp).resolve() == Path(rp).resolve():
+            raise OSError("双指并发采集需要两个独立串口")
         if getattr(self, "require_v13", False):
             from rebot_contracts.v13 import SERIALS
             ports = {i["realpath"]: i["serial"] for i in inspect_tactile_serial_ports()}
@@ -526,6 +552,10 @@ class SEN0705TactileDriver(BaseTactileDriver):
                 detail = "; ".join(errors) if errors else "no SEN0705 ports found"
                 raise OSError(f"Failed to open dual SEN0705 tactile sensors: {detail}")
             self._ser = self._ser_left or self._ser_right
+            if self._ser_left and self._ser_right:
+                self._workers = ThreadPoolExecutor(2, thread_name_prefix="sen0705")
+                if all(self.adapter_chips.get(side) == "CH343P" for side in ("left","right")):
+                    self.effective_hz = 100.
             self._consecutive_failures = 0
             return
 
@@ -557,7 +587,36 @@ class SEN0705TactileDriver(BaseTactileDriver):
             mat = mat[:, ::-1].copy()
         return mat
 
-    def _read_pair_raw(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+    def _read_port(self, side):
+        # Never let a disconnected right port fall through to the left handle.
+        port = getattr(self, "_ser_" + side)
+        mat = (
+            None
+            if port is None
+            else self._read_slave_32(
+                1,
+                port,
+                flip_width=getattr(self, side + "_flip_width"),
+                flip_length=getattr(self, side + "_flip_length"),
+            )
+        )
+        return mat, time.monotonic_ns()
+
+    def _read_pair_raw(self):
+        with self._pair_lock:
+            if self._workers is not None:
+                left, right = [self._workers.submit(self._read_port, s) for s in ("left", "right")]
+                try:
+                    l, tl = left.result()
+                finally:
+                    r, tr = right.result()
+                self.pair_skew_ms = abs(tl - tr) / 1e6 if l is not None and r is not None else 0.
+                if self.pair_skew_ms > self.pair_skew_limit_ms:
+                    return None, None
+                return l, r
+            return self._read_serial_pair()
+
+    def _read_serial_pair(self):
         if self._dual_port_mode:
             l_arr = (
                 self._read_slave_32(1, self._ser_left, flip_width=self.left_flip_width, flip_length=self.left_flip_length)
@@ -575,14 +634,26 @@ class SEN0705TactileDriver(BaseTactileDriver):
         return l_arr, r_arr
 
     def tare(self, samples: int = 10) -> None:
+        with self._pair_lock:
+            self._tare_exclusive(samples)
+            self._previous_pair = None
+
+    def _tare_exclusive(self, samples):
         ls, rs = [], []
         for _ in range(max(1, samples)):
             l_arr, r_arr = self._read_pair_raw()
-            if getattr(self, "require_v13", False) and (
-                l_arr is None or r_arr is None or not np.isfinite([l_arr, r_arr]).all()
-                or float(l_arr.sum() + r_arr.sum()) >= 40.
-            ):
-                raise RuntimeError("空载归零要求双指在线且无接触")
+            if getattr(self, "require_v13", False):
+                progress = f"归零原始采样 {len(ls)}/{samples}"
+                if self.pair_skew_ms > self.pair_skew_limit_ms:
+                    raise RuntimeError(f"{progress}，双指采样不同步，时差 {self.pair_skew_ms:.1f} ms")
+                if l_arr is None or r_arr is None:
+                    missing = "双指" if l_arr is r_arr else "左指" if l_arr is None else "右指"
+                    raise RuntimeError(f"{progress}，{missing}无反馈，请检查串口")
+                if not np.isfinite([l_arr, r_arr]).all() or l_arr.min() < 0 or r_arr.min() < 0:
+                    raise RuntimeError(f"{progress}，触觉阵列数值异常")
+                left, right = float(l_arr.sum()), float(r_arr.sum())
+                if left + right >= 40.:
+                    raise RuntimeError(f"{progress}，空载要求总压力低于 40 ADC，左 {left:.1f}，右 {right:.1f}")
             if l_arr is not None:
                 ls.append(l_arr)
             if r_arr is not None:
@@ -598,6 +669,12 @@ class SEN0705TactileDriver(BaseTactileDriver):
     def read_raw_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         l_arr, r_arr = self._read_pair_raw()
         self.last_pair_complete = l_arr is not None and r_arr is not None
+        self.last_raw_changed = False
+        if self.last_pair_complete:
+            pair = (l_arr,r_arr)
+            self.last_raw_changed = self._previous_pair is None or any(
+                not np.array_equal(a,b) for a,b in zip(pair,self._previous_pair))
+            self._previous_pair = pair
         if (l_arr is None and r_arr is None) or (getattr(self, "require_v13", False) and not self.last_pair_complete):
             base_err = self._last_io_error or "no_response"
             if l_arr is None and r_arr is not None:
@@ -625,6 +702,15 @@ class SEN0705TactileDriver(BaseTactileDriver):
         return self._last_l.copy(), self._last_r.copy()
 
     def close(self) -> None:
+        with self._pair_lock:
+            if self._workers:
+                self._workers.shutdown(wait=True)
+                self._workers = None
+            self._previous_pair = None
+            self.effective_hz = 50.
+            self._close_ports()
+
+    def _close_ports(self):
         closed_ids: set[int] = set()
         for attr in ("_ser_left", "_ser_right", "_ser"):
             s = getattr(self, attr, None)

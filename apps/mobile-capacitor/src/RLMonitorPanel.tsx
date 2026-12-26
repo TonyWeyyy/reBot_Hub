@@ -47,7 +47,8 @@ export const RLMonitorPanel: React.FC<RLMonitorPanelProps> = ({ client, snapshot
       setRl(r);
       setMlops(m);
     } catch {
-      /* gateway offline */
+      setRl(null);
+      setMlops(null);
     }
   }, [client]);
 
@@ -58,8 +59,8 @@ export const RLMonitorPanel: React.FC<RLMonitorPanelProps> = ({ client, snapshot
   }, [refresh]);
 
   const vram = snapshot?.vram_status ?? rl?.vram;
-  const usedGb = Math.round((vram?.hw_used_mb ?? 0) / 1024);
-  const totalGb = Math.max(1, Math.round((vram?.total_mb ?? 49140) / 1024));
+  const usedGb = vram?.hw_used_mb == null ? null : Math.round(vram.hw_used_mb / 1024);
+  const totalGb = vram?.total_mb ? Math.round(vram.total_mb / 1024) : null;
   const ww = snapshot?.world_watcher;
   const latestRl = rl?.jobs?.[0] ?? null;
   const latestBc = mlops?.jobs?.[0] ?? null;
@@ -70,7 +71,7 @@ export const RLMonitorPanel: React.FC<RLMonitorPanelProps> = ({ client, snapshot
         <div className="rm-card-head">
           <span className="rm-card-title">
             <Brain size={14} />
-            4090 D 显存 &amp; RL 训练监控
+            显存与 RL 训练监控
           </span>
           <button className="rm-btn" style={{ padding: "4px 8px", fontSize: 11 }} onClick={() => void refresh()}>
             <RefreshCw size={11} />
@@ -80,21 +81,21 @@ export const RLMonitorPanel: React.FC<RLMonitorPanelProps> = ({ client, snapshot
 
         <div className="rm-stat-row">
           <div className="rm-stat">
-            <span className="rm-stat-k">4090 D VRAM</span>
+            <span className="rm-stat-k">GPU 显存</span>
             <span className="rm-stat-v rm-mono">
-              {vram?.cloud_failover_active ? "云端热备" : `${usedGb}/${totalGb} GB`}
+              {vram?.cloud_failover_active ? "云端热备" : usedGb == null || totalGb == null ? "未知" : `${usedGb}/${totalGb} GB`}
             </span>
           </div>
           <div className="rm-stat">
             <span className="rm-stat-k">RL 认证策略</span>
             <span className="rm-stat-v rm-mono">
-              {rl?.certified_count ?? 0} / {rl?.checkpoints.length ?? 0}
+              {rl ? [rl.certified_count, rl.checkpoints.length].join(" / ") : "未知"}
             </span>
           </div>
           <div className="rm-stat">
             <span className="rm-stat-k">WorldWatcher</span>
             <span className="rm-stat-v rm-mono">
-              {ww?.enabled === false ? "OFF" : ww?.paused ? "PAUSE" : `3Hz #${ww?.tick_count ?? 0}`}
+              {!ww ? "未知" : ww.enabled === false ? "OFF" : ww?.paused ? "PAUSE" : `3Hz #${ww?.tick_count ?? 0}`}
             </span>
           </div>
         </div>
@@ -202,6 +203,8 @@ export const RLMonitorPanel: React.FC<RLMonitorPanelProps> = ({ client, snapshot
                       setRl(res.summary);
                       setNotice(res.report.summary);
                       onHaptic(res.report.certified ? [30, 30, 50] : [100, 40, 100]);
+                    } catch (err) {
+                      setNotice(`门禁运行失败: ${String(err)}`);
                     } finally {
                       setBusy("");
                     }
@@ -226,6 +229,8 @@ export const RLMonitorPanel: React.FC<RLMonitorPanelProps> = ({ client, snapshot
                         setRl(res.summary);
                         setNotice(`已注册实时插件 ${res.plugin_id}`);
                         onHaptic([30, 20, 45]);
+                      } catch (err) {
+                        setNotice(`注册插件失败: ${String(err)}`);
                       } finally {
                         setBusy("");
                       }

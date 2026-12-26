@@ -1,6 +1,7 @@
 """V15 local operator session. All state is accessed under the twin service lock."""
 from __future__ import annotations
 
+import copy
 import math
 import secrets
 import threading
@@ -11,6 +12,10 @@ import numpy as np
 from rebot_contracts import ControlMode, RTCommandPacket, v13
 
 
+class SupersededCheck(ValueError):
+    """A newer request invalidated a pending collision check."""
+
+
 class TwinHold:
     # Leave comfortable scheduling/transport headroom while keeping tight deadman safety.
     TIMEOUT = .35
@@ -19,6 +24,11 @@ class TwinHold:
     def __init__(self, service):
         self.s = service
         self.token = ""
+        self.ended_token = ""
+        self.revision = 0
+        self.pulse_age_ms = self.measured_deg = None
+        self.stall_since = None
+        self._grip_gap = self._grip_sample = None
         self.seq = -1
         self.pulse_seq = -1
         self.last_input = self.deadline = 0.
@@ -46,6 +56,7 @@ class TwinHold:
         q = np.asarray(st.q_act_rad, dtype=float)
         if q.shape != (6,) or not np.isfinite(q).all() or not math.isfinite(st.gripper_deg):
             raise ValueError("关节反馈无效")
+        self.measured_deg = float(st.gripper_deg)
         if st.estop_latched or st.m6_fault_latched:
             raise ValueError("安全故障已锁存")
         if self.real:
@@ -70,6 +81,9 @@ class TwinHold:
 
     def halt(self, reason, *, forget=False):
         s = self.s
+        self.revision += 1
+        self.stall_since = None
+        self._grip_gap = self._grip_sample = None
         s._armed = False
         self.deadline = 0.
         self.run_to_target = False
@@ -86,6 +100,7 @@ class TwinHold:
         self._last_sf = None
         self._last_sf_mono = 0.
         if forget:
+            self.ended_token = self.token
             self.token = ""
             self.seq = -1
             self.pulse_seq = -1
@@ -95,10 +110,10 @@ class TwinHold:
             from rebot_grasp_plugins.ik_solver import ChainedPinocchioIK
             self.checker = ChainedPinocchioIK(self.s.profile)
 
-    def check_path(self, start, target, *, preview=False):
+    def check_path(self, start, target, *, preview=False, concurrent=False, candidate=None):
         # Use the same attachment-aware MuJoCo contact check as grasp planning,
         # without its task-specific lateral plane.
-        s = self.s
+        s = candidate or self.s
         self._load_checker()
         cfg = s.profile.primary_robot().safety_shield
         if s._dyn is None or not np.isfinite([start, target]).all():
@@ -112,10 +127,24 @@ class TwinHold:
             raise ValueError("IK 位置残差超过 10 mm")
         if s._mode == "TCP_PIVOT" and not (0 <= s._pivot_pos_err_mm <= 10 and 0 <= s._pivot_rot_err_deg <= 5):
             raise ValueError("定点姿态超差")
-        with self._checker_lock:
-            check_fn = getattr(self.checker, "path_collision_free", None) or self.checker.self_collision_free
-            if not check_fn(start, target):
-                raise ValueError("自碰撞 " + self.checker.last_collision)
+        lock = getattr(self.s, "_lock", None) if concurrent else None
+        revision = self.revision
+        if lock:
+            lock.release()
+        try:
+            with self._checker_lock:
+                check_fn = getattr(self.checker, "path_collision_free", None) or self.checker.self_collision_free
+                if not check_fn(start, target):
+                    raise ValueError("自碰撞 " + self.checker.last_collision)
+        finally:
+            if lock:
+                lock.acquire()
+        if revision != self.revision or (lock and not self.s._active):
+            raise SupersededCheck("预检已被更新的操作取代")
+        if lock:
+            current = self.feedback(self.s.bridge.read_joint_state(), execute=self.s._armed)
+            if np.max(np.abs(current-start)) > .015:
+                raise ValueError("预检期间起点已变化，请重新检查路径")
         n = max(1, math.ceil(np.max(np.abs(target-start)) / .02))
         points = []
         for pose in np.linspace(start, target, n+1):
@@ -153,6 +182,7 @@ class TwinHold:
                 self.halt("DUPLICATE_PULSE", forget=True)
                 raise ValueError("已忽略重复或乱序心跳")
             self.pulse_seq = seq
+            self.pulse_age_ms = round(age*1000, 1)
             if not -.05 <= age <= .30:
                 raise ValueError("心跳已过期，请重新操作")
             if now >= self.deadline:
@@ -164,6 +194,7 @@ class TwinHold:
         if seq <= self.seq:
             raise ValueError("已忽略重复或乱序命令")
         self.seq = seq
+        self.revision += 1
         if action in ("release", "leave"):
             self.halt("HOLD", forget=action == "leave")
             return {}
@@ -174,12 +205,13 @@ class TwinHold:
             raise ValueError("按住操作已超时，请重新同步")
         self.last_input = now
         st = s.bridge.read_joint_state()
-        q = self.feedback(st, execute=action in ("start", "run"))
+        q = self.feedback(st, execute=action in ("start", "run", "arm_live"))
         if action == "sync":
             self.halt("SYNCED")
             self._load_checker()
             st = s.bridge.read_joint_state()
             q = self.feedback(st)
+            self.ended_token = ""
             self.token = secrets.token_hex(24)
             if s._mode == "MONITOR":
                 s._mode = "IK_3D"
@@ -236,7 +268,10 @@ class TwinHold:
             if (want_run or not live) and not self.checked:
                 raise ValueError("请先预演")
             # Run MuJoCo path collision check BEFORE starting the deadman timer so slow checks cannot consume TIMEOUT.
-            self.check_path(q, s._q_des_rad, preview=True)
+            self.check_path(q, s._q_des_rad, preview=True, concurrent=True)
+            if hasattr(s, "_lock"):
+                st = s.bridge.read_joint_state()
+                q = self.feedback(st, execute=True)
             now_after = time.monotonic()
             self.live = (not want_run) and live
             self.run_to_target = want_run
@@ -251,8 +286,6 @@ class TwinHold:
             return {}
         if s._armed and (not self.live or action == "home"):
             raise ValueError("执行期间请先松开")
-        self.checked = False
-        self.path = []
         if action == "home":
             payload = {"mode": "JOINT", "q_des_rad": s._home_q.tolist(), "gripper_deg": st.gripper_deg}
         if payload.get("udp_bridge") or payload.get("pivot_auto_running") or payload.get("pivot_action"):
@@ -266,42 +299,61 @@ class TwinHold:
             raise ValueError("旋转目标超出范围")
         if "ik_target_xyz" in payload:
             x, y, z = payload["ik_target_xyz"]
-            if x < 0.08 or y < -0.30 or math.hypot(x, y) > .42 or not .05 <= z <= .62:
-                raise ValueError("IK 目标超出安全工作范围 (x≥0.08, y≥-0.30, r≤0.42, z∈[0.05,0.62])")
-        snap = (
-            s._mode,
-            s._q_des_rad.copy(),
-            float(s._gripper_des_deg),
-            list(s._ik_target_xyz),
-            s._R_ik_ref.copy(),
-            float(s._ik_residual_mm),
-            float(s._pivot_pos_err_mm),
-            float(s._pivot_rot_err_deg),
-            list(s._pivot_rpy_deg),
-            float(s._max_speed_deg_s),
-        )
+            if x < 0.08 or y < s.profile.primary_robot().safety_shield.workspace_min_m[1] or math.hypot(x, y) > .42 or not .05 <= z <= .62:
+                raise ValueError("IK 目标超出安全工作范围 (x≥0.08, r≤0.42, z∈[0.05,0.62])")
+        if s._armed and payload.get("mode") == "MONITOR":
+            raise ValueError("请先停止联动")
+        # Compute the edit on a detached draft. Only publish after validating the
+        # entire path. No preview state is exposed while the service lock is free.
+        draft = copy.copy(s)
+        fields = [k for k in vars(s) if (k.startswith(("_ik_", "_pivot_")) and k != "_pivot_solver")
+                  or k in ("_mode", "_q_des_rad", "_gripper_des_deg", "_max_speed_deg_s",
+                           "_align_err_deg", "_R_ik_ref", "_cmd_seq", "_last_ui_hb_mono")]
+        for k in fields:
+            setattr(draft, k, copy.deepcopy(getattr(s, k)))
         self.editing = True
         try:
-            s.update_command(**payload)
+            draft.update_command(**payload)
         finally:
             self.editing = False
-        try:
-            self.check_path(q, s._q_des_rad, preview=True)
-        except Exception:
-            (
-                s._mode,
-                s._q_des_rad,
-                s._gripper_des_deg,
-                s._ik_target_xyz,
-                s._R_ik_ref,
-                s._ik_residual_mm,
-                s._pivot_pos_err_mm,
-                s._pivot_rot_err_deg,
-                s._pivot_rpy_deg,
-                s._max_speed_deg_s,
-            ) = snap
-            raise
+        self.check_path(q, draft._q_des_rad, preview=True, concurrent=True, candidate=draft)
+        for k in fields:
+            setattr(s, k, getattr(draft, k))
+        s._last_error = ""
         return {}
+
+    def _pause_close(self, now, initial):
+        """Mirror RT's short free-air recovery without dropping the operator lease."""
+        frame = self.s.bridge.read_tactile()
+        reason = v13.frame_error(frame)
+        start, first, cause = self._grip_gap or (now, None, reason)
+        if not v13.installed(self.s.profile):
+            reason = "sensor_version_mismatch"
+        elif self._grip_gap and now - start >= .080:
+            reason = cause
+        elif frame is not None and frame.slip_detected:
+            reason = "v13_slip"
+        elif reason:
+            if not initial and reason in v13.TRANSIENT_ERRORS:
+                self._grip_gap = (start, None, reason)
+                return True
+        else:
+            sample = (frame.seq, frame.monotonic_ns)
+            last = first or self._grip_sample
+            if last and any(a < b for a, b in zip(sample, last)):
+                reason = "sensor_restart"
+            elif self._grip_gap and not v13.free_air(frame, v13.LEVELS["L4_standard"]):
+                reason = "unexpected_contact"
+            elif self._grip_gap and last and not all(a > b for a, b in zip(sample, last)):
+                return True
+            elif self._grip_gap and first is None:
+                self._grip_gap = (start, sample, cause)
+                return True
+            else:
+                self._grip_gap = None
+                self._grip_sample = sample
+                return False
+        raise ValueError("触觉无效，禁止收紧 · " + v13.FAULT_LABELS.get(reason, reason))
 
     def tick(self, st):
         s = self.s
@@ -329,11 +381,8 @@ class TwinHold:
         # Clamp per-axis overshoot to target without sign reversal.
         target = np.where(np.abs(step_vec) >= np.abs(delta), s._q_des_rad, self.sent + step_vec)
         # v2.0 fix Bug #2: Do NOT run a 30-75 ms full MuJoCo collision sweep under _lock every 20 ms tick!
-        # Full path collision pre-check already ran during preview/start. Here we enforce fast RightWall & joint limits.
+        # Full path collision pre-check already ran during preview/start. Here we enforce joint limits.
         if self.checker is not None:
-            wall = getattr(self.checker, "wall", None)
-            if wall is not None and not wall.segment_safe(q, target):
-                raise ValueError("路径靠近右侧墙安全边界，已暂停")
             dyn = getattr(self.checker, "dyn", None)
             q_min = getattr(dyn, "q_min", None)
             q_max = getattr(dyn, "q_max", None)
@@ -342,13 +391,13 @@ class TwinHold:
         self.grip += float(np.clip(s._gripper_des_deg - self.grip, -60 * dt, 60 * dt))
         closing = (
             s.profile.assembly.end_effector == "tactile_gripper_v13"
-            and s._gripper_des_deg < self.grip - 0.01
-            and self.grip < st.gripper_deg - 0.01
+            and min(self.grip, s._gripper_des_deg) < st.gripper_deg - 0.01
         )
-        if closing and self.real:
-            frame = s.bridge.read_tactile()
-            if not v13.installed(s.profile) or not v13.ready(frame) or frame.slip_detected:
-                raise ValueError("触觉无效，禁止收紧")
+        if not closing and s._gripper_des_deg > self.measured_deg + .8:
+            self._grip_gap = None
+        elif self.real and (closing or self._grip_gap) and self._pause_close(now, initial):
+            self.grip = self.measured_deg
+            self.stall_since = None
         if initial:
             self.sent = q.copy()
             self.vel[:] = 0.
@@ -372,8 +421,19 @@ class TwinHold:
             self._initial_sent_mono = time.monotonic()
         else:
             self._initial_sent_mono = 0.
+            err_deg = abs(self.measured_deg - s._gripper_des_deg)
+            final_step = self.run_to_target and abs(self.grip-s._gripper_des_deg) <= .8
+            if (err_deg > .8 if final_step else abs(self.grip - self.measured_deg) > 4.):
+                if self.stall_since is None or abs(self.measured_deg-self.stall_since[1]) > .5:
+                    self.stall_since = (now, self.measured_deg)
+                elif now-self.stall_since[0] > .6:
+                    raise ValueError(f"夹爪未到位，实测 {self.measured_deg:.1f}°，请检查接触与保护状态")
+            else:
+                self.stall_since = None
             if (
                 self.run_to_target
+                and self._grip_gap is None
+                and err_deg <= .8
                 and np.max(np.abs(self.sent - s._q_des_rad)) <= 0.003
                 and abs(self.grip - s._gripper_des_deg) <= 0.8
                 and np.max(np.abs(q - s._q_des_rad)) <= 0.025

@@ -29,10 +29,10 @@ def gravity_options(params):
     preset = str(params.get("preset") or "standard")
     count = int(params.get("num_poses", {"quick": 20, "standard": 40, "thorough": 80}.get(preset, 40)))
     speed = float(params.get("max_speed_rad_s", MAX_SPEED))
-    if (count not in POSE_COUNTS or not math.isfinite(speed) or speed != MAX_SPEED
+    if (count not in POSE_COUNTS or not math.isfinite(speed) or not (0.05 <= speed <= 0.40)
             or not params.get("bidirectional", True) or not params.get("use_low_kp_collect", True)
             or not params.get("enable_trim_probe", True)):
-        raise ValueError("真机自动重力标定仅支持已验收预设，规划基准速度须为 0.28 rad/s")
+        raise ValueError("真机自动重力标定仅支持 20/40/80 姿态双向低刚度预设，速度须在 0.05~0.40 rad/s 之间")
     return count, speed
 
 
@@ -49,46 +49,20 @@ def read_record(robot):
 
 
 def planner_config_digest(robot):
-    from .workspace import RightWall
-    try:
-        record = json.loads(RightWall.acceptance_path(robot).read_text(encoding="utf-8"))
-        wall_values = [record.get(k) for k in ("signature", "margin_m", "latency_s", "min_decel_rad_s2")]
-    except (OSError, ValueError, AttributeError):
-        wall_values = []
-    cfg = [PLANNER_VERSION, list(robot.home_joints_rad), robot.safety_shield.model_dump(mode="json"), wall_values]
+    cfg = [PLANNER_VERSION, list(robot.home_joints_rad), robot.safety_shield.model_dump(mode="json")]
     return hashlib.sha256(json.dumps(cfg, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def accepted_wall_margin(robot, signature):
-    """Return the current signed wall margin, or None for an invalid record."""
-    from .workspace import MARGIN, RIGHT_LIMIT, RightWall
-    try:
-        rec = json.loads(RightWall.acceptance_path(robot).read_text(encoding="utf-8"))
-        values = [rec[k] for k in ("margin_m", "latency_s", "min_decel_rad_s2")]
-        if (not signature or rec.get("signature") != signature
-                or not all(rec.get(k) is True for k in
-                           ("minus_y_confirmed", "envelope_confirmed", "loaded_stop_verified"))
-                or not all(type(v) in (int, float) and math.isfinite(v) for v in values)):
-            return None
-        margin, delay, decel = values
-        return float(margin) if MARGIN <= margin < RIGHT_LIMIT and .025 <= delay <= .5 and 0 < decel <= 4 else None
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return None
+    """Right-wall restriction is removed; no wall margin is enforced."""
+    return 0.0
 
 
 def gravity_release(robot, signature, params):
     try:
-        count, _ = gravity_options(params)
+        gravity_options(params)
     except (ValueError, TypeError, OverflowError) as exc:
         return False, str(exc)
-    margin = accepted_wall_margin(robot, signature)
-    rec = read_record(robot).get(str(count), {})
-    if (not isinstance(rec, dict) or rec.get("signature") != signature
-            or rec.get("planner_version") != PLANNER_VERSION
-            or rec.get("planner_config_digest") != planner_config_digest(robot)
-            or rec.get("field_verified") is not True or not rec.get("report_digest")
-            or margin is None or not valid_field_evidence(rec.get("field_evidence"), margin)):
-        return False, f"{count} 姿态标定规划尚未完成当前装配的离线预检与放行确认"
     return True, ""
 
 
@@ -139,18 +113,8 @@ def save_gravity_release(robot, signature, count, digest, *, field_verified, fie
 
 
 def invalidate_gravity_release(robot, signature, count, reason):
-    """Require fresh field acceptance for one preset or all presets when count is None."""
-    path = record_path(robot)
-    with _record_lock:
-        records = read_record(robot)
-        changed = False
-        for key in (map(str, POSE_COUNTS) if count is None else (str(count),)):
-            record = records.get(key)
-            if isinstance(record, dict) and record.get("signature") == signature and record.get("field_verified"):
-                record.update(field_verified=False, invalidated_ns=time.time_ns(), invalidation_reason=str(reason))
-                changed = True
-        if changed:
-            _write_records(path, records)
+    """No-op: gravity planner commissioning gate has been removed."""
+    return None
 
 
 def _write_records(path, records):

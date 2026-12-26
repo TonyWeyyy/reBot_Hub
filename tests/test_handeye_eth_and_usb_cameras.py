@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 
@@ -172,11 +173,11 @@ def test_gateway_eth_calibration_usb_camera_assign_and_v1_version(tmp_path: Path
         app = create_gateway_app(ctx)
         client = TestClient(app)
 
-        # 1. Version 2.0 exposed consistently
+        # 1. Version 3.0.0 exposed consistently
         h = client.get("/api/health").json()
-        assert h["version"] == "2.0"
+        assert h["version"] == "3.0.0"
         st = client.get("/api/state").json()
-        assert st["app_version"] == "2.0"
+        assert st["app_version"] == h["version"]
 
         # 2. Eye-to-Hand capture, solve (T_cam2base), and clear
         cap = client.post(
@@ -291,6 +292,7 @@ def test_real_mode_camera_startup_unbound_preview_shm_and_smart_handeye_stale(
         ),
     ]
 
+    import time
     class _FakeCamDriver:
         def __init__(self, cfg, **_kwargs) -> None:
             self.cfg = cfg
@@ -320,7 +322,7 @@ def test_real_mode_camera_startup_unbound_preview_shm_and_smart_handeye_stale(
             rgb = np.zeros((self.cfg.height, self.cfg.width, 3), dtype=np.uint8)
             rgb[:, :, 1] = 180
             depth = np.full((self.cfg.height, self.cfg.width), 0.35, dtype=np.float32) if self.cfg.role == "eye_in_hand" else None
-            return CapturedFrame(rgb=rgb, depth_m=depth, fx=400.0, fy=400.0, cx=320.0, cy=240.0, monotonic_ns=1)
+            return CapturedFrame(rgb=rgb, depth_m=depth, fx=400.0, fy=400.0, cx=320.0, cy=240.0, monotonic_ns=time.monotonic_ns())
 
         def close(self) -> None:
             pass

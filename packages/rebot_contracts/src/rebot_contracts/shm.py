@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import struct
+import threading
 import time
 from multiprocessing import resource_tracker, shared_memory
 from typing import Any
@@ -70,6 +71,12 @@ _WORLD_HDR_SIZE = struct.calcsize(_WORLD_HDR_FMT)
 _WORLD_TOTAL_SIZE = _WORLD_HDR_SIZE + _WORLD_MAX_BYTES
 
 
+# multiprocessing tracks names as a set. An embedded reader must not
+# unregister its local writer, which still owns cleanup at unlink time.
+_local_shm_owners: set[str] = set()
+_shm_lifecycle_lock = threading.RLock()
+
+
 def _open_or_create_shm(name: str, size: int, create: bool) -> shared_memory.SharedMemory:
     clean_name = name.lstrip("/")
     if create:
@@ -81,8 +88,11 @@ def _open_or_create_shm(name: str, size: int, create: bool) -> shared_memory.Sha
             pass
         shm = shared_memory.SharedMemory(name=clean_name, create=True, size=size)
         shm.buf[:size] = bytes(size)
+        _local_shm_owners.add(clean_name)
         return shm
     shm = shared_memory.SharedMemory(name=clean_name, create=False)
+    if clean_name in _local_shm_owners:
+        return shm
     # Non-creator processes must NOT unlink the owner's SHM segment on exit via Python's resource_tracker.
     try:
         resource_tracker.unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]
@@ -96,7 +106,8 @@ class _BaseShmChannel:
         self.name = name.lstrip("/")
         self.size = size
         self._creator = create
-        self._shm = _open_or_create_shm(self.name, size=size, create=create)
+        with _shm_lifecycle_lock:
+            self._shm = _open_or_create_shm(self.name, size=size, create=create)
         self._local_ver = 0
 
     def close(self) -> None:
@@ -106,10 +117,13 @@ class _BaseShmChannel:
             pass
 
     def unlink(self) -> None:
-        try:
-            self._shm.unlink()
-        except FileNotFoundError:
-            pass
+        with _shm_lifecycle_lock:
+            try:
+                self._shm.unlink()
+            except FileNotFoundError:
+                pass
+            finally:
+                _local_shm_owners.discard(self.name)
 
     def __enter__(self) -> "_BaseShmChannel":
         return self
@@ -224,7 +238,17 @@ class ShmTactileChannel(_BaseShmChannel):
         buf = self._shm.buf
         flat_l = [float(x) for row in frame.left_4x8 for x in row]
         flat_r = [float(x) for row in frame.right_4x8 for x in row]
-        tier_bytes = frame.force_tier.encode("utf-8")[:24].ljust(24, b"\x00")
+        # Inverted flags default to legacy fresh/valid for old producers. Bit 0
+        # also drops on invalid pairs so old consumers fail closed.
+        healthy = frame.sensor_ok and frame.sample_fresh and frame.pair_valid and not frame.sensor_error
+        flags = (int(healthy) | (2 if healthy and frame.v13_verified else 0)
+                 | (0 if frame.raw_changed else 4) | (0 if frame.sample_fresh else 8)
+                 | (0 if frame.pair_valid else 16)
+                 | (min(1023,max(0,round(frame.pair_skew_ms*10))) << 5)
+                 | ((frame.calibration_tag & 65535) << 15))
+        # Invalid pairs carry a diagnostic in the unused tier slot. Keep the 324 byte ABI.
+        tag = "!" + frame.sensor_error if not healthy and frame.sensor_error else frame.force_tier
+        tier_bytes = tag.encode("utf-8")[:24].ljust(24, b"\x00")
         payload = struct.pack(
             _TACTILE_PAYLOAD_FMT,
             *flat_l,
@@ -239,7 +263,7 @@ class ShmTactileChannel(_BaseShmChannel):
             float(frame.cop_right_rc[1]),
             float(frame.balance_ratio),
             int(frame.slip_detected),
-            int(frame.sensor_ok) | (2 if frame.sensor_ok and frame.v13_verified else 0),
+            flags,
             tier_bytes,
         )
         ver = struct.unpack_from("<Q", buf, 0)[0]
@@ -291,7 +315,13 @@ class ShmTactileChannel(_BaseShmChannel):
                     slip_detected=bool(vals[73]),
                     sensor_ok=bool(vals[74] & 1),
                     v13_verified=bool(vals[74] & 2),
-                    force_tier=tier or "L4_standard",
+                    raw_changed=not bool(vals[74] & 4),
+                    sample_fresh=not bool(vals[74] & 8),
+                    pair_valid=not bool(vals[74] & 16),
+                    pair_skew_ms=((vals[74] >> 5) & 1023)/10.,
+                    calibration_tag=(vals[74] >> 15) & 65535,
+                    sensor_error=tier[1:] if tier.startswith("!") else "",
+                    force_tier="L4_standard" if tier.startswith("!") else tier or "L4_standard",
                     seq=int(seq),
                     monotonic_ns=int(ts),
                 )

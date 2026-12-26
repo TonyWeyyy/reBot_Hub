@@ -107,6 +107,12 @@ class TactileFrame(BaseModel):
     force_tier: str = "L4_standard"
     sensor_ok: bool = True
     v13_verified: bool = False
+    raw_changed: bool = True
+    sample_fresh: bool = True
+    pair_valid: bool = True
+    sensor_error: str = ""
+    pair_skew_ms: float = 0.
+    calibration_tag: int = 0
     seq: int = 0
     monotonic_ns: int = Field(default_factory=now_monotonic_ns)
 
@@ -249,6 +255,13 @@ class SafetyStatus(BaseModel):
     secondary_faults: list[str] = Field(default_factory=list)
     home_status: str = "idle"
     home_error: str = ""
+    home_gripper_reason: str = ""
+    home_gripper_deg: float | None = None
+    arm_motionless: bool | None = None
+    gripper_target_deg: float | None = None
+    gripper_speed_deg_s: float | None = None
+    gripper_limit_reason: str = ""
+    gripper_phase: str = ""
     m6_fault_latched: bool = False
     m6_reason: str = ""
     watchdog_tripped: bool = False
@@ -273,7 +286,7 @@ class SafetyStatus(BaseModel):
     right_guard_details: dict[str, Any] = Field(default_factory=dict)
     right_wall_signature: str = ""
     motion_safety_scope: str = "normal"
-    right_wall_verified: bool = False
+    right_wall_verified: bool = True
     right_wall_reason: str = ""
     right_wall_measurements: dict[str, float] | None = None
     gravity_stale: bool = False

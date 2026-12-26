@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from rebot_contracts import CameraConfig
+from rebot_contracts.camera_binding import camera_intrinsics
 
 from ..camera_discovery import scan_usb_cameras
 from .base import BaseCameraDriver, CapturedFrame
@@ -57,6 +58,9 @@ def resolve_uvc_device_path(cfg: CameraConfig) -> str:
             if c.serial and c.serial.strip() == want_serial:
                 return c.device
 
+        if uvc_cams:
+            raise RuntimeError(f"未找到序列号为 {want_serial} 的 USB 相机，请核对相机绑定")
+
     # 4. Exact physical USB port match
     if want_port:
         for c in uvc_cams:
@@ -88,6 +92,7 @@ def resolve_uvc_device_path(cfg: CameraConfig) -> str:
 class UVCCameraDriver(BaseCameraDriver):
     def __init__(self, cfg: CameraConfig) -> None:
         self.cfg = cfg
+        self._intrinsic_check = 0.
         self._cap = None
         self.resolved_device: str = ""
         self._hw_info: dict[str, Any] = {}
@@ -160,6 +165,10 @@ class UVCCameraDriver(BaseCameraDriver):
         except Exception:
             pass
         self._populate_hardware_info(src)
+        if self.cfg.serial and self._hw_info.get("serial") != self.cfg.serial:
+            self._cap.release()
+            self._cap = None
+            raise RuntimeError("相机序列号与绑定不符，请重新选择相机")
 
     def read_frame(self) -> CapturedFrame | None:
         if self._cap is None:
@@ -169,14 +178,20 @@ class UVCCameraDriver(BaseCameraDriver):
             return None
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         if rgb.shape[:2] != (self.cfg.height, self.cfg.width):
-            rgb = cv2.resize(rgb, (self.cfg.width, self.cfg.height))
+            raise RuntimeError(
+                f"相机输出 {rgb.shape[1]}×{rgb.shape[0]}，与配置 {self.cfg.width}×{self.cfg.height} 不符。请先选择实际分辨率。"
+            )
+        if time.monotonic() >= self._intrinsic_check:
+            self._intrinsic_check = time.monotonic() + 1.
+            self._intrinsics = camera_intrinsics(self.cfg)
+        K = self._intrinsics["camera_matrix"] if self._intrinsics else None
         return CapturedFrame(
             rgb=np.ascontiguousarray(rgb, dtype=np.uint8),
             depth_m=None,
-            fx=float(self.cfg.width) * 0.8,
-            fy=float(self.cfg.width) * 0.8,
-            cx=float(self.cfg.width) * 0.5,
-            cy=float(self.cfg.height) * 0.5,
+            fx=K[0][0] if K else float(self.cfg.width) * 0.8,
+            fy=K[1][1] if K else float(self.cfg.width) * 0.8,
+            cx=K[0][2] if K else float(self.cfg.width) * 0.5,
+            cy=K[1][2] if K else float(self.cfg.height) * 0.5,
             monotonic_ns=time.monotonic_ns(),
         )
 

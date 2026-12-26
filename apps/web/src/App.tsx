@@ -1,3 +1,4 @@
+import { TargetPicker, RecordingEvents } from "./components/WorkstationReview";
 import { completedDynamicStep, type DynamicRun } from "./utils/dynamicCalibration";
 import { agentId, AgentWorkspace, AssistantText, Evidence } from "./components/AgentWorkspace";
 import { HubActionDialog, type HubActionDialogState } from "./components/HubActionDialog";
@@ -47,6 +48,7 @@ import {
 } from "lucide-react";
 import {
   ReBotClient,
+  type MotionProposal,
   type AgentStreamEvent,
   type AgentTraceStep,
   type AgentTurnResponse,
@@ -63,7 +65,7 @@ import {
 } from "@rebot/protocol-sdk";
 import {
   ConfirmModal,
-  DigitalTwinViewport,
+  ErrorBoundary,
   FivePanelMonitor,
   SafetyTopBar,
   ServerDrivenCard,
@@ -72,20 +74,16 @@ import {
   type ConfirmDialogOptions,
   type StudioThemePreset,
 } from "@rebot/ui-kit";
-import { HybridTaskGraphEditor } from "@rebot/graph-editor";
 import { AgentTraceBlock } from "./components/AgentTraceBlock";
-import { GuidedCalibrationCenter } from "./components/GuidedCalibrationCenter";
-import { MLRLStudio } from "./components/MLRLStudio";
 import { ModelCatalogSettingsCard } from "./components/ModelCatalogSettingsCard";
-import { MotorStudioView } from "./components/MotorStudioView";
 import { QuickStartModal } from "./components/QuickStartModal";
-import { CustomCadManagerCard } from "./components/CustomCadManagerCard";
 import { DigitalTwinControlPanel } from "./components/DigitalTwinControlPanel";
 import { TwinVisualGraspBar } from "./components/TwinVisualGraspBar";
 import { CartesianImpedanceLiveBar, CartesianImpedancePanel } from "./components/CartesianImpedancePanel";
 import { TcpPivotLiveBar, TcpPivotPanel } from "./components/TcpPivotPanel";
 import { SkillsLibraryView } from "./components/SkillsLibraryView";
 import { HardwareProfiles } from "./components/HardwareProfiles";
+import { RuntimeLogCenter } from "./components/RuntimeLogCenter";
 import { UrdfHotSwapCard } from "./components/UrdfHotSwapCard";
 import { UsbCameraAssignCard } from "./components/UsbCameraAssignCard";
 import {
@@ -240,8 +238,27 @@ function renderFormattedText(text: string): React.ReactNode {
 const WELCOME_MESSAGE =
   "你好，我是 **ReBot Agent**。请直接通过文字或语音告诉我你想做的项目或操作（例如「我想做机械臂追踪手掌」「我要设置home位置」「当前连接的是什么相机」），我会在对应任务中为你说明简介与步骤。";
 
+const DigitalTwinViewport = React.lazy(() => import("@rebot/ui-kit/src/DigitalTwinViewport").then(module => ({ default: module.DigitalTwinViewport })));
+const HybridTaskGraphEditor = React.lazy(() => import("@rebot/graph-editor").then(module => ({ default: module.HybridTaskGraphEditor })));
+const MLRLStudio = React.lazy(() => import("./components/MLRLStudio").then(module => ({ default: module.MLRLStudio })));
+const CustomCadManagerCard = React.lazy(() => import("./components/CustomCadManagerCard").then(module => ({ default: module.CustomCadManagerCard })));
+const MotorStudioView = React.lazy(() => import("./components/MotorStudioView").then(module => ({ default: module.MotorStudioView })));
+const GuidedCalibrationCenter = React.lazy(() => import("./components/GuidedCalibrationCenter").then(module => ({ default: module.GuidedCalibrationCenter })));
 export const App: React.FC = () => {
-  const client = useMemo(() => new ReBotClient(""), []);
+  const client = useMemo(() => {
+    const isTauri =
+      typeof window !== "undefined" &&
+      (window.location.protocol === "tauri:" ||
+        window.location.hostname === "tauri.localhost" ||
+        Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__));
+    return new ReBotClient(isTauri ? "http://127.0.0.1:8080" : "");
+  }, []);
+  useEffect(() => {
+    const tauri = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    if (tauri?.invoke) {
+      void tauri.invoke("start_hub_backend").catch(() => undefined);
+    }
+  }, []);
   const [activePanel, setActivePanel] = useState<TabId | null>(null);
   const [lastPanel, setLastPanel] = useState<TabId>("twin");
   const [panelMaximized, setPanelMaximized] = useState(false);
@@ -277,8 +294,10 @@ export const App: React.FC = () => {
   const [guideOpen, setGuideOpen] = useState(false);
   const [displayHz, setDisplayHz] = useState<number>(60);
 
+  const [tactileFocusRequest, setTactileFocusRequest] = useState(0);
   const openPanel = useCallback((id: TabId) => {
     setActivePanel(id);
+    setPanelMaximized(id === "graph");
     setLastPanel(id);
   }, []);
 
@@ -313,23 +332,50 @@ export const App: React.FC = () => {
     [client, openPanel]
   );
 
+  const snapshotRef = useRef<HubStateSnapshot | null>(null);
   const closePanel = useCallback(() => {
-    setActivePanel(null);
+    setActivePanel((cur) => {
+      const vg = snapshotRef.current?.vision_grasp_session;
+      if (
+        (cur === "monitor" || cur === "twin") &&
+        vg?.active &&
+        !["executing", "teaching_pose", "moving_observe"].includes(vg.stage || "")
+      ) {
+        void client.closeVisionGraspSession().catch(() => {});
+      }
+      return null;
+    });
     setPanelMaximized(false);
-  }, []);
+  }, [client]);
 
   const toggleNavPanel = useCallback(
     (id: TabId) => {
       setActivePanel((cur) => {
+        const vg = snapshotRef.current?.vision_grasp_session;
+        const canCloseVg =
+          vg?.active &&
+          !["executing", "teaching_pose", "moving_observe"].includes(vg.stage || "");
+        const leavingVision =
+          (cur === "monitor" || cur === "twin") &&
+          id !== "monitor" &&
+          id !== "twin" &&
+          canCloseVg;
+        if (leavingVision) {
+          void client.closeVisionGraspSession().catch(() => {});
+        }
         if (cur === id) {
+          if ((cur === "monitor" || cur === "twin") && canCloseVg) {
+            void client.closeVisionGraspSession().catch(() => {});
+          }
           setPanelMaximized(false);
           return null;
         }
+        setPanelMaximized(id === "graph");
         setLastPanel(id);
         return id;
       });
     },
-    []
+    [client]
   );
 
   const toggleSidePanel = useCallback(() => {
@@ -489,6 +535,7 @@ export const App: React.FC = () => {
   }, []);
   const [connected, setConnected] = useState(false);
   const [snapshot, setSnapshot] = useState<HubStateSnapshot | null>(null);
+  snapshotRef.current = snapshot;
   const [executionMode, setExecutionMode] = useState<ExecutionMode>("SIM_RUN");
   const [profiles, setProfiles] = useState<Awaited<ReturnType<ReBotClient["getProfiles"]>>["profiles"]>([]);
   const [actionDialog, setActionDialog] = useState<HubActionDialogState | null>(null);
@@ -598,8 +645,15 @@ export const App: React.FC = () => {
     snapshot_path: string;
   } | null>(null);
 
-  const [mcapFiles, setMcapFiles] = useState<Array<{ file_id: string; size_bytes: number }>>([]);
+  const [mcapFiles, setMcapFiles] = useState<Array<{ file_id: string; size_bytes: number; modified_ts?: number }>>([]);
+  const [mcapSubTab, setMcapSubTab] = useState<"logs" | "mcap" | "settings">("logs");
+  const [mcapChecked, setMcapChecked] = useState<Record<string, boolean>>({});
+  const [mcapPlaying, setMcapPlaying] = useState(false);
+  const [replayCamB64, setReplayCamB64] = useState<string | null>(null);
+  const mcapReqSeqRef = useRef(0);
+  const mcapScrubLastRef = useRef(0);
   const [selectedMcap, setSelectedMcap] = useState("");
+  const [timeline, setTimeline] = useState<Awaited<ReturnType<ReBotClient["getMcapTimeline"]>>>();
   const [mcapDuration, setMcapDuration] = useState(0);
   const [mcapTime, setMcapTime] = useState(0);
   const [replayJoints, setReplayJoints] = useState<number[] | null>(null);
@@ -634,9 +688,8 @@ export const App: React.FC = () => {
   const [dynStep, setDynStep] = useState<0 | 1 | 2>(0);
   const [dynRun, setDynRun] = useState<DynamicRun | null>(null);
   const dynKey = JSON.stringify([snapshot?.backend, snapshot?.assembly_hash, profileRev,
-    snapshot?.safety?.right_wall_signature, snapshot?.safety?.right_wall_measurements,
     snapshot?.safety?.safety_fault_epoch]);
-  const locked = Boolean(snapshot?.safety?.estop_latched || snapshot?.safety?.m6_fault_latched
+  const locked = !connected || !snapshot || Boolean(snapshot?.safety?.estop_latched || snapshot?.safety?.m6_fault_latched
     || snapshot?.safety?.rt_connected === false);
   useEffect(() => {
     setDynStep(0);
@@ -659,6 +712,7 @@ export const App: React.FC = () => {
   const modalOpenRef = useRef<boolean>(false);
   const gravityCompActiveRef = useRef<boolean>(false);
   const latestGravityCardRef = useRef<UICardSchema | null>(null);
+  const [scanRequest, setScanRequest] = useState(0);
   const handeyeDragActiveRef = useRef<boolean>(false);
   const handeyeSessionRef = useRef<HubStateSnapshot["handeye_session"] | undefined>(undefined);
   const latestHandEyeCardRef = useRef<UICardSchema | null>(null);
@@ -725,6 +779,77 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const [inbox, setInbox] = useState<MotionProposal[]>([]);
+  const [lastUpdate, setLastUpdate] = useState("");
+  const canOperate = useRef(false);
+  canOperate.current = connected && !!snapshot && snapshot.safety?.rt_connected !== false;
+  useEffect(() => client.installOperator(async (p) => {
+    if (!canOperate.current) return false;
+    const MOTION_TITLES: Record<string, { title: string; tip?: string }> = {
+      "robot/enable": { title: "使能 48V 实机电机", tip: "确认机械臂周围无人且工作空间净空。" },
+      "robot/disable": { title: "失能 48V 实机电机", tip: "确认现场人员已托稳机械臂或已处于零位。" },
+      "robot/clear_estop": { title: "手动复位急停及故障", tip: "复位仅清除锁存，不会自动恢复旧任务或归位。" },
+      "robot/safe_home": { title: "执行机械臂安全归位", tip: "确认运动路径无障碍物。" },
+      "robot/gripper": { title: "执行夹爪开合动作" },
+      "robot/jog": { title: "执行关节点动" },
+      "vision_grasp/execute": { title: "确认执行视觉抓取", tip: "请核对目标物体与抓取路径。" },
+      "vision_grasp/pose/move_and_detect": { title: "移至默认观测位姿并识别" },
+      "vision_grasp/home_and_detect": { title: "移至观测位姿并识别" },
+      "vision_grasp/pose/enter_drag": { title: "开启自由拖动设定观测位姿", tip: "请先轻扶机械臂再确认。" },
+      "palm_follow/start": { title: "启动手掌视觉追踪", tip: "保持 0.35m 安全距离，独立窗口弹出后仍会继续运行。" },
+      "calib/handeye/auto_start": { title: "启动自动多视角手眼标定", tip: "确认标定板已就位且周围 0.6m 净空。" },
+      "calib/handeye/drag/enter": { title: "开启手眼标定自由拖动", tip: "请先轻扶机械臂再确认。" },
+      "calib/gravity_comp/enter": { title: "开启重力补偿自由拖动", tip: "请先轻扶机械臂再确认。" },
+      "teach/session/open": { title: "开启交互式拖动示教", tip: "请先轻扶机械臂再确认。" },
+      "agent/approve": { title: "批准执行任务图" },
+      "graph/run": { title: "运行混合任务图" },
+      "graph/resume": { title: "继续执行任务图" },
+      "graph/step": { title: "单步放行任务图" },
+      "sorting/execute": { title: "确认执行批量分拣" },
+      "twin/teleop/authorize": { title: "授权 3D 孪生实时控制会话", tip: "请保持本窗口在前台，失焦或断连将自动释放控制。" },
+      "control/tcp_pivot/start": { title: "启动 TCP 定点环绕" },
+      "impedance/start": { title: "启动笛卡尔阻抗柔顺控制" },
+    };
+    const { plan, profile, assembly, epoch } = p.detail;
+    const meta = MOTION_TITLES[p.path];
+    const steps = plan?.nodes.map(n => n.plugin || n.kind).join(" → ");
+    const descParts = [
+      meta?.tip || "",
+      steps ? `流程：${steps}` : `动作：${p.path}`,
+      p.query ? `参数：${p.query}` : "",
+    ].filter(Boolean);
+    const bodyKeys = Object.keys(p.body || {}).filter((k) => k !== "graph");
+    if (!plan && bodyKeys.length > 0) {
+      descParts.push(`参数摘要：${JSON.stringify(p.body).slice(0, 220)}`);
+    }
+    const ok = await requestConfirm({
+      title: meta?.title || (p.continuous ? "授权当前控制会话" : "确认单次真机操作"),
+      badge: "48V REAL · " + p.source, tone: "danger",
+      description: descParts.join("\n"),
+      checklist: [
+        [profile, assembly?.slice(0, 10), "保护版本 " + epoch].filter(Boolean).join(" · "),
+        "校验码 " + p.task_version.slice(0, 10) + " · " + p.expires_in_s + " 秒内有效",
+        p.continuous === "twin"
+          ? "3D 孪生控制需保持窗口在前台；失焦或断连将立即释放。"
+          : p.continuous
+          ? "连续控制会话：切至独立视觉窗口可正常运行，关闭页面或断连将释放。"
+          : "已核对目标、路径和工作区，确认现场可执行",
+      ],
+      confirmLabel: p.continuous ? "授权当前会话" : "仅执行本次",
+    });
+    return ok && canOperate.current;
+  }), [client, requestConfirm]);
+
+  useEffect(() => {
+    if (!connected || snapshot?.backend !== "real") { setInbox([]); return; }
+    let active = true;
+    const refresh = () => client.motionInbox().then(r => { if (active) setInbox(r.items); })
+      .catch(() => { if (active) setInbox([]); });
+    void refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [client, connected, snapshot?.backend]);
+
   const settleConfirm = useCallback((accepted: boolean) => {
     setConfirmState({ open: false, options: null });
     const resolver = confirmResolverRef.current;
@@ -756,17 +881,16 @@ export const App: React.FC = () => {
       opts?: { disable_on_done?: boolean }
     ) => {
       let res: unknown = null;
+      if (op !== "estop" && !canOperate.current) {
+        setUiError("工作站离线，无法发送控制命令");
+        return null;
+      }
       if (op === "clear_estop" && snapshot?.backend === "real") {
         if (!snapshot.safety?.reset_ready) {
           setUiError(snapshot.safety?.reset_blockers?.join(" · ") || "请等待实时层确认复位条件");
           return null;
         }
-        if (!await requestConfirm({
-          title: "手动复位急停及故障", tone: "danger", badge: "48V REAL",
-          description: "复位会清除锁存，不会恢复旧任务或启动归位。",
-          checklist: ["已排除现场故障，确认运动范围内无人", "七轴位置与实体姿态一致，机械臂已静止"],
-          confirmLabel: "确认复位",
-        })) return null;
+        // MotionBroker 428 handler shows the single authoritative local confirmation dialog.
       }
       if (op === "disable") {
         setUiError("");
@@ -840,8 +964,13 @@ export const App: React.FC = () => {
     void refreshMetadata();
     let lastCommit = 0;
     let lastCriticalKey = "";
+    let lastClock = 0;
     const unsub = client.subscribeTelemetry(
       (snap) => {
+        if (Date.now() - lastClock > 1000) {
+          lastClock = Date.now();
+          setLastUpdate(new Date().toLocaleTimeString());
+        }
         const now = performance.now();
         const criticalKey = [
           snap.backend,
@@ -879,6 +1008,10 @@ export const App: React.FC = () => {
           snap.free_teach?.replay_step,
           snap.palm_follow?.active,
           snap.palm_follow?.following,
+          snap.safety?.gripper_limit_reason,
+          snap.tactile_guard?.calibration?.detail,
+          snap.safety?.home_status,
+          snap.twin_teleop?.last_error,
           snap.twin_teleop?.active,
           snap.twin_teleop?.armed,
           snap.twin_teleop?.operator_synced,
@@ -900,6 +1033,20 @@ export const App: React.FC = () => {
           (snap.sorting_session?.plan as { plan_items?: unknown[]; items?: unknown[] } | null | undefined)?.plan_items?.length ??
             snap.sorting_session?.plan?.items?.length ??
             0,
+          snap.eskf_tracking?.frame_seq,
+          snap.eskf_tracking?.tracking_state,
+          snap.eskf_tracking?.display_mode,
+          snap.eskf_tracking?.layers?.join(","),
+          snap.eskf_tracking?.last_error,
+          snap.skill_workspace?.progress?.progress,
+          snap.skill_workspace?.progress?.phase,
+          snap.skill_workspace?.progress?.message,
+          snap.tactile_guard?.config?.force_tier,
+          snap.tactile_guard?.incident?.first?.reason_code,
+          snap.handeye_session?.anchor_recorded,
+          snap.handeye_session?.anchor_previewed,
+          snap.handeye_session?.intrinsics_ready,
+          snap.skill_workspace?.config?.updated_at,
           snap.eskf_tracking?.running,
           snap.eskf_tracking?.tracks?.length,
           snap.mit_autotune?.running,
@@ -909,7 +1056,7 @@ export const App: React.FC = () => {
           snap.gripper_check_session?.running,
           snap.gripper_check_session?.ok,
           (snap.cameras ?? [])
-            .map((c) => `${c.cam_id}:${c.active ? 1 : 0}:${c.awaiting_selection ? 1 : 0}:${c.device ?? ""}`)
+            .map((c) => `${c.cam_id}:${c.camera_error}:${c.warming}:${c.active ? 1 : 0}:${c.awaiting_selection ? 1 : 0}:${c.device ?? ""}`)
             .join("|"),
         ].join("|");
         // Immediate commit on any critical state transition; throttle routine 20Hz telemetry to ~7Hz for high-Hz UI scroll
@@ -934,6 +1081,11 @@ export const App: React.FC = () => {
       },
       (ok) => {
         setConnected(ok);
+        if (!ok) {
+          canOperate.current = false;
+          setSnapshot(null);
+          settleConfirm(false);
+        }
         if (ok && !prevConnectedRef.current) {
           void refreshMetadata();
         }
@@ -945,7 +1097,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onOpenGrip = () => {
-      void runSafe("打开夹爪", () => client.apiPost("/api/robot/gripper", { action: "open" }));
+      void runSafe("打开夹爪", () => client.openGripper());
     };
     window.addEventListener("rebot:open-gripper", onOpenGrip);
     return () => window.removeEventListener("rebot:open-gripper", onOpenGrip);
@@ -1338,6 +1490,7 @@ export const App: React.FC = () => {
       }
     };
     const onWinError = (ev: ErrorEvent) => {
+      if (ev.message && ev.message.includes("ResizeObserver loop")) return;
       sendClientLog("ERROR", "window.onerror", ev.message || "Unhandled JS error", {
         filename: ev.filename,
         lineno: ev.lineno,
@@ -1427,15 +1580,6 @@ export const App: React.FC = () => {
       if (snapshot?.backend !== "real") return true;
       if (mode === "REAL_DRY_RUN" || mode === "SIM_RUN") return true;
       const nodes = targetGraph?.nodes ?? [];
-      const needsWall = nodes.some(n => n.plugin?.startsWith("grasp.") ||
-        n.plugin === "calibration.auto_gravity_friction" || n.plugin === "calibration.gravity_comp_test" ||
-        (n.plugin === "calibration.dynamic_sdp_sysid" && (n.params?.phase ?? "preflight") !== "preflight"));
-      if (needsWall && !snapshot.safety?.right_wall_verified) {
-        openPanel("motors");
-        setUiError((snapshot.safety?.right_wall_reason || "右侧 340 mm 边界待核验") +
-          "。请核对现场实测记录，或先使用 Dry-Run 预演。");
-        return false;
-      }
       const hasMotion =
         nodes.length === 0 ||
         nodes.some((n) => {
@@ -1475,8 +1619,7 @@ export const App: React.FC = () => {
       }
       return true;
     },
-    [openPanel, snapshot?.backend, snapshot?.safety?.right_wall_verified, snapshot?.safety?.right_wall_reason,
-      snapshot?.safety?.estop_latched, snapshot?.safety?.m6_fault_latched, snapshot?.safety?.motors_enabled]
+    [snapshot?.backend, snapshot?.safety?.estop_latched, snapshot?.safety?.m6_fault_latched, snapshot?.safety?.motors_enabled]
   );
 
   const sendChat = async (text?: string) => {
@@ -1532,6 +1675,12 @@ export const App: React.FC = () => {
           updateStreamMsg((cur) => ({ ...cur, card: ev.card }));
           if (ev.card.card_type === "VisualGraspCard" || ev.card.card_id.startsWith("wizard_grasp_")) {
             openPanel("monitor");
+          } else if (
+            ev.card.card_type === "TactileCalibCard" ||
+            ev.card.card_id.startsWith("tactile_calib_")
+          ) {
+            openPanel("calib");
+            setTactileFocusRequest((v) => v + 1);
           } else if (ev.card.card_id.startsWith("wizard_he_")) {
             openPanel("calib");
           }
@@ -1555,8 +1704,20 @@ export const App: React.FC = () => {
         res.approval_card?.card_id.startsWith("wizard_grasp_")
       ) {
         openPanel("monitor");
-      } else if (res.approval_card && res.approval_card.card_id.startsWith("wizard_he_")) {
+      } else if (
+        resOpenPanel === "calib" ||
+        res.approval_card?.card_type === "TactileCalibCard" ||
+        res.approval_card?.card_id.startsWith("tactile_calib_") ||
+        res.approval_card?.card_id.startsWith("wizard_he_")
+      ) {
         openPanel("calib");
+        if (
+          res.extra?.calib_focus === "tactile" ||
+          res.approval_card?.card_type === "TactileCalibCard" ||
+          res.approval_card?.card_id.startsWith("tactile_calib_")
+        ) {
+          setTactileFocusRequest((v) => v + 1);
+        }
       }
       updateStreamMsg((cur) => ({
         ...cur,
@@ -1591,6 +1752,20 @@ export const App: React.FC = () => {
           res.approval_card?.card_id.startsWith("wizard_grasp_")
         ) {
           openPanel("monitor");
+        } else if (
+          fbOpenPanel === "calib" ||
+          res.approval_card?.card_type === "TactileCalibCard" ||
+          res.approval_card?.card_id.startsWith("tactile_calib_") ||
+          res.approval_card?.card_id.startsWith("wizard_he_")
+        ) {
+          openPanel("calib");
+          if (
+            res.extra?.calib_focus === "tactile" ||
+            res.approval_card?.card_type === "TactileCalibCard" ||
+            res.approval_card?.card_id.startsWith("tactile_calib_")
+          ) {
+            setTactileFocusRequest((v) => v + 1);
+          }
         }
         updateStreamMsg((cur) => ({
           ...cur,
@@ -2076,7 +2251,7 @@ export const App: React.FC = () => {
     const finalTone: CardInlineStatus["tone"] =
       ag.status === "succeeded" ? "ok" : ag.status === "failed" ? "danger" : "warn";
     const finalInline =
-      firstFailed?.[1]?.error || firstFailed?.[1]?.summary || latestLog || `任务图结束（${ag.status}）`;
+      firstFailed?.[1]?.summary || firstFailed?.[1]?.error || latestLog || `任务图结束（${ag.status}）`;
 
     if (linkedCardId) {
       setCardStatus(linkedCardId, { tone: finalTone, text: finalInline, busy: false });
@@ -2491,9 +2666,9 @@ export const App: React.FC = () => {
           { match: "触觉合力", fallbackName: "触觉合力", value: `${res.total_force_adc.toFixed(1)} ADC` },
         ]);
         setCardStatus(card.card_id, {
-          tone: res.contact_stopped ? "warn" : "ok",
+          tone: res.contact_stopped || res.mechanical_stop ? "warn" : "ok",
           text:
-            res.contact_stopped && res.note
+            (res.contact_stopped || res.mechanical_stop) && res.note
               ? `${res.note} · 触觉 ${res.total_force_adc.toFixed(1)} ADC`
               : `已${label} → 当前 ${res.current_gripper_deg.toFixed(1)}° · 触觉 ${res.total_force_adc.toFixed(1)} ADC`,
           busy: false,
@@ -2535,6 +2710,7 @@ export const App: React.FC = () => {
   );
 
   const handleCardAction = async (action: string, card: UICardSchema) => {
+    const taskForce = String(card.fields.find(f=>f.name==="task_force")?.value || "") || undefined;
     const graphIdField = card.fields.find((f) => f.name === "graph_id")?.value;
     await runSafe(`审批卡片操作 (${action})`, async () => {
       // ── Overhauled Skills Actions ──
@@ -2566,9 +2742,19 @@ export const App: React.FC = () => {
         setCardStatus(card.card_id, { tone: "info", text: "已取消拖动并锁紧保位", busy: false });
         return;
       }
+      if (action.startsWith("handover_select:")) {
+        const fixed = card.fields.some(f=>f.name==="handover_mode" && f.value==="fixed");
+        await sendChat((fixed?"固定交接点，":"")+"请把 #"+action.split(":")[1]+" 递给我");
+        return;
+      }
       if (action === "handover_confirm_release") {
         await client.confirmHandoverRelease();
         setCardStatus(card.card_id, { tone: "ok", text: "已发送「已接住 · 松爪」信号", busy: false });
+        return;
+      }
+      if (action === "pano_view_model") {
+        openPanel("twin");
+        setScanRequest(Date.now());
         return;
       }
       if (action === "pano_reset_presets") {
@@ -2593,8 +2779,8 @@ export const App: React.FC = () => {
         return;
       }
       if (action === "open_gripper") {
-        await client.apiPost("/api/robot/gripper", { action: "open" });
-        setCardStatus(card.card_id, { tone: "ok", text: "已发送打开夹爪指令", busy: false });
+        const opened = await client.openGripper();
+        setCardStatus(card.card_id, { tone: "ok", text: `夹爪已张开，实测 ${opened.measured_deg.toFixed(1)}°`, busy: false });
         return;
       }
       if (action === "tcp_pivot_enter_drag") {
@@ -2659,10 +2845,51 @@ export const App: React.FC = () => {
       }
       if (action.startsWith("tactile_wiz_step:")) {
         const step = Number(action.slice("tactile_wiz_step:".length));
-        const r = await client.apiPost<{ tactile_calib_session?: Record<string, unknown>; agent_message?: string }>("/api/calibration/tactile_wizard/step", { step });
+        const prepareOpen = step===1 && snapshot?.backend==="real" && !!snapshot?.safety?.motors_enabled &&
+          (executionMode==="REAL_AUTO" || executionMode==="REAL_STEP");
+        if (step === 1) {
+          if (prepareOpen && !await requestConfirm({title:"张开夹爪并归零",badge:"48V REAL",tone:"danger",
+            description:"确认夹爪内没有物品，手指离开夹爪。系统将张爪，停稳后采集基线。",
+            checklist:["两侧指尖无接触","夹爪周围净空"],confirmLabel:"确认空载并张爪"})) return;
+          await client.apiPost("/api/calibration/tactile_wizard/start", {});
+        }
+        const r = await client.apiPost<{ tactile_calib_session?: Record<string, unknown>; agent_message?: string }>("/api/calibration/tactile_wizard/step", { step, prepare_open:prepareOpen });
         if (r.tactile_calib_session) setSnapshot((prev) => (prev ? { ...prev, tactile_calib_session: r.tactile_calib_session as never } : prev));
         if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
         setCardStatus(card.card_id, { tone: "ok", text: r.agent_message || `步骤 ${step} 完成`, busy: false });
+        return;
+      }
+      if (action.startsWith("tactile_wiz_goto:")) {
+        const step = Number(action.slice("tactile_wiz_goto:".length));
+        const r = await client.apiPost<{ tactile_calib_session?: Record<string, unknown> }>("/api/calibration/tactile_wizard/goto", { step });
+        if (r.tactile_calib_session) setSnapshot((prev) => (prev ? { ...prev, tactile_calib_session: r.tactile_calib_session as never } : prev));
+        return;
+      }
+      if (action.startsWith("tactile_wiz_substep:")) {
+        const spec = action.slice("tactile_wiz_substep:".length);
+        const parts = spec.split(":");
+        let subaction = parts[0];
+        const payload: Record<string, unknown> = { subaction };
+        if (subaction === "capture_anchor" && parts[1]) payload.anchor = parts[1];
+        if (subaction === "capture_force_point" && parts[1]) payload.grams = Number(parts[1]);
+        if (subaction === "capture_force_point_custom") {
+          const gRaw = window.prompt("输入当前砝码/推拉力计克数（例如 250）：", "250");
+          if (!gRaw) return;
+          const grams = Number(gRaw);
+          if (!Number.isFinite(grams) || grams <= 0) {
+            setCardStatus(card.card_id, { tone: "warn", text: "请输入大于 0 的克数", busy: false });
+            return;
+          }
+          subaction = "capture_force_point";
+          payload.subaction = subaction;
+          payload.grams = grams;
+        }
+        if (subaction === "remove_force_point" && parts[1]) payload.index = Number(parts[1]);
+        setCardStatus(card.card_id, { tone: "info", text: "正在采集/处理触觉标定数据…", busy: true });
+        const r = await client.apiPost<{ tactile_calib_session?: Record<string, unknown>; agent_message?: string }>("/api/calibration/tactile_wizard/substep", payload);
+        if (r.tactile_calib_session) setSnapshot((prev) => (prev ? { ...prev, tactile_calib_session: r.tactile_calib_session as never } : prev));
+        if (r.agent_message) setMessages((prev) => [...prev, { id: `ag_${Date.now()}`, role: "assistant", content: r.agent_message! }]);
+        setCardStatus(card.card_id, { tone: "ok", text: r.agent_message || "已完成", busy: false });
         return;
       }
       if (action.startsWith("tactile_wiz_skip:")) {
@@ -2729,24 +2956,13 @@ export const App: React.FC = () => {
         setCardStatus(card.card_id, { tone: "ok", text: "已保存新分拣目标区", busy: false });
         return;
       }
-      if (action === "eskf_start") {
-        const r = (await client.startEskfTracking({})) as { eskf_tracking?: Record<string, unknown> };
-        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
-        openPanel("monitor");
-        setCardStatus(card.card_id, { tone: "ok", text: "已启动后台 6D ESKF 追踪（只读不动臂）", busy: false });
-        return;
-      }
-      if (action === "eskf_stop") {
-        const r = (await client.stopEskfTracking()) as { eskf_tracking?: Record<string, unknown> };
-        if (r.eskf_tracking) setSnapshot((prev) => (prev ? { ...prev, eskf_tracking: r.eskf_tracking as never } : prev));
-        setCardStatus(card.card_id, { tone: "info", text: "已停止 6D ESKF 追踪", busy: false });
-        return;
-      }
       if (
         (action === "approve_run" || action === "approve_run_real" || action === "approve_run_sim") &&
         typeof graphIdField === "string"
       ) {
-        const matchedGraph = messages.find((m) => m.graph?.graph_id === graphIdField)?.graph ?? graph;
+        const matchedGraph =
+          messages.find((m) => m.graph?.graph_id === graphIdField)?.graph ??
+          (graph?.graph_id === graphIdField ? graph : undefined);
         const targetMode: ExecutionMode =
           action === "approve_run_real"
             ? "REAL_AUTO"
@@ -2760,7 +2976,8 @@ export const App: React.FC = () => {
           setExecutionMode("REAL_AUTO");
         }
         graphCardMapRef.current[graphIdField] = card.card_id;
-        await client.approveGraph(graphIdField, targetMode);
+        await client.approveGraph(graphIdField, targetMode, taskForce);
+        const retainPreview = targetMode==="REAL_DRY_RUN" && (card.card_type==="PanoramicScanCard" || card.fields.some(f=>f.name==="handover_mode"));
         const isPalmV14 = Boolean(
           matchedGraph?.nodes?.some((n) => n.plugin === "visual_servo.palm_follow_v14") ||
             card.fields.some((f) => f.name === "controller" && f.value === "palm_follow_v14")
@@ -2821,7 +3038,8 @@ export const App: React.FC = () => {
                       ? ["pause_tcp_pivot", "stop_tcp_pivot"]
                       : isTeleopArm
                       ? ["stop_teleop"]
-                      : ["abort_graph"],
+                      : retainPreview ? [...m.card.actions,"abort_graph"]
+                      : m.card.card_type==="PanoramicScanCard" ? ["pano_view_model","abort_graph"] : ["abort_graph"],
                   },
                 }
               : m
@@ -2855,7 +3073,7 @@ export const App: React.FC = () => {
           return;
         }
         setExecutionMode("REAL_AUTO");
-        await client.startPalmFollowV14({ cam_id: "wrist_rgbd", distance_m: 0.35, enable_gripper: true, move_to_home: true, virtual_preview: false });
+        await client.startPalmFollowV14({ force_tier:taskForce, cam_id: "wrist_rgbd", distance_m: 0.35, enable_gripper: true, move_to_home: true, virtual_preview: false });
         setMessages((prev) =>
           prev.map((m) =>
             m.card?.card_id === card.card_id && m.card
@@ -3091,7 +3309,9 @@ export const App: React.FC = () => {
       } else if (action === "cancel" || action === "reject") {
         if (card.card_type === "TeachPathCard") {
           await client.cancelTeachApproval(card.card_id);
-        } else {
+        } else if (typeof graphIdField === "string") {
+          await client.rejectGraph(graphIdField);
+        } else if (snapshot?.active_graph?.pending_card?.card_id === card.card_id) {
           await client.graphControl("cancel");
         }
         setMessages((prev) =>
@@ -3113,6 +3333,8 @@ export const App: React.FC = () => {
           return;
         }
         await client.runGraph({ ...graph, execution_mode: executionMode });
+      } else if (action === "inspect_3d") {
+        openPanel("twin");
       } else if (action === "replan") {
         const errDetail = card.summary || card.title;
         await sendChat(`上一步执行失败（${errDetail}），请重新规划更安全的替代方案`);
@@ -3126,7 +3348,7 @@ export const App: React.FC = () => {
         }
         openPanel("calib");
       } else if (action === "open_wall_acceptance") {
-        openPanel("motors");
+        openPanel("calib");
       } else if (action.startsWith("handeye_confirm_cam:")) {
         const camId = action.slice("handeye_confirm_cam:".length);
         setCardStatus(card.card_id, { tone: "info", text: `已确认相机 ${camId}，正在进入安装类型选择…`, busy: true });
@@ -3142,30 +3364,20 @@ export const App: React.FC = () => {
           text: modeChoice === "eye_to_hand" ? "已确认：眼在手外 (ETH)" : "已确认：眼在手上 (EIH)",
           busy: false,
         });
+      } else if (action === "handeye_record_anchor" || action === "handeye_preview") {
+        const record = action === "handeye_record_anchor";
+        try {
+          const r = record ? await client.recordHandEyeAnchor() : await client.startAutoHandEye({execution_mode:"REAL_DRY_RUN",clear_existing:false});
+          setSnapshot(prev=>prev ? {...prev,handeye_session:r.handeye_session}:prev);
+          setCardStatus(card.card_id,{tone:"ok",text:record?"已记录初始位置，请松手并点击 3D 预演":"正在生成预演，请到数字孪生核对路径",busy:false});
+        } catch(err) {setCardStatus(card.card_id,{tone:"danger",text:parseApiErrorMessage(err),busy:false});}
       } else if (action === "handeye_start_auto") {
         const sess = snapshot?.handeye_session;
         const mode = sess?.mode || "eye_in_hand";
         const camId = sess?.cam_id || (mode === "eye_to_hand" ? "front_rgb" : "wrist_rgbd");
         const isRealHw = snapshot?.backend === "real";
         const targetExecMode: ExecutionMode = isRealHw ? "REAL_AUTO" : "SIM_RUN";
-        if (isRealHw) {
-          const ok = await requestConfirm({
-            title: `启动自动 8 视角${mode === "eye_to_hand" ? "眼在手外 (ETH)" : "眼在手上 (EIH)"}手眼标定`,
-            badge: `48V REAL · ${camId}`,
-            tone: "danger",
-            description:
-              mode === "eye_in_hand"
-                ? "确认后将直接以实机连续模式 (REAL_AUTO) 执行多视角扫描。请先将 ArUco 标定板平放到机械臂正前方约 40 cm 左右的桌面，并在右侧实时画面中确认出现绿色标注框。"
-                : "确认后将直接以实机连续模式 (REAL_AUTO) 执行多视角扫描。请先将 ArUco 标定板固定在机械臂末端夹爪上并面向外部相机。",
-            checklist: [
-              "机械臂周围 0.6 m 净空无障碍物，且 48V 电机已使能",
-              "右侧实时画面已检出 ArUco 绿色标注框",
-              "手边备好急停（F12 / 左侧红色 E-STOP）",
-            ],
-            confirmLabel: "确认开始自动标定",
-          });
-          if (!ok) return;
-        }
+        // Real hardware uses the single MotionBroker 428 confirmation modal on startAutoHandEye.
         openPanel("calib");
         setCardStatus(card.card_id, { tone: "info", text: "正在启动多角度自动手眼标定…", busy: true });
         try {
@@ -3197,7 +3409,8 @@ export const App: React.FC = () => {
           ]);
           setCardStatus(card.card_id, {
             tone: "ok",
-            text: "🟢 已开启纯重力补偿自由拖动，请摆 6~8 个不同角度并按 Space 或点击「采集当前样本」",
+            text: r.handeye_session.workflow_mode==="auto" ? "请将同一标记移到画面中央，扶稳后点击「记录初始位置」。" :
+              "已开启自由拖动，请摆 6~8 个不同角度并按 Space 或点击「采集当前样本」",
             busy: false,
           });
         } catch (err) {
@@ -3395,14 +3608,11 @@ export const App: React.FC = () => {
             nextFields,
             card.title.replace(/（已保存）$/, "") + "（已保存）"
           );
-          const needsWall = res.right_wall_verified === false;
           setCardStatus(card.card_id, {
-            tone: needsWall ? "warn" : "ok",
-            text: needsWall
-              ? `⚠️ 新行程 [${res.closed_deg}°, ${res.open_deg}°] 已保存，但装配签名已改变：请前往「电机与总线 → 右侧边界现场验收」重新核对（${res.right_wall_reason || "签名不符"}）`
-              : confirmCurrent
-              ? `✅ 已沿用当前行程 [${res.closed_deg}°, ${res.open_deg}°] 并清除 gripper_stale（未改动装配签名）`
-              : `✅ 新行程 [${res.closed_deg}°, ${res.open_deg}°] 已保存并热更新，可点「测试闭合 / 测试张开」验证`,
+            tone: "ok",
+            text: confirmCurrent
+              ? `✅ 已沿用当前行程 [${res.closed_deg}°, ${res.open_deg}°] 并清除 gripper_stale`
+              : `✅ 新行程 [${res.closed_deg}°, ${res.open_deg}°] 已保存并热更新（不影响重力补偿标定）`,
             busy: false,
           });
           setMessages((prev) => [
@@ -3410,11 +3620,9 @@ export const App: React.FC = () => {
             {
               id: `grip_save_${Date.now()}`,
               role: "assistant",
-              content: needsWall
-                ? `⚠️ 已保存新夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]**（持久化=${res.profile_persisted}）。因行程改变导致整机装配签名更新，请前往 **电机与总线 → 右侧边界现场验收** 重新核对后再执行视觉抓取。`
-                : confirmCurrent
-                ? `✅ 已确认沿用当前夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]** 并清除 \`gripper_stale\`，右侧边界验收签名保持不变。`
-                : `✅ 已保存新夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]**（持久化=${res.profile_persisted}），已热更新至 L0 守护与手掌捏合映射。`,
+              content: confirmCurrent
+                ? `✅ 已确认沿用当前夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]** 并清除 \`gripper_stale\`。`
+                : `✅ 已保存新夹爪开合行程：**[${res.closed_deg}°, ${res.open_deg}°]**（持久化=${res.profile_persisted}），已热更新至 L0 守护与手掌捏合映射，且不影响已标定的重力补偿。`,
             },
           ]);
         } catch (err) {
@@ -3833,6 +4041,7 @@ export const App: React.FC = () => {
         openPanel("monitor");
         try {
           const res = await client.visionGraspExecute({
+            force_tier:taskForce,
             home_first: moveObserveFirst,
             move_to_observe_first: moveObserveFirst,
             target: vgSess?.config?.selected_target || undefined,
@@ -3904,24 +4113,120 @@ export const App: React.FC = () => {
   };
 
   const loadMcapFile = async (fileId: string) => {
+    setMcapPlaying(false);
+    const seq = ++mcapReqSeqRef.current;
     setSelectedMcap(fileId);
+    setTimeline(undefined);
+    setReplayJoints(null);
+    setReplayGripperDeg(null);
+    setReplayCamB64(null);
+    setMcapDuration(0);
     await runSafe("加载 MCAP", async () => {
       const tl = await client.getMcapTimeline(fileId);
+      if (seq !== mcapReqSeqRef.current) return;
+      setTimeline(tl);
       setMcapDuration(tl.duration_s);
       setMcapTime(0);
       const fr = await client.getMcapFrame(fileId, 0);
+      if (seq !== mcapReqSeqRef.current) return;
       setReplayJoints(fr.joint_state?.q_act_rad ?? null);
       setReplayGripperDeg(fr.joint_state?.gripper_deg ?? null);
+      setReplayCamB64(fr.camera_rgb_b64 ?? null);
     });
   };
 
-  const scrubMcap = async (t: number) => {
+  const scrubMcap = async (t: number, force = false) => {
     setMcapTime(t);
     if (!selectedMcap) return;
-    await runSafe("读取 MCAP 帧", async () => {
+    const now = performance.now();
+    if (!force && now - mcapScrubLastRef.current < 80) return;
+    mcapScrubLastRef.current = now;
+    const seq = ++mcapReqSeqRef.current;
+    try {
       const fr = await client.getMcapFrame(selectedMcap, t);
+      if (seq !== mcapReqSeqRef.current) return;
       setReplayJoints(fr.joint_state?.q_act_rad ?? null);
       setReplayGripperDeg(fr.joint_state?.gripper_deg ?? null);
+      setReplayCamB64(fr.camera_rgb_b64 ?? null);
+    } catch {
+      if (seq === mcapReqSeqRef.current) {
+        setReplayJoints(null);
+        setReplayGripperDeg(null);
+        setReplayCamB64(null);
+        setMcapPlaying(false);
+        setUiError("回放帧读取失败，已暂停，请重新定位时间。");
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!mcapPlaying || !selectedMcap || mcapDuration <= 0) return;
+    const timer = window.setInterval(() => {
+      setMcapTime((prev) => {
+        const next = prev + 0.1;
+        if (next >= mcapDuration) {
+          setMcapPlaying(false);
+          void scrubMcap(mcapDuration, true);
+          return mcapDuration;
+        }
+        void scrubMcap(next, true);
+        return next;
+      });
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [mcapPlaying, selectedMcap, mcapDuration]);
+
+  const handleDeleteMcap = async (fileId: string) => {
+    const ok = await requestConfirm({
+      title: "删除 MCAP 录像",
+      badge: "不可恢复",
+      tone: "danger",
+      description: `确认删除黑盒录像「${fileId}」？`,
+      confirmLabel: "确认删除",
+    });
+    if (!ok) return;
+    await runSafe("删除 MCAP", async () => {
+      await client.deleteMcap(fileId);
+      if (selectedMcap === fileId) {
+        setMcapPlaying(false);
+        setSelectedMcap("");
+        setReplayJoints(null);
+        setReplayGripperDeg(null);
+        setReplayCamB64(null);
+      }
+      setMcapChecked((prev) => {
+        const copy = { ...prev };
+        delete copy[fileId];
+        return copy;
+      });
+      setMcapFiles((await client.listMcap()).recordings);
+    });
+  };
+
+  const handleDeleteMcapBatch = async (opts: { file_ids?: string[]; all?: boolean }) => {
+    const count = opts.all ? mcapFiles.length : (opts.file_ids?.length ?? 0);
+    if (count === 0) return;
+    const ok = await requestConfirm({
+      title: opts.all ? "清空全部 MCAP 录像" : `批量删除 ${count} 个 MCAP 录像`,
+      badge: "批量清理",
+      tone: "danger",
+      description: opts.all
+        ? "确认清空全部已停止录制的黑盒录像？（正在录制中的文件会自动保留）"
+        : `确认删除选中的 ${count} 个黑盒录像？`,
+      confirmLabel: "确认删除",
+    });
+    if (!ok) return;
+    await runSafe("批量删除 MCAP", async () => {
+      const res = await client.deleteMcapBatch(opts);
+      if (res.deleted.includes(selectedMcap)) {
+        setMcapPlaying(false);
+        setSelectedMcap("");
+        setReplayJoints(null);
+        setReplayGripperDeg(null);
+        setReplayCamB64(null);
+      }
+      setMcapChecked({});
+      setMcapFiles((await client.listMcap()).recordings);
     });
   };
 
@@ -3933,6 +4238,7 @@ export const App: React.FC = () => {
     const tauExtArr = Array.isArray(js?.tau_ext_gmo_nm) ? js.tau_ext_gmo_nm : [];
     const tauExtNormNm = Math.sqrt(tauExtArr.reduce((acc, v) => acc + Number(v || 0) ** 2, 0));
     return {
+      client, tcp: js?.tcp_pos_m,
       gripperDeg: typeof js?.gripper_deg === "number" ? js.gripper_deg : undefined,
       jointsDeg,
       totalForceAdc: typeof snapshot.tactile?.total_force_adc === "number" ? snapshot.tactile.total_force_adc : undefined,
@@ -3945,7 +4251,10 @@ export const App: React.FC = () => {
       handeyeSession: snapshot.handeye_session,
       visionGraspSession: snapshot.vision_grasp_session,
       detectedObjects: snapshot.detected_objects ?? [],
+      tactileIncident:snapshot.tactile_guard?.incident?.first?.reason_code,
       tactileOnline: snapshot.tactile?.sensor_ok ?? snapshot.mock_sensors !== false,
+      tactileLeftAdc: typeof snapshot.tactile?.left_force_adc === "number" ? snapshot.tactile.left_force_adc : undefined,
+      tactileRightAdc: typeof snapshot.tactile?.right_force_adc === "number" ? snapshot.tactile.right_force_adc : undefined,
       skillWorkspace: snapshot.skill_workspace as Record<string, unknown> | undefined,
       sortingSession: snapshot.sorting_session as Record<string, unknown> | undefined,
       eskfTracking: snapshot.eskf_tracking as Record<string, unknown> | undefined,
@@ -3953,10 +4262,8 @@ export const App: React.FC = () => {
       tactileCalibSession: snapshot.tactile_calib_session as Record<string, unknown> | undefined,
       gripperCheckSession: snapshot.gripper_check_session as Record<string, unknown> | undefined,
       tauExtNormNm,
-      rightWallVerified: snapshot.safety?.right_wall_verified,
-      rightWallReason: snapshot.safety?.right_wall_reason,
     };
-  }, [snapshot, executionMode]);
+  }, [snapshot, executionMode, client]);
 
   const navItems: Array<{ id: TabId; label: string; icon: React.ReactNode; badge?: number }> = [
     { id: "monitor", label: "五联监控", icon: <Activity size={15} /> },
@@ -3976,6 +4283,12 @@ export const App: React.FC = () => {
 
   return (
     <div className="rb-shell">
+      {inbox.length > 0 && <aside className="rb-motion-inbox" aria-live="polite">
+        <strong>{inbox.length} 项待本机确认</strong>
+        <span>{inbox[0].source} · {inbox[0].path} · {inbox[0].expires_in_s}s</span>
+        <button onClick={() => void runSafe("拒绝提案", () => client.rejectMotion(inbox[0].approval_id))}>拒绝</button>
+        <button onClick={() => void runSafe("本机确认", () => client.reviewMotion(inbox[0]))}>核对参数</button>
+      </aside>}
       <SafetyTopBar
         snapshot={snapshot}
         connected={connected}
@@ -4104,18 +4417,6 @@ export const App: React.FC = () => {
                 <span className="rb-mono">F12</span>
               </div>
             )}
-            {!navCollapsed && snapshot?.safety && (
-              ["visual_grasp", "dynamics_calibration"].includes(snapshot.safety.motion_safety_scope ?? "")
-              || Boolean(snapshot.safety.right_guard_reason)
-              || Boolean(snapshot.safety.estop_source?.startsWith("right_wall"))
-            ) && (
-              <button className="rb-btn rb-mono" onClick={() => openPanel("motors")}
-                title={snapshot.safety.right_guard_reason || "查看整机最右外缘和预测余量"}
-                style={{ fontSize: 11, color: (snapshot.safety.right_guard_reason || (snapshot.safety.right_clearance_m ?? 1) <= 0) ? "var(--danger)" : undefined }}>
-                右限 340 mm · {snapshot.safety.right_clearance_m == null ? "待检测" :
-                  "余 " + Math.floor(1000 * snapshot.safety.right_clearance_m) + " mm"}
-              </button>
-            )}
             <div className="rb-nav-safety-row">
               {snapshot?.safety?.motors_enabled ? (
                 <button
@@ -4141,6 +4442,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="rb-safety-btn is-ok"
+                  disabled={locked}
                   onClick={() => void execRobotCommand("使能电机", "enable")}
                   title="使能 48V 电机进入重力保位"
                 >
@@ -4193,34 +4495,43 @@ export const App: React.FC = () => {
             <div className="rb-nav-footer rb-mono">
               <div style={{ display: "flex", justifyContent: "space-between" }}>
                 <span>Plugins</span>
-                <span>{plugins.length}</span>
+                <span>{connected ? plugins.length : "未知"}</span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
                 <span>Engine</span>
-                <span>{snapshot?.backend || "mujoco"}</span>
+                <span>{snapshot?.backend || "未知"}</span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span>Watcher</span>
+                <span>Vision</span>
                 <button
+                  disabled={!connected || !snapshot}
                   type="button"
                   className="rb-mini-btn"
                   style={{ padding: "1px 5px", fontSize: 10 }}
                   onClick={() =>
-                    void client.controlWorldWatcher({
-                      enabled: !(snapshot?.world_watcher?.enabled ?? true),
+                    void runSafe("卸载视觉模型", async () => {
+                      const r = await client.unloadVisionModels();
+                      setSnapshot((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              vision_models: r.vision_models,
+                              world_watcher: r.world_watcher,
+                              vision_grasp_session: r.vision_grasp_session ?? prev.vision_grasp_session,
+                            }
+                          : prev
+                      );
                     })
                   }
-                  title={
-                    snapshot?.world_watcher?.paused_reason
-                      ? `暂停原因: ${snapshot.world_watcher.paused_reason}`
-                      : "后台 3 Hz 场景感知守护（动臂/持物时自动暂停防污染）"
-                  }
+                  title="按需视觉模型状态（闲置 60s 自动卸载显存；点击立即清框并释放显存）"
                 >
-                  {snapshot?.world_watcher?.enabled === false
-                    ? "OFF"
-                    : snapshot?.world_watcher?.paused
-                    ? "PAUSE"
-                    : `3Hz #${snapshot?.world_watcher?.tick_count ?? 0}`}
+                  {!snapshot
+                    ? "未知"
+                    : snapshot.world_watcher?.enabled || (snapshot.vision_models?.active_consumers?.length ?? 0) > 0
+                    ? "运行中"
+                    : snapshot.vision_models?.any_loaded
+                    ? "已加载"
+                    : "待机"}
                 </button>
               </div>
               <div
@@ -4243,7 +4554,7 @@ export const App: React.FC = () => {
                 title="ReBot Hub Studio 软件版本"
               >
                 <span>Version</span>
-                <span>v{snapshot?.app_version || "2.0"}</span>
+                <span>{snapshot?.app_version ? "v" + snapshot.app_version : "未知"}</span>
               </div>
             </div>
           )}
@@ -4253,7 +4564,7 @@ export const App: React.FC = () => {
               style={{ marginTop: 8, paddingTop: 2, fontSize: 10, textAlign: "center", width: "100%" }}
               title="ReBot Hub Studio 软件版本"
             >
-              v{snapshot?.app_version || "2.0"}
+              {snapshot?.app_version ? "v" + snapshot.app_version : "未知"}
             </div>
           )}
         </nav>
@@ -4326,13 +4637,11 @@ export const App: React.FC = () => {
               faults.push({ severity: "danger", text: (sf.can_error || "实时服务离线") + "。电机状态未知，无法确认软件急停。请检查现场安全和硬件急停。" });
             } else if (sf && (sf.estop_latched || sf.m6_fault_latched)) {
               const cause = sf.estop_source || sf.m6_reason || "L0";
-              const part = cause === "right_wall:attach_wrist_camera" ? "腕部相机右墙制动余量不足" : cause;
-              const stop = sf.right_guard_details?.predicted_clearance_m;
               const secondary = [...new Set([...(sf.secondary_faults || []), sf.m6_reason])]
                 .filter((reason) => reason && reason !== cause);
               faults.push({ severity: "danger", text: [
                 "运动已锁定 · 等待人工复位",
-                "首次故障 · " + part + (typeof stop === "number" ? `（预计停止间隙 ${(stop * 1000).toFixed(1)} mm）` : ""),
+                "首次故障 · " + cause,
                 secondary.length ? "后续故障 · " + secondary.join("、") : "",
                 snapshot?.backend === "real" ? `七轴反馈 · ${sf.can_feedback_count ?? 0}/7${sf.can_missing_ids?.length ? "，缺失 " + sf.can_missing_ids.join("、") : ""}` : "",
                 sf.feedback_jump_ids?.length ? "反馈跳变 · " + sf.feedback_jump_ids.map(id => "J" + id).join("、")
@@ -4346,8 +4655,9 @@ export const App: React.FC = () => {
               onAction: () => void execRobotCommand("复位急停及故障", "clear_estop") });
             }
             if (sf?.home_status && sf.home_status !== "idle" && !locked) {
+              const angle = sf.home_gripper_deg == null ? "" : `，夹爪实测 ${sf.home_gripper_deg.toFixed(1)}°`;
               const messages = { planning: "检查归位路径", running: "归位中，请等待到位确认",
-                arrived: "已确认归位", arm_arrived: "机械臂已到位，触觉保护阻止夹爪闭合", failed: "归位失败 · " + sf.home_error };
+                arrived: "已确认归位" + angle, arm_arrived: "机械臂已归位，" + (sf.home_error || "夹爪暂停闭合") + angle, failed: "归位失败 · " + sf.home_error };
               faults.push({severity: sf.home_status === "failed" ? "danger" : "warn", text: messages[sf.home_status]});
             }
             if (sf?.watchdog_tripped) {
@@ -4379,6 +4689,12 @@ export const App: React.FC = () => {
                 severity: "warn",
                 text: "系统级 /dev/input evdev 全局急停热键未激活（请将用户加入 input 组）；界面内 F12 / Pause 与左侧红色 E-STOP 按钮仍实时生效。",
               });
+            }
+            for (const c of snapshot?.cameras ?? []) {
+              if (c.required && !snapshot?.mock_sensors && (c.warming || c.camera_error || !c.active)) {
+                faults.push({severity: "warn", text: `${c.cam_id} · ${c.camera_error || "等待相机就绪"}，依赖该相机的任务暂停`,
+                  actionLabel: "检查相机", onAction: () => openPanel("urdf")});
+              }
             }
             const awaitingCameraSlots = (snapshot?.cameras ?? [])
               .filter((c) => c.awaiting_selection)
@@ -4449,6 +4765,19 @@ export const App: React.FC = () => {
                     <Sparkles size={18} />
                   </span>
                   <h1 className="rb-chat-hero-title">ReBot Agent</h1>
+                  <div className="rb-station-summary">
+                    <span>{!connected ? "工作站离线" : snapshot?.backend === "real" ? "真机工作站" : "仿真工作站"}</span>
+                    <span>{snapshot?.profile_id || "装配未知"}</span>
+                    <span>{!connected || !snapshot ? "状态未知" : snapshot.active_graph?.cancel_requested ? "中止中" :
+                      snapshot.active_graph?.pause_requested ? "暂停请求中" :
+                      ({"running":"运行中","paused":"已暂停","succeeded":"已完成","failed":"执行失败","cancelled":"已取消","idle":"空闲"} as Record<string,string>)[snapshot.active_graph?.status] || "空闲"}</span>
+                    {lastUpdate && <time>最近更新 {lastUpdate}</time>}
+                  </div>
+                  <div className="rb-station-actions">
+                    <button onClick={() => openPanel("skills")}>选择技能</button>
+                    <button onClick={() => openPanel("graph")}>任务图</button>
+                    <button onClick={() => openPanel("motors")}>电机与总线</button>
+                  </div>
                 </div>
               )}
               {messages.map((m) => (
@@ -4473,7 +4802,10 @@ export const App: React.FC = () => {
                         latencyMs={m.latencyMs}
                       />
                       {m.content ? (
-                        <><AssistantText text={m.content}/>{m.extra&&<Evidence client={client} extra={m.extra} go={gotoFeature}/>}</>
+                        <><AssistantText text={m.content}/>{m.extra && <>
+                          <TargetPicker extra={m.extra} snapshot={snapshot} choose={setChatInput}/>
+                          <Evidence client={client} extra={m.extra} go={gotoFeature}/>
+                        </>}</>
                       ) : m.streaming ? (
                         <div className="rb-assistant-skeleton" aria-hidden="true">
                           <span />
@@ -4481,6 +4813,7 @@ export const App: React.FC = () => {
                         </div>
                       ) : null}
                       {m.card && (
+                        <ErrorBoundary resetKey={m.card.card_id} label="交互卡片" compact>
                         <ServerDrivenCard
                           card={m.card}
                           onAction={(a, c) => void handleCardAction(a, c)}
@@ -4641,6 +4974,7 @@ export const App: React.FC = () => {
                             })();
                           }}
                         />
+                        </ErrorBoundary>
                       )}
                     </div>
                   )}
@@ -4648,12 +4982,14 @@ export const App: React.FC = () => {
               ))}
               {snapshot?.active_graph?.pending_card && (
                 <div className="rb-turn assistant">
+                  <ErrorBoundary resetKey={snapshot.active_graph.pending_card.card_id} label="待审批卡片" compact>
                   <ServerDrivenCard
                     card={snapshot.active_graph.pending_card}
                     onAction={(a, c) => void handleCardAction(a, c)}
                     liveTelemetry={cardLiveTelemetry}
                     inlineStatus={cardStatuses[snapshot.active_graph.pending_card.card_id]}
                   />
+                  </ErrorBoundary>
                 </div>
               )}
             </div>
@@ -5209,15 +5545,26 @@ export const App: React.FC = () => {
               </div>
             </div>
             <div className="rb-side-panel-body">
+              <React.Suspense fallback={<div className="rb-panel-loading" role="status">正在载入工作区…</div>}>
+              <div key={activePanel ?? "none"} className="rb-panel-stage">
+              <ErrorBoundary resetKey={activePanel ?? "none"} label="右侧功能面板">
               {activePanel === "monitor" && (
                 <FivePanelMonitor
+                  onTactileConfig={(patch) => client.setTactileConfig(patch)}
                   snapshot={snapshot}
                   executionMode={executionMode}
                   visionGraspSession={snapshot?.vision_grasp_session ?? null}
                   onSelectObjectPrompt={(p) => setChatInput(p)}
                   onPointcloudView={(body) => void runSafe("点云视角调整", () => client.setPointcloudView(body))}
                   onJog={(dq) => void runSafe("关节点动", () => client.robotJog(dq, executionMode))}
+                  onTrackingDisplay={(display_mode, layers) => void runSafe("切换追踪画面", () =>
+                    client.apiPost("/api/tracking/eskf/display", { display_mode, layers }))}
                   onScanNow={() => void runSafe("刷新场景识别", () => client.controlWorldWatcher({ scan_now: true }))}
+                  onClearDetections={() =>
+                    void runSafe("清除识别标注", () =>
+                      client.controlWorldWatcher({ enabled: false, clear_detections: true })
+                    )
+                  }
                   onVisionGraspConfigChange={(patch) => {
                     void client
                       .updateVisionGraspConfig(patch)
@@ -5317,6 +5664,10 @@ export const App: React.FC = () => {
                     openPanel("graph");
                   }}
                   onAddBlockToGraph={(sk) => {
+                    const defaultParams: Record<string, unknown> = {};
+                    Object.entries(sk.block_params_schema || {}).forEach(([k, spec]) => {
+                      if (spec && "default" in spec) defaultParams[k] = spec.default;
+                    });
                     setGraph((prev) => {
                       const nodes = [...prev.nodes];
                       const nid = `blk_${sk.name.slice(0, 14)}_${nodes.length + 1}`;
@@ -5330,7 +5681,7 @@ export const App: React.FC = () => {
                         skill_name: sk.name,
                         label: sk.title,
                         plugin: sk.name,
-                        params: {},
+                        params: defaultParams,
                         breakpoint: false,
                         streaming_nodes: [],
                         position: { x: 40 + (nodes.length % 4) * 245, y: 100 + Math.floor(nodes.length / 4) * 145 },
@@ -5355,7 +5706,7 @@ export const App: React.FC = () => {
                       return;
                     }
                     const wf = { ...sk.workflow, execution_mode: executionMode };
-                    if (!ensureRealMotorsEnabled(wf, executionMode)) return;
+                    if (!ensureRealMotorsEnabled(wf, executionMode)) throw new Error("当前设备状态无法启动技能");
                     setGraph(wf);
                     await client.runGraph(wf);
                     const hasPlugin = (pred: (p: string) => boolean) => wf.nodes?.some((n) => pred(n.plugin));
@@ -5378,6 +5729,9 @@ export const App: React.FC = () => {
                         .then((r) => setSnapshot((prev) => (prev ? { ...prev, handeye_session: r.handeye_session } : prev)))
                         .catch(() => undefined);
                       openPanel("calib");
+                    } else if (sk.name === "auto_tactile_zero_calib") {
+                      openPanel("calib");
+                      setTactileFocusRequest((v) => v + 1);
                     } else if (
                       sk.name === "digital_twin_teleop_v15" ||
                       sk.name === "palm_vision_tracking" ||
@@ -5432,6 +5786,7 @@ export const App: React.FC = () => {
                     cameraPipUrl={`${client.baseUrl}/stream/rgb`}
                     livePoseClient={client}
                     pointCloudClient={client}
+                    scanRequest={scanRequest}
                     onTwinModeChange={(mode) => {
                       if (snapshot?.backend === "real") {
                         void client
@@ -5845,26 +6200,12 @@ export const App: React.FC = () => {
                   />
                   <CartesianImpedancePanel client={client} snapshot={snapshot} runSafe={runSafe} />
                   <TcpPivotPanel client={client} snapshot={snapshot} runSafe={runSafe} />
-                  {snapshot?.safety && (
-                    ["visual_grasp", "dynamics_calibration"].includes(snapshot.safety.motion_safety_scope ?? "")
-                    || Boolean(snapshot.safety.right_guard_reason)
-                    || Boolean(snapshot.safety.estop_source?.startsWith("right_wall"))
-                  ) &&
-                    <div className="rb-card rb-mono" role="status">
-                      右侧 340 mm · {snapshot.safety.limiting_link || "等待测量"}
-                      {snapshot.safety.right_clearance_m != null &&
-                        ` · 外缘 ${Math.ceil(340-1000*snapshot.safety.right_clearance_m)} mm · 剩余 ${Math.floor(1000*snapshot.safety.right_clearance_m)} mm`}
-                      {snapshot.safety.predicted_clearance_m != null &&
-                        ` · 预计停止后剩余 ${Math.floor(1000*snapshot.safety.predicted_clearance_m)} mm`}
-                      {snapshot.safety.right_guard_reason && (
-                        <span className="rb-text-danger"> · {snapshot.safety.right_guard_reason}</span>
-                      )}
-                    </div>}
                 </div>
               )}
 
               {activePanel === "graph" && (
                 <HybridTaskGraphEditor
+                  connected={connected && !!snapshot && snapshot.safety?.rt_connected !== false}
                   graph={graph}
                   runState={snapshot?.active_graph}
                   plugins={plugins}
@@ -5874,7 +6215,7 @@ export const App: React.FC = () => {
                   themePreset={themePreset}
                   onChangeGraph={(next) => {
                     setGraph(next);
-                    void runSafe("同步任务图", () => client.updateGraph(next));
+                    if (connected) void runSafe("同步任务图", () => client.updateGraph(next));
                   }}
                   onValidateGraph={async (g) => {
                     try {
@@ -5987,7 +6328,7 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {activePanel === "motors" && <MotorStudioView client={client} real={snapshot?.backend === "real"} safety={snapshot?.safety} onOpenCalibration={() => openPanel("calib")} />}
+              {activePanel === "motors" && <MotorStudioView client={client} real={snapshot?.backend === "real"} safety={snapshot?.safety} />}
 
               {activePanel === "calib" && (
                 <div className="rb-stack">
@@ -6062,18 +6403,18 @@ export const App: React.FC = () => {
                   )}
 
                   <GuidedCalibrationCenter
-                    wallReady={snapshot?.safety?.right_wall_verified}
+                    safety={snapshot?.safety}
+                    tactileFocusRequest={tactileFocusRequest}
                     motorsEnabled={Boolean(snapshot?.safety?.motors_enabled)}
                     estopLatched={Boolean(snapshot?.safety?.estop_latched)}
                     m6Latched={Boolean(snapshot?.safety?.m6_fault_latched)}
                     onSafeHomeDisable={() => void execRobotCommand("安全归位并失能", "safe_home", { disable_on_done: true })}
                     onClearEstop={snapshot?.safety?.reset_ready ? () => void execRobotCommand("复位急停及故障", "clear_estop") : undefined}
-                    onOpenWall={() => openPanel("motors")}
                     onOpenTwin={() => openPanel("twin")}
                     key={snapshot?.assembly_hash}
                     client={client}
                     executionMode={executionMode}
-                    backend={snapshot?.backend || "mujoco"}
+                    backend={snapshot?.backend || "未知"}
                     robotId={snapshot?.robot_id || "b601_rs_primary"}
                     liveCompanionSamples={snapshot?.mobile?.companion?.calib_sample_count ?? 0}
                     liveSamplesByMode={snapshot?.mobile?.companion?.calib_sample_counts_by_mode}
@@ -6117,9 +6458,9 @@ export const App: React.FC = () => {
                         <option value="fast_servo">fast_servo (快速伺服)</option>
                       </select>
                       <select className="rb-select" value={autotuneBackend} onChange={(e) => setAutotuneBackend(e.target.value)}>
-                        <option value="mujoco">mujoco (MuJoCo 闭环预演)</option>
-                        <option value="mock">mock (快速联调)</option>
-                        <option value="real">real (B601-RS 实机)</option>
+                        <option value="mujoco">mujoco (MuJoCo 闭环预演 · 推荐)</option>
+                        <option value="mock">mock (快速联调，不改写实机配置)</option>
+                        <option value="real" disabled>real (已禁用 · 独立调参缺少 L0 整机保护)</option>
                       </select>
                       <button
                         className="rb-btn rb-btn-ok"
@@ -6195,20 +6536,52 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {activePanel === "mcap" && (
+              {activePanel === "mcap" && (() => {
+                const activeMcapId = snapshot?.recording?.active ? snapshot.recording.file_id : "";
+                const checkedIds = mcapFiles.filter((f) => mcapChecked[f.file_id] && f.file_id !== activeMcapId).map((f) => f.file_id);
+                const selectableCount = mcapFiles.filter((f) => f.file_id !== activeMcapId).length;
+                const allChecked = selectableCount > 0 && checkedIds.length === selectableCount;
+                const fmtMcapSize = (bytes: number) =>
+                  bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(2)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+                const fmtMcapTime = (ts?: number) =>
+                  typeof ts === "number" && ts > 0
+                    ? new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false })
+                    : "—";
+                return (
                 <div className="rb-stack">
                   <div className="rb-page-head">
                     <div>
                       <h2 className="rb-page-title">MCAP 黑盒回放与系统设置</h2>
-                      <p className="rb-page-sub">全链路关节/触觉/相机/任务事件同步黑盒录像、时间轴 3D 回放与多端配对</p>
+                      <p className="rb-page-sub">
+                        MCAP 是机器人通用“飞行记录仪”格式，以 15Hz 同步记录关节、触觉、安全状态、画面与任务事件，用于 3D 复盘排障、导入 ML/RL 训练与 Foxglove 波形分析。
+                      </p>
                     </div>
-                    <div className="rb-row">
+                    <div className="rb-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                      <label className="rb-row" style={{ gap: 6, fontSize: 12 }}>
+                        <span className="rb-muted">全局力控</span>
+                        <select
+                          className="rb-select"
+                          value={snapshot?.tactile_guard?.config?.force_tier ?? "L4_standard"}
+                          onChange={(e) => {
+                            const force_tier = e.target.value;
+                            void runSafe("切换力控", async () => {
+                              await client.setTactileConfig({ force_tier });
+                            });
+                          }}
+                        >
+                          {["L1_ultra_fragile", "L2_fragile", "L3_soft", "L4_standard", "L5_heavy", "L6_firm", "auto"].map((t) => (
+                            <option key={t} value={t}>
+                              {t === "auto" ? "无级力控 (AUTO)" : `六档 · ${t.slice(0, 2)}`}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                       <button className="rb-btn rb-btn-primary" onClick={() => void handleToggleRecording()}>
                         {snapshot?.recording?.active ? "停止录制" : "开始录制 MCAP"}
                       </button>
                       <button
                         className="rb-btn"
-                        onClick={async () => setMcapFiles((await client.listMcap()).recordings)}
+                        onClick={() => void runSafe("刷新录像列表", async () => setMcapFiles((await client.listMcap()).recordings))}
                       >
                         <RefreshCw size={13} />
                         刷新
@@ -6216,32 +6589,173 @@ export const App: React.FC = () => {
                     </div>
                   </div>
 
+                  <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {(
+                      [
+                        ["logs", "运行日志与诊断"],
+                        ["mcap", `MCAP 黑盒回放 (${mcapFiles.length})`],
+                        ["settings", "配对与系统设置"],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`rb-chip ${mcapSubTab === id ? "active" : ""}`}
+                        onClick={() => setMcapSubTab(id)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {mcapSubTab === "logs" && (
+                    <RuntimeLogCenter
+                      client={client}
+                      onConfirm={requestConfirm}
+                      onOpenMcap={(fileId) => {
+                        setMcapSubTab("mcap");
+                        void loadMcapFile(fileId);
+                      }}
+                    />
+                  )}
+
+                  {mcapSubTab === "mcap" && (
                   <div className="rb-card">
-                    <div className="rb-card-head">
+                    <div className="rb-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
                       <span className="rb-card-title">
                         <Disc size={14} className="rb-text-accent" />
                         录像列表 ({mcapFiles.length})
                       </span>
-                    </div>
-                    <div className="rb-row" style={{ gap: 6 }}>
-                      {mcapFiles.map((f) => (
-                        <button
-                          key={f.file_id}
-                          className={`rb-chip ${selectedMcap === f.file_id ? "active" : ""}`}
-                          onClick={() => void loadMcapFile(f.file_id)}
-                        >
-                          {f.file_id} ({Math.round(f.size_bytes / 1024)} KB)
-                        </button>
-                      ))}
-                      {mcapFiles.length === 0 && (
-                        <span className="rb-muted">暂无录像，点击右上角「开始录制 MCAP」生成首份黑盒日志。</span>
+                      {mcapFiles.length > 0 && (
+                        <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="rb-mini-btn"
+                            disabled={selectableCount === 0}
+                            onClick={() => {
+                              if (allChecked) setMcapChecked({});
+                              else {
+                                const next: Record<string, boolean> = {};
+                                mcapFiles.forEach((f) => {
+                                  if (f.file_id !== activeMcapId) next[f.file_id] = true;
+                                });
+                                setMcapChecked(next);
+                              }
+                            }}
+                          >
+                            {allChecked ? "取消全选" : "全选"}
+                          </button>
+                          <button
+                            type="button"
+                            className="rb-mini-btn rb-btn-danger"
+                            disabled={checkedIds.length === 0}
+                            onClick={() => void handleDeleteMcapBatch({ file_ids: checkedIds })}
+                          >
+                            删除已选 ({checkedIds.length})
+                          </button>
+                          <button
+                            type="button"
+                            className="rb-mini-btn"
+                            disabled={selectableCount === 0}
+                            onClick={() => void handleDeleteMcapBatch({ all: true })}
+                          >
+                            清空全部
+                          </button>
+                        </div>
                       )}
                     </div>
+                    {mcapFiles.length > 0 ? (
+                      <div className="rb-table-wrap">
+                        <table className="rb-table">
+                          <thead>
+                            <tr>
+                              <th style={{ width: 32 }} />
+                              <th>文件名</th>
+                              <th>录制时间</th>
+                              <th>大小</th>
+                              <th style={{ textAlign: "right" }}>操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {mcapFiles.map((f) => {
+                              const isActiveRec = f.file_id === activeMcapId;
+                              const isSel = selectedMcap === f.file_id;
+                              return (
+                                <tr key={f.file_id} style={isSel ? { background: "var(--accent-soft)" } : undefined}>
+                                  <td>
+                                    <input
+                                      type="checkbox"
+                                      disabled={isActiveRec}
+                                      checked={Boolean(mcapChecked[f.file_id]) && !isActiveRec}
+                                      onChange={(e) =>
+                                        setMcapChecked((prev) => ({ ...prev, [f.file_id]: e.target.checked }))
+                                      }
+                                    />
+                                  </td>
+                                  <td className="rb-mono" style={{ fontSize: 11.5 }}>
+                                    {f.file_id}
+                                    {isActiveRec && (
+                                      <span className="rb-pill rb-pill-danger" style={{ marginLeft: 8, fontSize: 10 }}>
+                                        录制中
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="rb-muted rb-mono" style={{ fontSize: 11 }}>{fmtMcapTime(f.modified_ts)}</td>
+                                  <td className="rb-mono" style={{ fontSize: 11 }}>{fmtMcapSize(f.size_bytes)}</td>
+                                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                                    <div className="rb-row" style={{ justifyContent: "flex-end", gap: 5 }}>
+                                      <button
+                                        type="button"
+                                        className={`rb-mini-btn ${isSel ? "rb-btn-primary" : ""}`}
+                                        disabled={isActiveRec}
+                                        onClick={() => void loadMcapFile(f.file_id)}
+                                      >
+                                        回放
+                                      </button>
+                                      <a
+                                        href={client.mcapDownloadUrl(f.file_id)}
+                                        download={f.file_id}
+                                        className="rb-mini-btn"
+                                        style={{ textDecoration: "none" }}
+                                      >
+                                        下载
+                                      </a>
+                                      <button
+                                        type="button"
+                                        className="rb-mini-btn rb-btn-danger"
+                                        disabled={isActiveRec}
+                                        title={isActiveRec ? "请先停止录制再删除" : "删除该黑盒录像"}
+                                        onClick={() => void handleDeleteMcap(f.file_id)}
+                                      >
+                                        删除
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <span className="rb-muted" style={{ fontSize: 12 }}>
+                        暂无录像，点击右上角「开始录制 MCAP」生成首份黑盒日志。
+                      </span>
+                    )}
                     {selectedMcap && (
                       <>
-                        <div className="rb-row">
+                        {timeline?.file_id === selectedMcap && <RecordingEvents key={selectedMcap} timeline={timeline}
+                          seek={t => { setMcapPlaying(false); void scrubMcap(t, true); }} />}
+                        <div className="rb-row" style={{ gap: 8, alignItems: "center" }}>
+                          <button
+                            type="button"
+                            className="rb-mini-btn rb-btn-primary"
+                            onClick={() => setMcapPlaying((p) => !p)}
+                          >
+                            {mcapPlaying ? "暂停" : "播放"}
+                          </button>
                           <span className="rb-pill rb-mono">
-                            t = {mcapTime.toFixed(2)}s / {mcapDuration.toFixed(2)}s
+                            {mcapTime.toFixed(2)}s / {mcapDuration.toFixed(2)}s
                           </span>
                           <input
                             type="range"
@@ -6250,25 +6764,41 @@ export const App: React.FC = () => {
                             step={0.05}
                             value={mcapTime}
                             onChange={(e) => void scrubMcap(parseFloat(e.target.value))}
-                            style={{ flex: 1, accentColor: "#818cf8" }}
+                            onPointerUp={(e) => void scrubMcap(parseFloat((e.target as HTMLInputElement).value), true)}
+                            style={{ flex: 1, accentColor: "var(--accent)" }}
                           />
                         </div>
-                        <DigitalTwinViewport
-                          snapshot={snapshot}
-                          replayJointsRad={replayJoints}
-                          replayGripperDeg={replayGripperDeg}
-                          displayHz={
-                      snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window
-                        ? 10
-                        : displayHz
-                    }
-                          height={360}
-                          themePreset={themePreset}
-                        />
+                        <div style={{ display: "grid", gridTemplateColumns: replayCamB64 ? "minmax(0, 1.5fr) minmax(220px, 1fr)" : "1fr", gap: 10 }}>
+                          {replayJoints ? <DigitalTwinViewport
+                            snapshot={snapshot}
+                            replayJointsRad={replayJoints}
+                            replayGripperDeg={replayGripperDeg}
+                            displayHz={
+                              snapshot?.palm_follow?.active && snapshot?.palm_follow?.dedicated_window
+                                ? 10
+                                : displayHz
+                            }
+                            height={340}
+                            themePreset={themePreset}
+                          /> : <div className="rb-panel-empty" role="status">该时刻暂无关节反馈</div>}
+                          {replayCamB64 && (
+                            <div className="rb-card" style={{ padding: 8, gap: 6 }}>
+                              <span className="rb-muted rb-mono" style={{ fontSize: 10.5 }}>同步录像画面</span>
+                              <img
+                                src={`data:image/jpeg;base64,${replayCamB64}`}
+                                alt="MCAP 同步回放画面"
+                                style={{ width: "100%", borderRadius: 8, objectFit: "contain", maxHeight: 300, background: "#09090b" }}
+                              />
+                            </div>
+                          )}
+                        </div>
                       </>
                     )}
                   </div>
+                  )}
 
+                  {mcapSubTab === "settings" && (
+                  <>
                   <div className="rb-card">
                     <div className="rb-card-head">
                       <span className="rb-card-title">
@@ -6361,10 +6891,12 @@ export const App: React.FC = () => {
                             <button
                               type="button"
                               className={`rb-chip ${snapshot?.security?.auth_enforced ? "active" : ""}`}
-                              onClick={async () => {
-                                const next = !Boolean(snapshot?.security?.auth_enforced);
-                                await client.setSecurityAuth(next);
-                              }}
+                              onClick={() =>
+                                void runSafe("切换局域网鉴权", async () => {
+                                  const next = !Boolean(snapshot?.security?.auth_enforced);
+                                  await client.setSecurityAuth(next);
+                                })
+                              }
                               title="开启后，非本机局域网控制指令必须携带扫码配对 Token（急停 /api/robot/estop 永久免鉴权零门槛）"
                             >
                               {snapshot?.security?.auth_enforced
@@ -6411,7 +6943,9 @@ export const App: React.FC = () => {
                         <button
                           className="rb-mini-btn"
                           onClick={() =>
-                            void client.toggleVoice({ tts_enabled: !(snapshot?.voice?.tts_enabled ?? true) })
+                            void runSafe("切换 TTS 播报", () =>
+                              client.toggleVoice({ tts_enabled: !(snapshot?.voice?.tts_enabled ?? true) })
+                            )
                           }
                         >
                           {snapshot?.voice?.tts_enabled === false ? <VolumeX size={11} /> : <Volume2 size={11} />}
@@ -6419,25 +6953,40 @@ export const App: React.FC = () => {
                         </button>
                         <button
                           className="rb-mini-btn"
-                          onClick={async () => {
-                            const res = await client.yahboomBroadcast("init_done");
-                            setMessages((prev) => [
-                              ...prev,
-                              {
-                                id: `yb_${Date.now()}`,
-                                role: "assistant",
-                                content: `Yahboom CI1302 播报帧已生成：\`${res.frame_hex}\`（${res.text}），硬件发送=${res.sent_to_hardware ? `已播报 (${res.port})` : "未接入串口（插入 Type-C 且开关拨右端 STC8 档自动生效）"}`,
-                                tier: "voice",
-                                backend: "yahboom_ci1302",
-                              },
-                            ]);
-                          }}
+                          onClick={() =>
+                            void runSafe("Yahboom 喇叭测试", async () => {
+                              const res = await client.yahboomBroadcast("init_done");
+                              setMessages((prev) => [
+                                ...prev,
+                                {
+                                  id: `yb_${Date.now()}`,
+                                  role: "assistant",
+                                  content: `Yahboom CI1302 播报帧已生成：\`${res.frame_hex}\`（${res.text}），硬件发送=${res.sent_to_hardware ? `已播报 (${res.port})` : "未接入串口（插入 Type-C 且开关拨右端 STC8 档自动生效）"}`,
+                                  tier: "voice",
+                                  backend: "yahboom_ci1302",
+                                },
+                              ]);
+                            })
+                          }
                         >
                           Yahboom 喇叭测试
                         </button>
                         <button
                           className="rb-mini-btn"
-                          onClick={() => void sendVoiceCommand("安全归位")}
+                          onClick={async () => {
+                            if (snapshot?.backend === "real") {
+                              const ok = await requestConfirm({
+                                title: "确认测试语音「安全归位」直通",
+                                badge: "48V REAL · SAFE_HOME",
+                                tone: "warning",
+                                description: "当前连接真机后端，点击确认将立即下发语音安全直通「安全归位」并驱动机械臂回零。",
+                                checklist: ["确认机械臂工作空间净空无障碍物"],
+                                confirmLabel: "确认回零",
+                              });
+                              if (!ok) return;
+                            }
+                            void sendVoiceCommand("安全归位");
+                          }}
                         >
                           测试语音安全直通
                         </button>
@@ -6459,8 +7008,14 @@ export const App: React.FC = () => {
                       )}
                     </div>
                   </div>
+                  </>
+                  )}
                 </div>
-              )}
+                );
+              })()}
+              </ErrorBoundary>
+              </div>
+              </React.Suspense>
             </div>
           </aside>
         )}
@@ -6483,6 +7038,7 @@ export const App: React.FC = () => {
       <HubActionDialog dialog={actionDialog} />
       {snapshot?.palm_follow?.active && (
         <PalmTrackingWindow
+          safety={snapshot.safety}
           client={client}
           palm={snapshot.palm_follow}
           backend={snapshot.backend}

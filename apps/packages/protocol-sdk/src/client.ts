@@ -1,4 +1,5 @@
 import type {
+  TactileConfig, TactileGuardStatus,
   AgentStreamEvent,
   AgentTraceStep,
   AgentTurnResponse,
@@ -31,6 +32,17 @@ import type {
   LLMModelItem,
   LLMProviderItem,
   LeRobotExportReport,
+  LogCleanupResponse,
+  LogDeleteBatchResponse,
+  LogDiagnosisAnalysis,
+  LogEventRecord,
+  LogIncidentDetailResponse,
+  LogIncidentSummary,
+  LogOperationRecord,
+  LogRetentionPolicy,
+  LogRetentionResponse,
+  LogSessionItem,
+  LogStorageStats,
   MLOpsSummary,
   MeshImportResult,
   MobileWatchdogStatus,
@@ -51,6 +63,7 @@ import type {
   UrdfComponentSpec,
   UrdfMeshManifest,
   VisionGraspSessionState,
+  VisionModelsStatus,
   VoiceProcessResult,
   VoiceStatusSnapshot,
   WorkerSpecItem,
@@ -79,9 +92,138 @@ export type WallBrakeProbeStatus = {
   error?: string;
 };
 
+export interface MotionProposal {
+  approval_id: string;
+  session_id: string;
+  path: string;
+  source: string;
+  body: Record<string, unknown>;
+  query: string;
+  detail: { profile: string; assembly: string; epoch: number; plan?: HybridTaskGraphSpec };
+  task_version: string;
+  expires_in_s: number;
+  continuous: string;
+  run_id: string;
+}
+
 export class ReBotClient {
   readonly baseUrl: string;
   private authToken: string;
+  private newSession() { return Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"); }
+  private sessionId = this.newSession();
+  private confirmMotion?: (proposal: MotionProposal) => Promise<boolean>;
+  private pulseTimer?: number;
+  private sessionEpoch = 0;
+  private controlScope = "";
+  private reviewing = false;
+
+  get twinAuthorized() { return this.controlScope === "twin"; }
+
+  authorizeTwin() {
+    return this.req("/api/twin/teleop/authorize", {method: "POST", body: JSON.stringify({mode: "continuous"})});
+  }
+
+  private clearHeartbeat() {
+    this.controlScope = "";
+    window.clearInterval(this.pulseTimer);
+    this.pulseTimer = undefined;
+  }
+
+  installOperator(confirm: (proposal: MotionProposal) => Promise<boolean>) {
+    this.confirmMotion = confirm;
+    const releaseAll = () => this.releaseControl();
+    const onBlur = () => {
+      if (this.reviewing) {
+        ++this.sessionEpoch;
+      }
+      // Keep non-twin continuous sessions (e.g. dedicated 60fps Palm window, gravity/drag teach)
+      // alive when another desktop window receives focus; twin hold-to-move still requires focus.
+      if (this.controlScope === "twin") {
+        this.releaseControl();
+      }
+    };
+    const visibility = () => {
+      if (document.hidden && this.controlScope === "twin") {
+        this.releaseControl();
+      }
+    };
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("pagehide", releaseAll);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      releaseAll();
+      this.confirmMotion = undefined;
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pagehide", releaseAll);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }
+
+  releaseControl() {
+    ++this.sessionEpoch;
+    if (this.pulseTimer === undefined) return;
+    this.clearHeartbeat();
+    void this.req("/api/motion/session/release", { method: "POST", keepalive: true }).catch(() => {});
+    this.sessionId = this.newSession();
+  }
+
+  private beginControl() {
+    if (this.pulseTimer !== undefined) return;
+    let busy = false;
+    const epoch = this.sessionEpoch;
+    this.pulseTimer = window.setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const result = await this.req<{ok: boolean}>("/api/motion/session/pulse", {method: "POST"});
+        if (!result.ok && epoch === this.sessionEpoch) this.releaseControl();
+      } catch {
+        if (epoch === this.sessionEpoch) this.releaseControl();
+      } finally { busy = false; }
+    }, 150);
+  }
+
+  motionInbox() {
+    return this.req<{items: MotionProposal[]}>("/api/motion/inbox");
+  }
+
+  rejectMotion(key: string) {
+    return this.req("/api/motion/reject/" + encodeURIComponent(key), {method: "POST"});
+  }
+
+  rejectGraph(id: string) {
+    return this.req("/api/agent/reject/" + encodeURIComponent(id), {method: "POST"});
+  }
+
+  async reviewMotion(p: MotionProposal) {
+    const epoch = this.sessionEpoch;
+    this.reviewing = true;
+    let accepted = false;
+    try {
+      accepted = Boolean(this.confirmMotion && (await this.confirmMotion(p)));
+    } finally {
+      this.reviewing = false;
+    }
+    if (!accepted || epoch !== this.sessionEpoch || document.hidden) {
+      await this.rejectMotion(p.approval_id);
+      throw new Error("未放行真机动作");
+    }
+    return this.sendApproved(p);
+  }
+
+  private async sendApproved(p: MotionProposal) {
+    if (p.continuous) { this.controlScope = p.continuous; this.beginControl(); }
+    try {
+      const res = await this.req<{ok?: boolean; summary?: string; error?: string}>(
+        "/api/" + p.path + (p.query ? "?" + p.query : ""),
+        {method: "POST", body: JSON.stringify(p.body)}, p.approval_id);
+      if (res.ok === false) throw new Error(res.summary || res.error || "动作未执行");
+      return res;
+    } catch (error) {
+      if (p.continuous) this.releaseControl();
+      throw error;
+    }
+  }
 
   constructor(baseUrl = "", authToken = "") {
     this.baseUrl = baseUrl.replace(/\/$/, "");
@@ -92,19 +234,34 @@ export class ReBotClient {
     this.authToken = token.trim();
   }
 
-  private async req<T>(path: string, init?: RequestInit): Promise<T> {
+  private async req<T>(path: string, init?: RequestInit, approval?: string): Promise<T> {
+    const epoch = this.sessionEpoch;
     const authHeaders: Record<string, string> = this.authToken
       ? { "X-ReBot-Token": this.authToken, Authorization: `Bearer ${this.authToken}` }
       : {};
     const res = await fetch(`${this.baseUrl}${path}`, {
       ...init,
-      headers: { "Content-Type": "application/json", ...authHeaders, ...(init?.headers || {}) },
+      headers: { "Content-Type": "application/json", ...authHeaders,
+        "X-ReBot-Session": this.sessionId,
+        "X-ReBot-Client": this.confirmMotion ? "desktop" : "mobile",
+        ...(approval ? {"X-ReBot-Approval": approval} : {}), ...(init?.headers || {}) },
     });
+    if (res.status === 428 && !approval) {
+      const {detail} = await res.json();
+      if (!detail.local || !this.confirmMotion)
+        throw new Error("提案已提交本机，等待工作站确认。真机尚未执行。");
+      if (epoch !== this.sessionEpoch || document.hidden) throw new Error("窗口已失焦，请重新操作");
+      return await this.reviewMotion(detail.proposal) as T;
+    }
     if (!res.ok) {
       const text = await res.text();
       throw new Error(`${res.status} ${res.statusText}: ${text}`);
     }
-    return (await res.json()) as T;
+    const value = await res.json();
+    if (value?.ok === false && (path === "/api/agent/approve" || path.startsWith("/api/graph/"))) {
+      throw new Error(value.summary || value.error || "操作未成功");
+    }
+    return value as T;
   }
 
   getState(): Promise<HubStateSnapshot> {
@@ -382,10 +539,10 @@ export class ReBotClient {
     return this.req("/api/agent/models/refresh", { method: "POST" });
   }
 
-  approveGraph(graphId: string, executionMode?: ExecutionMode): Promise<Record<string, unknown>> {
+  approveGraph(graphId: string, executionMode?: ExecutionMode, forceTier?: string): Promise<Record<string, unknown>> {
     return this.req("/api/agent/approve", {
       method: "POST",
-      body: JSON.stringify({ graph_id: graphId, execution_mode: executionMode }),
+      body: JSON.stringify({ graph_id: graphId, execution_mode: executionMode, force_tier:forceTier }),
     });
   }
 
@@ -594,6 +751,150 @@ export class ReBotClient {
     events_so_far: Array<Record<string, unknown>>;
   }> {
     return this.req(`/api/mcap/${encodeURIComponent(fileId)}/frame?t=${tRelS.toFixed(3)}`);
+  }
+
+  deleteMcap(fileId: string): Promise<{ ok: boolean; deleted: string; freed_bytes?: number }> {
+    return this.req(`/api/mcap/${encodeURIComponent(fileId)}`, { method: "DELETE" });
+  }
+
+  deleteMcapBatch(payload: { file_ids?: string[]; all?: boolean }): Promise<{
+    ok: boolean;
+    deleted: string[];
+    skipped_active: string[];
+    not_found: string[];
+    freed_bytes: number;
+  }> {
+    return this.req("/api/mcap/delete_batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  mcapDownloadUrl(fileId: string): string {
+    return `${this.baseUrl}/api/mcap/${encodeURIComponent(fileId)}/download`;
+  }
+
+  // ── Runtime Log Center & Fault Diagnosis APIs (localhost-only) ─────────
+  listLogSessions(limit = 50): Promise<{ ok: boolean; sessions: LogSessionItem[] }> {
+    return this.req(`/api/logs/sessions?limit=${encodeURIComponent(String(limit))}`);
+  }
+
+  getLogRetention(): Promise<LogRetentionResponse> {
+    return this.req("/api/logs/retention");
+  }
+
+  updateLogRetention(patch: Partial<LogRetentionPolicy> & { reset?: boolean }): Promise<LogRetentionResponse> {
+    return this.req("/api/logs/retention", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+  }
+
+  runLogCleanup(params: Partial<LogRetentionPolicy> & { dry_run?: boolean } = {}): Promise<LogCleanupResponse> {
+    return this.req("/api/logs/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+  }
+
+  deleteLogSession(sessionId: string): Promise<{ ok: boolean; deleted: string[]; freed_bytes: number; storage: LogStorageStats; sessions: LogSessionItem[] }> {
+    return this.req(`/api/logs/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  }
+
+  deleteLogSessionsBatch(payload: { session_ids?: string[]; delete_all_closed?: boolean }): Promise<LogDeleteBatchResponse> {
+    return this.req("/api/logs/sessions/delete_batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  pinLogSession(sessionId: string, pinned: boolean): Promise<{ ok: boolean; session_id: string; pinned: boolean; storage: LogStorageStats; sessions: LogSessionItem[] }> {
+    return this.req(`/api/logs/sessions/${encodeURIComponent(sessionId)}/pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned }),
+    });
+  }
+
+  getLogSummary(session = "latest", refresh = false): Promise<{ ok: boolean } & LogDiagnosisAnalysis> {
+    return this.req(`/api/logs/summary?session=${encodeURIComponent(session)}&refresh=${refresh ? "true" : "false"}`);
+  }
+
+  getLogDiagnosis(
+    session = "latest",
+    refresh = false,
+  ): Promise<{ ok: boolean; session_id: string; analysis: LogDiagnosisAnalysis; markdown: string }> {
+    return this.req(`/api/logs/diagnosis?session=${encodeURIComponent(session)}&refresh=${refresh ? "true" : "false"}`);
+  }
+
+  queryLogEvents(params: {
+    session?: string;
+    subsystem?: string;
+    level?: string;
+    trace_id?: string;
+    run_id?: string;
+    reason_code?: string;
+    q?: string;
+    include_normal_428?: boolean;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ ok: boolean; session_id: string; total: number; corrupted_lines: number; events: LogEventRecord[] }> {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    return this.req(`/api/logs/events?${qs.toString()}`);
+  }
+
+  queryLogOperations(params: {
+    session?: string;
+    status?: string;
+    subsystem?: string;
+    q?: string;
+    failed_only?: boolean;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ ok: boolean; session_id: string; legacy_synthesized?: boolean; total: number; operations: LogOperationRecord[] }> {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") qs.set(k, String(v));
+    });
+    return this.req(`/api/logs/operations?${qs.toString()}`);
+  }
+
+  traceLogOperation(
+    traceId: string,
+    session = "latest",
+  ): Promise<{
+    ok: boolean;
+    session_id: string;
+    query_id: string;
+    operations: LogOperationRecord[];
+    events: LogEventRecord[];
+    incidents: LogIncidentSummary[];
+  }> {
+    return this.req(`/api/logs/trace/${encodeURIComponent(traceId)}?session=${encodeURIComponent(session)}`);
+  }
+
+  listLogIncidents(session = "latest"): Promise<{ ok: boolean; session_id: string; incidents: LogIncidentSummary[] }> {
+    return this.req(`/api/logs/incidents?session=${encodeURIComponent(session)}`);
+  }
+
+  getLogIncidentDetail(incidentId: string, session = "latest", maxPoints = 420): Promise<LogIncidentDetailResponse> {
+    return this.req(
+      `/api/logs/incidents/${encodeURIComponent(incidentId)}?session=${encodeURIComponent(session)}&max_points=${encodeURIComponent(String(maxPoints))}`,
+    );
+  }
+
+  logExportUrl(session = "latest", includeMcap = false): string {
+    return `${this.baseUrl}/api/logs/export?session=${encodeURIComponent(session)}&include_mcap=${includeMcap ? "true" : "false"}`;
+  }
+
+  logArtifactUrl(session: string, artifactId: string): string {
+    return `${this.baseUrl}/api/logs/artifact?session=${encodeURIComponent(session)}&artifact_id=${encodeURIComponent(artifactId)}`;
   }
 
   getPairingQR(ip?: string, target?: "mobile" | "apk"): Promise<PairingQRInfo> {
@@ -1109,7 +1410,7 @@ export class ReBotClient {
     });
   }
 
-  calibrateTactile(step = "tare"): Promise<{
+  calibrateTactile(step = "tare", prepareOpen = false): Promise<{
     next_step: string;
     profile_persisted: boolean;
     ok: boolean;
@@ -1118,7 +1419,7 @@ export class ReBotClient {
     snapshot_path: string;
     calibration_status: CalibrationFreshness;
   }> {
-    return this.req(`/api/calib/tactile?step=${encodeURIComponent(step)}`, { method: "POST" });
+    return this.req(`/api/calib/tactile?step=${encodeURIComponent(step)}&prepare_open=${prepareOpen}`, { method: "POST" });
   }
 
   getGravityPlanStatus(): Promise<{
@@ -1220,6 +1521,16 @@ export class ReBotClient {
     });
   }
 
+  recordHandEyeAnchor(): Promise<{ok:boolean;handeye_session:HandEyeSessionState}> {
+    return this.req("/api/calib/handeye/anchor", { method:"POST" });
+  }
+
+  checkerboard(cam_id:string, action:string, square_mm:number, data?:unknown): Promise<{
+    count:number;coverage:number;intrinsics?:{rms_px?:number}
+  }> {
+    return this.req("/api/calib/handeye/intrinsics", { method:"POST", body: JSON.stringify({cam_id,action,square_mm,data}) });
+  }
+
   enterHandEyeDrag(): Promise<{ ok: boolean; handeye_session: HandEyeSessionState }> {
     return this.req("/api/calib/handeye/drag/enter", { method: "POST" });
   }
@@ -1264,11 +1575,30 @@ export class ReBotClient {
     return this.req("/api/calib/handeye/registry");
   }
 
-  controlWorldWatcher(payload: { enabled?: boolean; scan_now?: boolean }): Promise<{
+  controlWorldWatcher(payload: { enabled?: boolean; scan_now?: boolean; clear_detections?: boolean }): Promise<{
     ok: boolean;
     world_watcher: WorldWatcherStatus;
+    vision_models?: VisionModelsStatus;
   }> {
     return this.req("/api/perception/world_watcher", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  unloadVisionModels(): Promise<{
+    ok: boolean;
+    unloaded: string[];
+    vision_models: VisionModelsStatus;
+    world_watcher: WorldWatcherStatus;
+    vision_grasp_session?: VisionGraspSessionState;
+  }> {
+    return this.req("/api/perception/models/unload", { method: "POST", body: "{}" });
+  }
+
+  closeVisionGraspSession(): Promise<{
+    ok: boolean;
+    vision_grasp_session: VisionGraspSessionState;
+    world_watcher: WorldWatcherStatus;
+  }> {
+    return this.req("/api/vision_grasp/close", { method: "POST", body: "{}" });
   }
 
   // ── Stage B1: Kinesthetic FREE_TEACH ───────────────────────────────────
@@ -1486,6 +1816,8 @@ export class ReBotClient {
 
   // ── Stage B3: palm_follow_v14 (Visual Servo) & mujoco_teleop_v15 (3D Twin) ──
   startPalmFollowV14(payload?: {
+    force_tier?: string;
+    force_control_mode?: "tiered" | "stepless";
     cam_id?: string;
     distance_m?: number;
     enable_gripper?: boolean;
@@ -1561,7 +1893,9 @@ export class ReBotClient {
     current_gripper_deg: number;
     total_force_adc: number;
     target_deg: number;
+    arrived?: boolean;
     contact_stopped?: boolean;
+    mechanical_stop?: boolean;
     note?: string;
   }> {
     return this.req("/api/calib/gripper/jog", {
@@ -1800,11 +2134,7 @@ export class ReBotClient {
     resolve: (v: {ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}) => void;
     reject: (e: unknown) => void;
   } | null = null;
-  private twinPendingPulse: {
-    live: boolean;
-    resolve: (v: {ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}) => void;
-    reject: (e: unknown) => void;
-  } | null = null;
+  private pulseInFlight: ReturnType<ReBotClient["_execTwinOperator"]> | null = null;
   private twinQueue: Array<{
     action: "sync" | "preview" | "start" | "run" | "arm_live" | "pulse" | "release" | "leave" | "home";
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0];
@@ -1828,8 +2158,9 @@ export class ReBotClient {
     if (!this.twinToken) return;
     this.twinToken = "";
     ++this.twinGeneration;
+    this.twinPendingPreview?.reject(new Error("孪生会话已清除"));
     this.twinPendingPreview = null;
-    this.twinPendingPulse = null;
+    this.pulseInFlight = null;
     this.twinQueue.splice(0).forEach((item) => item.reject(new Error("孪生会话已清除")));
     this.twinOwnerListeners.forEach((fn) => { try { fn(); } catch { /* ignore */ } });
   }
@@ -1852,11 +2183,17 @@ export class ReBotClient {
       this._emitTwinOwnerChange();
     }
     try {
-      const result = await this.req<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>(
+      const result = await this.req<{ok:boolean; session?:string; session_ended?:boolean; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>(
         "/api/twin/teleop/operator", {
           method: "POST", keepalive: action === "leave" || action === "release",
           body: JSON.stringify({action, token, seq, sent_ms: Date.now(), live, payload}),
         });
+      if (generation !== this.twinGeneration && action !== "leave") return {ok: true} as typeof result;
+      if (result.session_ended && generation === this.twinGeneration && token === this.twinToken) {
+        this.clearTwinSession();
+        if (!result.ok) return Promise.reject(new Error(result.error || "控制已停止，请重新同步"));
+        return result;
+      }
       if (!result.ok) {
         const msg = String(result.error || "");
         if (generation === this.twinGeneration && (
@@ -1873,6 +2210,7 @@ export class ReBotClient {
       }
       return result;
     } catch (err) {
+      if (generation !== this.twinGeneration && action !== "leave") return {ok: true};
       const errText = String(err);
       if (action !== "pulse" && action !== "preview" && (errText.includes("409") || errText.includes("403"))) {
         if (generation === this.twinGeneration) {
@@ -1890,11 +2228,6 @@ export class ReBotClient {
     try {
       while (true) {
         let next = this.twinQueue.shift();
-        if (!next && this.twinPendingPulse) {
-          const p = this.twinPendingPulse;
-          this.twinPendingPulse = null;
-          next = { action: "pulse", payload: {}, live: p.live, resolve: p.resolve, reject: p.reject };
-        }
         if (!next && this.twinPendingPreview) {
           const pv = this.twinPendingPreview;
           this.twinPendingPreview = null;
@@ -1917,23 +2250,30 @@ export class ReBotClient {
     payload: Parameters<ReBotClient["sendTwinTeleopCommand"]>[0] = {}, live = false) {
     if (action === "pulse") {
       // Heartbeat bypasses preview queue so 60 ms MuJoCo path checks never starve the deadman timer.
-      return this._execTwinOperator("pulse", {}, live);
+      if (this.pulseInFlight) return this.pulseInFlight;
+      const req = this._execTwinOperator("pulse", {}, live).finally(() => {
+        if (this.pulseInFlight === req) this.pulseInFlight = null;
+      });
+      this.pulseInFlight = req;
+      return req;
     }
     if (action === "release" || action === "leave") {
+      const wasAuthorized = this.twinAuthorized;
+      if (wasAuthorized) this.clearHeartbeat();
       // Priority bypass: drop queued previews/pulses and execute immediately.
       if (this.twinPendingPreview) {
         this.twinPendingPreview.resolve({ ok: true });
         this.twinPendingPreview = null;
       }
-      if (this.twinPendingPulse) {
-        this.twinPendingPulse.resolve({ ok: true });
-        this.twinPendingPulse = null;
-      }
+      ++this.twinGeneration;
+      this.pulseInFlight = null;
       this.twinQueue.splice(0).forEach((item) => {
         if (item.action === "preview" || item.action === "pulse") item.resolve({ ok: true });
         else item.reject(new Error("已被停止/离开命令中断"));
       });
-      return this._execTwinOperator(action, payload, live);
+      const releasing = this._execTwinOperator(action, payload, live);
+      if (wasAuthorized) this.sessionId = this.newSession();
+      return releasing;
     }
     if (action === "preview") {
       return new Promise<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>((resolve, reject) => {
@@ -1947,6 +2287,17 @@ export class ReBotClient {
     return new Promise<{ok:boolean; session?:string; error?:string; twin_teleop?:DigitalTwinTeleopV15Status}>((resolve, reject) => {
       this.twinQueue.push({ action, payload, live, resolve, reject });
       void this._drainTwinQueue();
+    });
+  }
+
+  openGripper() {
+    return this.apiPost<{ok: boolean; target_deg: number; measured_deg: number}>(
+      "/api/robot/gripper", { action: "open" });
+  }
+
+  apiGet<T = Record<string, unknown>>(path: string): Promise<T> {
+    return this.req(path, {
+      method: "GET",
     });
   }
 
@@ -2075,6 +2426,14 @@ export class ReBotClient {
     return this.req("/api/vision_grasp/session");
   }
 
+  setTactileConfig(payload: TactileConfig): Promise<TactileGuardStatus> {
+    return this.apiPost("/api/tactile/config", { ...payload });
+  }
+
+  getTactileMemory(limit = 20): Promise<{ items: Record<string, unknown>[] }> {
+    return this.req(`/api/tactile/memory?limit=${limit}`);
+  }
+
   updateVisionGraspConfig(payload: {
     conf_threshold?: number;
     iou_threshold?: number;
@@ -2089,6 +2448,18 @@ export class ReBotClient {
     motion_speed?: "slow" | "standard" | "fast" | "turbo";
     selected_target?: string;
     destination?: string;
+    workspace_max_radius_m?: number;
+    grasp_xyz_offset_m?: [number, number, number];
+    cup_grasp_xyz_offset_m?: [number, number, number];
+    cup_radial_bias_m?: number;
+    place_xyz_offset_m?: [number, number, number];
+    grasp_depth_bias_m?: number;
+    table_clearance_m?: number;
+    force_tier?: string;
+    cbf_enabled?: boolean;
+    confirm_rehearsal?: boolean;
+    reset_advanced?: boolean;
+    reset_cup_params?: boolean;
     trigger_redetect?: boolean;
   }): Promise<{ ok: boolean; vision_grasp_session: VisionGraspSessionState }> {
     return this.req("/api/vision_grasp/config", { method: "POST", body: JSON.stringify(payload) });
@@ -2182,6 +2553,7 @@ export class ReBotClient {
     home_first?: boolean;
     move_to_observe_first?: boolean;
     force_tier?: string;
+  force_control_mode?: "tiered" | "stepless";
     grasp_id?: string;
     skip_replan?: boolean;
     execution_mode?: ExecutionMode;
@@ -2254,6 +2626,8 @@ export class ReBotClient {
       body: JSON.stringify({}),
     });
   }
+
+  getLatestScan(): Promise<TwinPointCloudResponse> { return this.req("/api/twin/scan/latest"); }
 
   getTwinPointCloud(maxPoints = 10000): Promise<TwinPointCloudResponse> {
     return this.req(`/api/twin/pointcloud?max_points=${encodeURIComponent(String(maxPoints))}`);
@@ -2387,15 +2761,32 @@ export class ReBotClient {
     const connect = () => {
       if (closed) return;
       ws = new WebSocket(this.buildWsUrl("/ws/telemetry"));
-      ws.onopen = () => onStatus?.(true);
+      const socket = ws;
+      let online = false;
+      const stale = () => {
+        if (closed) return;
+        this.releaseControl();
+        onStatus?.(false);
+        socket.close();
+      };
+      let watchdog = window.setTimeout(stale, 4000);
       ws.onmessage = (ev) => {
         try {
-          onSnapshot(JSON.parse(ev.data) as HubStateSnapshot);
+          const snap = JSON.parse(ev.data) as HubStateSnapshot;
+          if (closed || socket.readyState !== WebSocket.OPEN || !snap.safety || !snap.backend) return;
+          window.clearTimeout(watchdog);
+          watchdog = window.setTimeout(stale, 1800);
+          onSnapshot(snap);
+          if (!online) onStatus?.(true);
+          online = true;
         } catch {
           /* ignore malformed telemetry */
         }
       };
       ws.onclose = () => {
+        window.clearTimeout(watchdog);
+        if (closed) return;
+        this.releaseControl();
         onStatus?.(false);
         if (!closed) {
           retryTimer = window.setTimeout(connect, 1500);

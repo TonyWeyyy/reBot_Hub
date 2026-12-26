@@ -35,7 +35,9 @@ def test_panoramic_viewpoints_cap_8_delete_and_clear(tmp_path: Path) -> None:
 
 def test_ws_telemetry_includes_all_v20_slices() -> None:
     src = Path("packages/rebot_gateway/src/rebot_gateway/app.py").read_text(encoding="utf-8")
-    ws_block = src[src.index("async def ws_telemetry"):src.index("async def ws_telemetry") + 3200]
+    assert "telemetry = SharedTelemetry(make_snapshot)" in src
+    assert "await ws.send_text(await telemetry.sample())" in src
+    ws_block = src[src.index("async def make_snapshot"):src.index("async def ws_telemetry")]
     for key in (
         'snap["skill_workspace"]',
         'snap["sorting_session"]',

@@ -238,280 +238,18 @@ def _stream_osc_path(
 
 
 def force_compliant_place(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
-    """Descend under compliant Z-axis GMO-OSC impedance until table contact is sensed, then open gripper & retreat."""
-    st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
-    cur = np.asarray(st.tcp_pos_m, dtype=np.float64)
-    ws_cfg = ctx.skill_config_store.snapshot().get("place_spot", {}) if getattr(ctx, "skill_config_store", None) else {}
-    use_current_xy = bool(params.get("use_current_xy", ws_cfg.get("use_current_xy", True))) and params.get("place_pos_m") is None
-    if params.get("place_pos_m") is not None:
-        target = np.asarray(params["place_pos_m"], dtype=np.float64)
-    elif use_current_xy:
-        target_z = float(params.get("target_z_m", ws_cfg.get("pos_m", [0.26, 0.0, 0.04])[2]))
-        target = np.array([max(0.14, float(cur[0])), float(cur[1]), max(0.025, target_z)], dtype=np.float64)
-    else:
-        target = np.asarray(ws_cfg.get("pos_m", [0.26, 0.0, 0.04]), dtype=np.float64)
-
-    stiff_z = float(params.get("stiffness_z", ws_cfg.get("stiffness_z", 80.0)))
-    contact_nm = float(params.get("contact_torque_nm", ws_cfg.get("contact_torque_nm", 2.2)))
-    down_force_n = float(params.get("down_force_n", ws_cfg.get("down_force_n", 1.4)))
-    is_fast_mock = getattr(ctx.bridge, "backend_name", "") == "mock"
-    path = _resample_tcp_path(
-        cur,
-        [(float(target[0]), float(target[1]), float(target[2]))],
-        speed_m_s=float(params.get("speed_m_s", 0.035)),
-        min_steps_per_seg=25,
-        fast_mock=is_fast_mock,
-    )
-
-    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
-    res = _stream_osc_path(
-        ctx,
-        path,
-        stiffness_xyz=(180.0, 180.0, stiff_z),
-        force_ff_xyz=(0.0, 0.0, -down_force_n),
-        contact_stop_torque_nm=contact_nm,
-        holder="force_compliant_place",
-        settle_s=0.25,
-        dry_run=dry_run,
-        label="柔顺轻放",
-    )
-    if not dry_run and res.get("ok"):
-        ee = ctx.profile.primary_robot().end_effector
-        st_post = ctx.bridge.read_joint_state() or st
-        ctx.bridge.stream_joint_trajectory(
-            [list(st_post.q_act_rad)] * 4,
-            gripper_deg=ee.open_deg,
-            holder="force_compliant_release",
-            mode=ControlMode.TRAJ_TRACK,
-            max_speed_rad_s=0.30,
-            dt_s=0.015,
-            dry_run=False,
-            cancel_event=ctx.cancel_event,
-        )
-        p_now = np.asarray(st_post.tcp_pos_m, dtype=np.float64)
-        retreat_path = _resample_tcp_path(
-            p_now,
-            [(float(p_now[0]), float(p_now[1]), float(p_now[2] + 0.06))],
-            speed_m_s=0.06,
-            min_steps_per_seg=12,
-            fast_mock=is_fast_mock,
-        )
-        _stream_osc_path(
-            ctx,
-            retreat_path,
-            stiffness_xyz=(180.0, 180.0, 180.0),
-            holder="force_compliant_retreat",
-            settle_s=0.15,
-            dry_run=False,
-            label="轻放抬升",
-        )
-        ctx.belief.set_held_object(None)
-
-    contact_z_txt = (
-        f" · 触桌高度 Z={res['contact_pos_m'][2]*100:.1f}cm ({res['contact_torque_nm']:.2f}Nm)"
-        if res.get("contact_detected") and res.get("contact_pos_m")
-        else ""
-    )
-    return PluginResult(
-        ok=bool(res.get("ok", False)),
-        summary=(
-            f"GMO-OSC 柔顺轻放{'影子预演完成' if dry_run else '执行完成'} "
-            f"(Z刚度={stiff_z:.0f} N/m, 接触触发={res.get('contact_detected')}, 峰值外力={res.get('peak_ext_torque_nm', 0):.2f}Nm{contact_z_txt})"
-        ),
-        data={"target_pos_m": [round(float(v), 4) for v in target.tolist()], "use_current_xy": use_current_xy, **res},
-        shadow_trajectory=res.get("shadow_q", []),
-        shadow_tcp_path=[[p[0], p[1], p[2]] for p in path],
-    )
+    from .contact import run
+    return run(ctx,"place",params)
 
 
 def force_collision_reflex_move(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
-    """Track single or multi-waypoint Cartesian path with GMO collision reflex & retract."""
-    st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
-    cur = np.asarray(st.tcp_pos_m, dtype=np.float64)
-    ws_snap = ctx.skill_config_store.snapshot() if getattr(ctx, "skill_config_store", None) else {}
-    collision_nm = float(params.get("collision_torque_nm", ws_snap.get("patrol_collision_torque_nm", 2.8)))
-    is_fast_mock = getattr(ctx.bridge, "backend_name", "") == "mock"
-    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
-
-    waypoints_raw = params.get("waypoints_m")
-    if bool(params.get("use_saved_waypoints", False)) and ws_snap.get("patrol_waypoints"):
-        targets = [tuple(float(v) for v in wp["pos_m"][:3]) for wp in ws_snap["patrol_waypoints"]]
-    elif isinstance(waypoints_raw, list) and waypoints_raw:
-        targets = [tuple(float(v) for v in wp[:3]) for wp in waypoints_raw]
-    else:
-        goal = params.get("goal_pos_m", [0.25, 0.0, 0.24])
-        targets = [(float(goal[0]), float(goal[1]), float(goal[2]))]
-
-    full_path: list[tuple[float, float, float]] = []
-    all_shadow_q: list[list[float]] = []
-    rebound_events: list[dict[str, Any]] = []
-    peak_ext = 0.0
-    visited = 0
-    total_dur = 0.0
-    cur_pos = cur.copy()
-    last_ok = True
-    last_err = ""
-
-    for idx, tgt in enumerate(targets, start=1):
-        seg = _resample_tcp_path(
-            cur_pos,
-            [tgt],
-            speed_m_s=float(params.get("speed_m_s", 0.08)),
-            min_steps_per_seg=22,
-            fast_mock=is_fast_mock,
-        )
-        full_path.extend(seg)
-        res = _stream_osc_path(
-            ctx,
-            seg,
-            stiffness_xyz=(150.0, 150.0, 150.0),
-            contact_stop_torque_nm=collision_nm,
-            holder="force_collision_reflex",
-            settle_s=0.30,
-            dry_run=dry_run,
-            label=f"柔顺巡检 {idx}/{len(targets)}",
-        )
-        total_dur += float(res.get("duration_s", 0.0))
-        peak_ext = max(peak_ext, float(res.get("peak_ext_torque_nm", 0.0)))
-        if res.get("shadow_q"):
-            all_shadow_q.extend(res["shadow_q"])
-        if not res.get("ok"):
-            last_ok = False
-            last_err = str(res.get("error") or "")
-            break
-        visited += 1
-        if not dry_run and res.get("contact_detected"):
-            st_hit = ctx.bridge.read_joint_state() or st
-            p_hit = np.asarray(st_hit.tcp_pos_m, dtype=np.float64)
-            back = cur_pos - np.asarray(tgt, dtype=np.float64)
-            bn = float(np.linalg.norm(back))
-            back_dir = (back / bn) if bn > 1e-4 else np.array([0.0, 0.0, 1.0])
-            p_safe = p_hit + 0.045 * back_dir + np.array([0.0, 0.0, 0.025])
-            retract_seg = _resample_tcp_path(
-                p_hit,
-                [(float(p_safe[0]), float(p_safe[1]), float(p_safe[2]))],
-                speed_m_s=0.10,
-                min_steps_per_seg=10,
-                fast_mock=is_fast_mock,
-            )
-            _stream_osc_path(
-                ctx,
-                retract_seg,
-                stiffness_xyz=(120.0, 120.0, 120.0),
-                holder="force_collision_retract",
-                settle_s=0.20,
-                dry_run=False,
-                label="碰撞回弹退让",
-            )
-            rebound_events.append(
-                {
-                    "waypoint_idx": idx,
-                    "impact_pos_m": res.get("contact_pos_m") or [round(float(v), 4) for v in p_hit],
-                    "impact_torque_nm": res.get("contact_torque_nm", peak_ext),
-                    "retracted_to_m": [round(float(v), 4) for v in p_safe],
-                }
-            )
-            cur_pos = p_safe
-            break
-        cur_pos = np.asarray(tgt, dtype=np.float64)
-
-    retracted = len(rebound_events) > 0
-    return PluginResult(
-        ok=last_ok,
-        summary=(
-            f"防碰撞柔顺巡检{'影子预演完成' if dry_run else '执行完成'} "
-            f"(视点 {visited}/{len(targets)}, 阈值={collision_nm:.1f}Nm, 峰值外力={peak_ext:.2f}Nm, "
-            f"{'已触发碰撞回弹！' if retracted else '全程无碰撞'})"
-        ),
-        data={
-            "goal_pos_m": list(targets[-1]),
-            "waypoints_visited": visited,
-            "waypoints_total": len(targets),
-            "collision_torque_nm": collision_nm,
-            "contact_detected": retracted,
-            "retracted": retracted,
-            "rebound_events": rebound_events,
-            "peak_ext_torque_nm": round(peak_ext, 3),
-            "duration_s": round(total_dur, 2),
-            "dry_run": dry_run,
-        },
-        shadow_trajectory=all_shadow_q,
-        shadow_tcp_path=[[p[0], p[1], p[2]] for p in full_path],
-        error=last_err,
-    )
+    from .contact import run
+    return run(ctx,"patrol",params)
 
 
 def force_constant_force_wipe(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
-    """Execute smooth lead-in + sinusoidal raster wiping stroke with normal force regulation + lift-off."""
-    st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
-    cur = np.asarray(st.tcp_pos_m, dtype=np.float64)
-    wp_cfg = ctx.skill_config_store.snapshot().get("wipe_patch", {}) if getattr(ctx, "skill_config_store", None) else {}
-    center = np.asarray(params.get("center_m", wp_cfg.get("center_m", [0.26, 0.0, 0.055])), dtype=np.float64)
-    ax = float(np.clip(params.get("half_extent_x_m", wp_cfg.get("half_extent_x_m", 0.04)), 0.015, 0.09))
-    ay = float(np.clip(params.get("half_extent_y_m", wp_cfg.get("half_extent_y_m", 0.07)), 0.02, 0.14))
-    normal_force_n = float(np.clip(params.get("normal_force_n", wp_cfg.get("normal_force_n", 3.5)), 1.0, 8.0))
-    cycles = max(1, min(5, int(params.get("cycles", wp_cfg.get("cycles", 2)))))
-    is_fast_mock = getattr(ctx.bridge, "backend_name", "") == "mock"
-    steps_per_cycle = 8 if is_fast_mock else int(params.get("steps_per_cycle", 75))
-
-    wipe_pts: list[tuple[float, float, float]] = []
-    total = cycles * steps_per_cycle
-    for k in range(total):
-        u = k / max(1, total - 1)
-        x = center[0] + ax * math.sin(2.0 * math.pi * cycles * u)
-        y = center[1] + ay * (2.0 * u - 1.0)
-        z = center[2]
-        wipe_pts.append((round(float(x), 4), round(float(y), 4), round(float(z), 4)))
-
-    start_pt = np.asarray(wipe_pts[0], dtype=np.float64)
-    end_pt = np.asarray(wipe_pts[-1], dtype=np.float64)
-    hover_start = (float(start_pt[0]), float(start_pt[1]), float(max(cur[2], start_pt[2] + 0.06)))
-    hover_end = (float(end_pt[0]), float(end_pt[1]), float(end_pt[2] + 0.06))
-    lead_in = _resample_tcp_path(
-        cur,
-        [hover_start, (float(start_pt[0]), float(start_pt[1]), float(start_pt[2]))],
-        speed_m_s=0.07,
-        min_steps_per_seg=14,
-        fast_mock=is_fast_mock,
-    )
-    lift_out = _resample_tcp_path(
-        end_pt,
-        [hover_end],
-        speed_m_s=0.07,
-        min_steps_per_seg=12,
-        fast_mock=is_fast_mock,
-    )
-    path = lead_in + wipe_pts + lift_out
-
-    dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
-    res = _stream_osc_path(
-        ctx,
-        path,
-        stiffness_xyz=(200.0, 200.0, 42.0),
-        force_ff_xyz=(0.0, 0.0, -normal_force_n),
-        holder="force_wipe",
-        settle_s=0.25,
-        dry_run=dry_run,
-        label="桌面恒力擦拭",
-    )
-    return PluginResult(
-        ok=bool(res.get("ok", False)),
-        summary=(
-            f"GMO-OSC 桌面恒力擦拭{'影子预演完成' if dry_run else '执行完成'} "
-            f"(法向力={normal_force_n:.1f}N, 往复={cycles}圈, 峰值外力={res.get('peak_ext_torque_nm', 0):.2f}Nm)"
-        ),
-        data={
-            "center_m": [round(float(v), 4) for v in center.tolist()],
-            "half_extent_x_m": ax,
-            "half_extent_y_m": ay,
-            "normal_force_n": normal_force_n,
-            "cycles": cycles,
-            "cycles_completed": cycles if res.get("ok") else 0,
-            **res,
-        },
-        shadow_trajectory=res.get("shadow_q", []),
-        shadow_tcp_path=[[p[0], p[1], p[2]] for p in path],
-    )
+    from .contact import run
+    return run(ctx,"wipe",params)
 
 
 def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
@@ -520,6 +258,17 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
     CRITICAL SAFETY: On timeout without human confirmation or pull trigger, NEVER drop the object!
     """
     st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
+    mode = params.get("handover_mode", "fixed")
+    if mode not in ("fixed","palm"):
+        return PluginResult(ok=False, error="handover_mode", summary="请选择手掌或固定交接点")
+    target = str(params.get("target") or "")
+    if target and ctx.execution_mode != ExecutionMode.REAL_DRY_RUN:
+        held = getattr(ctx.belief, "held_geometry", None)
+        if not (held and target == f"#{held[0].obj_id}") and target.lower() not in str(ctx.belief.held_object or "").lower():
+            return PluginResult(ok=False,error="held_mismatch",summary="当前夹持物与指定目标不符，停止递送")
+    if mode == "palm":
+        from .palm_handover import deliver
+        return deliver(ctx,params)
     cur = np.asarray(st.tcp_pos_m, dtype=np.float64)
     ho_cfg = ctx.skill_config_store.snapshot().get("handover_pose", {}) if getattr(ctx, "skill_config_store", None) else {}
     target_pos = np.asarray(params.get("handover_pos_m", ho_cfg.get("pos_m", [0.32, 0.0, 0.28])), dtype=np.float64)
@@ -598,6 +347,13 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
             data={"released": False, "holding_safe": True, **move_res},
         )
 
+    guarded_session = None
+    if hasattr(ctx.bridge,"get_tactile_guard_status"):
+        guard=ctx.bridge.get_tactile_guard_status()
+        guarded_session=guard.get("session_id")
+        if guarded_session and ((not guard.get("settled") and guard.get("phase")!="HANDOVER_WAIT") or not ctx.bridge.set_tactile_config(
+                session_id=guarded_session,handover=True).get("ok")):
+            return PluginResult(ok=False,error="unstable_grasp",summary="递物前未确认稳定夹持")
     # Step 2: WAIT_HUMAN_PULL compliant hold (NEVER drop on timeout!)
     lease = ctx.bridge.acquire_motion_lease("force_handover_wait", ControlMode.GMO_OSC)
     hold_pos = (float(target_pos[0]), float(target_pos[1]), float(target_pos[2]))
@@ -627,13 +383,14 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
     tac_base = float(tac0.total_force_adc) if (tac0 is not None and getattr(tac0, "sensor_ok", False)) else 0.0
     ctx.log_fn(
         "info",
-        f"[人机递物] 已就位等待接取（轻拉 ≥{pull_torque_nm:.1f}Nm / 触觉突变 / 点击「已接住·松爪」，超时 {wait_timeout_s:.0f}s 保持夹持）",
+        f"[人机递物] 已就位等待接取（轻拉 ≥{pull_torque_nm:.1f}Nm / 触觉卸荷并伴随拉力 / 点击「已接住·松爪」，超时 {wait_timeout_s:.0f}s 保持夹持）",
     )
     triggered = False
     trigger_source = "timeout_hold"
     peak_delta_nm = 0.0
     gmo_hits = 0
     tac_hits = 0
+    last_tac_seq = -1
     dt_wait = 0.01 if is_fast_mock else 0.03
     eff_timeout = wait_timeout_s
     deadline = time.monotonic() + eff_timeout
@@ -655,6 +412,10 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
                     error="safety_latched",
                     data={"released": False, "holding_safe": True},
                 )
+            if guarded_session:
+                current=ctx.bridge.get_tactile_guard_status()
+                if current.get("session_id")!=guarded_session or current.get("phase")!="HANDOVER_WAIT":
+                    return PluginResult(ok=False,summary="递物触觉状态异常，未执行释放",error="handover_guard_fault")
             if rel_evt is not None and rel_evt.is_set():
                 triggered = True
                 trigger_source = "manual_confirm"
@@ -675,16 +436,19 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
                 tau0 = 0.6 * tau0 + 0.4 * tau_cur
             else:
                 gmo_hits = gmo_hits + 1 if delta_nm >= pull_torque_nm else 0
-            if gmo_hits >= 4:
+            if gmo_hits >= 4 and not guarded_session:
                 triggered = True
                 trigger_source = "gmo_human_pull"
                 break
 
             tac_now = ctx.bridge.read_tactile()
-            if tac_now is not None and getattr(tac_now, "sensor_ok", False) and tac_base >= 120.0:
-                df_tac = abs(float(tac_now.total_force_adc) - tac_base)
+            if (tac_now is not None and tac_now.sensor_ok and tac_base>=120
+                    and tac_now.seq>last_tac_seq and 0<=time.monotonic_ns()-tac_now.monotonic_ns<150_000_000
+                    and (not guarded_session or tac_now.v13_verified)):
+                last_tac_seq=tac_now.seq
+                df_tac = tac_base - float(tac_now.total_force_adc)
                 tac_hits = tac_hits + 1 if df_tac >= max(80.0, 0.35 * tac_base) else 0
-                if tac_hits >= 3:
+                if tac_hits >= 3 and gmo_hits >= 2 and tac_now.total_force_adc>=40:
                     triggered = True
                     trigger_source = "tactile_unload"
                     break
@@ -727,13 +491,16 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
 
     # Step 3: MUST release L0 gripper force-hold BEFORE opening jaws, then gentle open + retreat
     if hasattr(ctx.bridge, "gripper_force_release"):
-        try:
-            ctx.bridge.gripper_force_release()
-        except Exception:
-            pass
+        rel_hold = ctx.bridge.gripper_force_release()
+        if isinstance(rel_hold, dict) and rel_hold.get("ok") is False:
+            return PluginResult(
+                ok=False,
+                error="force_release_failed",
+                summary=f"解除 L0 夹爪力控保持失败，停止释放以防异常：{rel_hold.get('error') or rel_hold.get('summary') or 'unknown'}",
+            )
     ee = ctx.profile.primary_robot().end_effector
     st_rel = ctx.bridge.read_joint_state() or st0
-    ctx.bridge.stream_joint_trajectory(
+    release_result=ctx.bridge.stream_joint_trajectory(
         [list(st_rel.q_act_rad)] * 4,
         gripper_deg=ee.open_deg,
         holder="force_handover_release",
@@ -742,7 +509,11 @@ def force_compliant_handover(ctx: PluginExecutionContext, params: dict[str, Any]
         dt_s=0.015,
         dry_run=False,
         cancel_event=ctx.cancel_event,
+        check_gripper_arrival=True,
+        require_arrival=not is_fast_mock,
     )
+    if not release_result.get("ok"):
+        return PluginResult(ok=False,error="unconfirmed_release",summary="未确认松爪，停止撤离")
     ctx.belief.set_held_object(None)
     if not is_fast_mock and release_clear_s > 0.0:
         time.sleep(release_clear_s)
@@ -791,12 +562,13 @@ def force_cbf_filter_toggle(ctx: PluginExecutionContext, params: dict[str, Any])
     margin_m = float(np.clip(params.get("margin_m", 0.04), 0.015, 0.15))
     alpha = float(np.clip(params.get("alpha", 4.0), 0.5, 12.0))
     try:
-        ctx.bridge.set_cbf_config(enabled=enabled, safety_margin_m=margin_m, alpha_gain=alpha)
+        if ctx.execution_mode != ExecutionMode.REAL_DRY_RUN:
+            ctx.bridge.set_cbf_config(enabled=enabled, safety_margin_m=margin_m, alpha_gain=alpha)
     except Exception as exc:
         return PluginResult(ok=False, summary=f"CBF-QP config RPC failed: {exc}", error=str(exc))
     return PluginResult(
         ok=True,
-        summary=f"CBF-QP obstacle filter {'ENABLED' if enabled else 'DISABLED'} (margin={margin_m:.3f}m, alpha={alpha:.1f})",
+        summary="预演完成，实时避障配置未改变" if ctx.execution_mode==ExecutionMode.REAL_DRY_RUN else f"CBF-QP obstacle filter {'ENABLED' if enabled else 'DISABLED'} (margin={margin_m:.3f}m, alpha={alpha:.1f})",
         data={"cbf_enabled": enabled, "margin_m": margin_m, "alpha": alpha},
     )
 
@@ -896,7 +668,7 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                 version="0.2.0",
                 domain="control",
                 archetype=PluginArchetype.CONTROL_MODE,
-                description="Operational-space single/multi-waypoint patrol with GMO collision detection and compliant retract reflex.",
+                description="Operational-space single/multi-waypoint patrol with GMO collision detection and stop on contact.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
                 inputs=["goal_pos_m", "waypoints_m", "use_saved_waypoints", "collision_torque_nm", "speed_m_s"],
                 outputs=["contact_detected", "retracted", "rebound_events", "peak_ext_torque_nm", "waypoints_visited"],
@@ -911,7 +683,7 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                 version="0.2.0",
                 domain="control",
                 archetype=PluginArchetype.CONTROL_MODE,
-                description="Hybrid OSC sinusoidal raster surface wiping with smooth lead-in, regulated normal contact force, and lift-off.",
+                description="Hybrid OSC feedback-controlled raster surface wiping with smooth lead-in, regulated normal contact force, and lift-off.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
                 inputs=["center_m", "half_extent_x_m", "half_extent_y_m", "normal_force_n", "cycles"],
                 outputs=["cycles_completed", "peak_ext_torque_nm", "duration_s", "steps"],
@@ -928,7 +700,7 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                 archetype=PluginArchetype.CONTROL_MODE,
                 description="Collision-protected handover to human: waits for GMO pull / tactile unload / manual confirm before releasing (never drops on timeout).",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
-                inputs=["handover_pos_m", "pull_torque_nm", "collision_torque_nm", "wait_timeout_s", "retreat_after", "require_held"],
+                inputs=["handover_mode", "target", "handover_pos_m", "pull_torque_nm", "collision_torque_nm", "wait_timeout_s", "retreat_after", "require_held"],
                 outputs=["released", "timed_out", "holding_safe", "trigger_source", "peak_pull_delta_nm"],
                 risk_tier=RiskTier.L2_REAL_MOTION,
                 requires_lease=True,

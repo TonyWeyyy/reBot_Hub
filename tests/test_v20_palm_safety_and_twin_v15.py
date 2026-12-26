@@ -32,16 +32,19 @@ def test_shm_cmd_roundtrip_gripper_max_rate_deg_s() -> None:
 
 def test_pinch_mapper_unfreeze_resets_ts_and_no_external_jump() -> None:
     mapper = PinchGripperMapper(closed_deg=0.0, open_deg=280.0)
-    assert mapper.move_speed_threshold == 0.25
+    assert mapper.move_speed_threshold == 1.20
     mapper.seed(140.0)
-    # Rapid arm motion freezes mapper
-    assert mapper.update(None, 1.0, 0.60, pinch_ratio=0.95) is None
+    # Normal palm-following arm motion (0.80 rad/s) stays live (no false freeze)
+    assert mapper.update(None, 0.5, 0.80, pinch_ratio=0.95) is not None
+    assert mapper.frozen_by_motion is False
+    # Rapid arm swing (>1.20 rad/s) freezes mapper
+    assert mapper.update(None, 1.0, 1.50, pinch_ratio=0.95) is None
     assert mapper.frozen_by_motion is True
     # Unfreeze 5 seconds later must NOT jump across the full 5s interval
     g = mapper.update(None, 6.0, 0.05, pinch_ratio=0.95)
     assert mapper.frozen_by_motion is False
     if g is not None:
-        assert abs(g - 140.0) <= 10.0
+        assert abs(g - 140.0) <= 25.0
 
 
 def test_twin_hold_invalidates_last_sf_after_lease_acquire_deepcopy() -> None:

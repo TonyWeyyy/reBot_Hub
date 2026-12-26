@@ -73,15 +73,24 @@ class MultiStreamVideoRenderer:
         self._lock = threading.RLock()
         self._render_lock = threading.Lock()
         self._jpegs: dict[str, bytes] = {}
+        self._tracking_encode_lock = threading.Lock()
+        self._tracking_cache = None
+        self._tracking_times = deque(maxlen=31)
+        self._tracking_stats = (0., {})
         self._palm_encode_lock = threading.Lock()
         self._palm_jpeg_key = None
         self._cam_jpegs: dict[str, bytes] = {}
+        # One overlay + JPEG encode per (camera, overlay, exposure), shared by every client.
+        self._frame_encode_lock = threading.Lock()
+        self._frame_cache: dict[tuple[str, bool], tuple[tuple[Any, ...], bytes]] = {}
         self._force_history: deque[float] = deque(maxlen=90)
         self._pc_yaw_deg: float = -35.0
         self._pc_pitch_deg: float = 28.0
         self._live_anygrasp: bool = True
         self._eskf_overlay_getter: Callable[[str], dict[str, Any] | None] | None = None
         self._pc_renderer = PointCloudGraspRenderer(width=800, height=450)
+        self._stream_access: dict[str, float] = {}
+        self._stream_render_ts: dict[str, float] = {}
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -105,6 +114,7 @@ class MultiStreamVideoRenderer:
                 self._pc_pitch_deg = float(np.clip(self._pc_pitch_deg + float(pitch_delta_deg), 5.0, 88.0))
             if live_anygrasp is not None:
                 self._live_anygrasp = bool(live_anygrasp)
+            self._stream_access["pointcloud"] = time.monotonic()
             return self.pointcloud_meta()
 
     def pointcloud_meta(self) -> dict[str, Any]:
@@ -131,13 +141,85 @@ class MultiStreamVideoRenderer:
             self._thread = None
         self._pc_renderer.close()
 
+    def tracking_stats(self, cam_id: str):
+        last, stats = self._tracking_stats
+        if time.monotonic() - last > 0.5 or stats.get("camera") != cam_id:
+            return {"jpeg_fps": 0.0, "encode_ms": None, "jpeg_latency_ms": None}
+        return {k: v for k, v in stats.items() if k != "camera"}
+
+    def tracking_jpeg(self, cam_id: str):
+        """One encode per source exposure across monitor, snapshots and skill cards."""
+        if self._eskf_overlay_getter is None or self.is_palm_overlay_active(cam_id):
+            return None
+        with self._tracking_encode_lock:
+            ov = self._eskf_overlay_getter(cam_id)
+            if ov is None or ov.get("rendered_bgr") is None:
+                return None
+            key = (cam_id, ov["seq"], ov["ts_mono"])
+            if self._tracking_cache is None or self._tracking_cache[0] != key:
+                start = time.monotonic()
+                jpg = self._encode_jpeg(ov["rendered_bgr"], quality=86)
+                end = time.monotonic()
+                if not jpg:
+                    return None
+                stamps = self._tracking_times
+                if (
+                    not self._tracking_cache
+                    or self._tracking_cache[0][0] != cam_id
+                    or (stamps and end - stamps[-1] > 0.5)
+                    or ov["seq"] is None
+                ):
+                    stamps.clear()
+                if ov["seq"] is not None:
+                    stamps.append(end)
+                rate = (
+                    (len(stamps) - 1) / (end - stamps[0])
+                    if len(stamps) > 1 and end - stamps[0] >= 0.5
+                    else 0.0
+                )
+                self._tracking_stats = (
+                    end,
+                    dict(
+                        camera=cam_id,
+                        jpeg_fps=round(rate, 1),
+                        encode_ms=round((end - start) * 1000, 1),
+                        jpeg_latency_ms=round(max(0.0, end - ov["ts_mono"]) * 1000, 1) if stamps else None,
+                    ),
+                )
+                self._tracking_cache = (key, jpg)
+            return self._tracking_cache
+
     def get_jpeg(self, name: str) -> bytes | None:
+        now_m = time.monotonic()
+        self._stream_access[name] = now_m
+        if name == "rgb":
+            shared = self.tracking_jpeg("wrist_rgbd")
+            if shared:
+                return shared[1]
         with self._lock:
             data = self._jpegs.get(name)
-        if data is None:
-            self.render_once()
-            with self._lock:
-                data = self._jpegs.get(name)
+            age = now_m - self._stream_render_ts.get(name, 0.0)
+        if data is None or (name in ("depth", "pointcloud") and age > 0.25):
+            if name == "pointcloud":
+                with self._render_lock:
+                    pc_bgr = self._render_pointcloud_and_grasps()
+                    jpg = self._encode_jpeg(pc_bgr)
+                    with self._lock:
+                        self._jpegs["pointcloud"] = jpg
+                        self._stream_render_ts["pointcloud"] = time.monotonic()
+                        data = jpg
+            elif name == "depth":
+                with self._render_lock:
+                    _, depth_bgr = self._render_rgb_and_depth()
+                    jpg = self._encode_jpeg(depth_bgr)
+                    with self._lock:
+                        self._jpegs["depth"] = jpg
+                        self._stream_render_ts["depth"] = time.monotonic()
+                        data = jpg
+            else:
+                self.render_once()
+                with self._lock:
+                    data = self._jpegs.get(name)
         return data
 
     def _encode_jpeg(self, bgr: np.ndarray, quality: int = 92) -> bytes:
@@ -163,6 +245,9 @@ class MultiStreamVideoRenderer:
     @staticmethod
     def _draw_eskf_6d_overlay(bgr: np.ndarray, ov: dict[str, Any]) -> np.ndarray:
         """Render 6D ESKF tracking overlay matching original 04_dynamic_6d_cbf_grasping hud.py."""
+        if "rendered_bgr" in ov:
+            # Render against the precise frame used for detection, never a newer frame.
+            return ov["rendered_bgr"].copy()
         out = bgr.copy()
         h, w = out.shape[:2]
         _EDGES = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
@@ -322,6 +407,7 @@ class MultiStreamVideoRenderer:
                     meta,
                     marker_size_m=marker_size_m,
                     dict_name=aruco_dict,
+                    intrinsics=cfg.get("intrinsics"),
                 )
             except Exception:
                 det = None
@@ -478,30 +564,77 @@ class MultiStreamVideoRenderer:
             return key, self._palm_jpeg
 
     def get_camera_jpeg(self, cam_id: str, *, force_handeye_overlay: bool = False) -> bytes:
+        if not force_handeye_overlay:
+            shared = self.tracking_jpeg(cam_id)
+            if shared:
+                return shared[1]
+        return self.camera_frame_jpeg(cam_id, force_handeye_overlay=force_handeye_overlay)[1]
+
+    def camera_frame_jpeg(
+        self, cam_id: str, *, force_handeye_overlay: bool = False
+    ) -> tuple[tuple[Any, ...], bytes]:
+        """Return ``(key, jpeg)`` for the newest exposure, encoding it at most once.
+
+        ``key`` carries the source sequence and timestamp so streams forward each
+        exposure once and never resend or reorder a stale frame. Offline banners
+        use a coarse time bucket so clients refresh them at about 2 Hz.
+        """
+        force = bool(force_handeye_overlay)
+        slot = (cam_id, force)
         max_age = None if self.bridge.mock_sensors else 2.0
-        frm = self.bridge.read_camera(cam_id, max_age_s=max_age)
+        meta_fn = getattr(self.bridge, "read_camera_meta", None)
+        meta = None
+        if callable(meta_fn):
+            try:
+                meta = meta_fn(cam_id, max_age_s=max_age)
+            except Exception:
+                meta = None
+        if meta is not None:
+            key = (cam_id, force, int(meta.seq), int(meta.monotonic_ns))
+            with self._lock:
+                cached = self._frame_cache.get(slot)
+            if cached is not None and cached[0] == key:
+                return cached
+        with self._frame_encode_lock:
+            # Another client may have encoded this exposure while we waited.
+            with self._lock:
+                cached = self._frame_cache.get(slot)
+            if meta is not None and cached is not None and cached[0] == key:
+                return cached
+            frm = self.bridge.read_camera(cam_id, max_age_s=max_age)
+            if frm is not None and frm[2] is None:
+                # Legacy RGB-only sources have no exposure ID, so never reuse a frame.
+                return (cam_id, force, 0, time.monotonic_ns()), self._render_camera_jpeg(cam_id, frm, force)
+            if frm is not None:
+                key = (cam_id, force, int(frm[2].seq), int(frm[2].monotonic_ns))
+            else:
+                key = (cam_id, force, None, int(time.monotonic() * 2))
+            if cached is not None and cached[0] == key:
+                return cached
+            jpg = self._render_camera_jpeg(cam_id, frm, force)
+            entry = (key, jpg)
+            with self._lock:
+                self._frame_cache[slot] = entry
+            return entry
+
+    def _render_camera_jpeg(self, cam_id: str, frm: Any, force_handeye_overlay: bool) -> bytes:
         if frm is not None:
             rgb, depth_m, meta = frm
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             ov = self._palm_overlay_getter(cam_id) if self._palm_overlay_getter is not None else None
-            eskf_ov = None
             if ov is not None:
                 bgr = self._draw_palm_mediapipe_overlay(bgr, ov)
             else:
-                eskf_ov = self._eskf_overlay_getter(cam_id) if self._eskf_overlay_getter is not None else None
-                if eskf_ov is not None:
-                    bgr = self._draw_eskf_6d_overlay(bgr, eskf_ov)
-                else:
-                    bgr = self._apply_handeye_overlay(cam_id, rgb, depth_m, meta, bgr, force_overlay=force_handeye_overlay)
+                bgr = self._apply_handeye_overlay(
+                    cam_id, rgb, depth_m, meta, bgr, force_overlay=force_handeye_overlay
+                )
         else:
-            eskf_ov = None
             bgr = self._render_offline_banner(
                 f"CAMERA OFFLINE: {cam_id}",
                 "No live frames in SHM — check USB cable or camera assignment",
             )
         active_overlay = (
             self.is_palm_overlay_active(cam_id)
-            or bool(eskf_ov)
             or force_handeye_overlay
             or self.is_handeye_overlay_active(cam_id)
         )
@@ -522,11 +655,7 @@ class MultiStreamVideoRenderer:
             if ov is not None:
                 bgr = self._draw_palm_mediapipe_overlay(bgr, ov)
             else:
-                eskf_ov = self._eskf_overlay_getter("wrist_rgbd") if self._eskf_overlay_getter is not None else None
-                if eskf_ov is not None:
-                    bgr = self._draw_eskf_6d_overlay(bgr, eskf_ov)
-                else:
-                    bgr = self._apply_handeye_overlay("wrist_rgbd", rgb, depth_m, meta, bgr, force_overlay=False)
+                bgr = self._apply_handeye_overlay("wrist_rgbd", rgb, depth_m, meta, bgr, force_overlay=False)
         else:
             bgr = self._render_offline_banner(
                 "CAMERA OFFLINE / NO SIGNAL",
@@ -729,14 +858,31 @@ class MultiStreamVideoRenderer:
                     if pc_bgr is not None:
                         self._jpegs["pointcloud"] = self._encode_jpeg(pc_bgr)
                 return
-            rgb_bgr, depth_bgr = self._render_rgb_and_depth()
-            tac_bgr = self._render_tactile()
-            pc_bgr = self._render_pointcloud_and_grasps()
+            now_m = time.monotonic()
+            tracking = self._eskf_overlay_getter and self._eskf_overlay_getter("wrist_rgbd") is not None
             with self._lock:
-                self._jpegs["rgb"] = self._encode_jpeg(rgb_bgr, quality=rgb_q)
-                self._jpegs["depth"] = self._encode_jpeg(depth_bgr)
+                need_depth = "depth" not in self._jpegs or (now_m - self._stream_access.get("depth", 0.0)) <= 3.0
+                need_pc = "pointcloud" not in self._jpegs or (now_m - self._stream_access.get("pointcloud", 0.0)) <= 3.0
+            depth_bgr = self._render_rgb_and_depth()[1] if need_depth else None
+            tac_bgr = self._render_tactile()
+            pc_bgr = self._render_pointcloud_and_grasps() if need_pc else None
+            # RGB reuses the per-exposure encode served to live streams.
+            rgb_jpg = None if tracking else self.camera_frame_jpeg("wrist_rgbd")[1]
+            done_m = time.monotonic()
+            with self._lock:
+                if tracking:
+                    self._jpegs.pop("rgb", None)
+                else:
+                    self._jpegs["rgb"] = rgb_jpg
+                    self._stream_render_ts["rgb"] = done_m
+                if depth_bgr is not None:
+                    self._jpegs["depth"] = self._encode_jpeg(depth_bgr)
+                    self._stream_render_ts["depth"] = done_m
                 self._jpegs["tactile"] = self._encode_jpeg(tac_bgr)
-                self._jpegs["pointcloud"] = self._encode_jpeg(pc_bgr)
+                self._stream_render_ts["tactile"] = done_m
+                if pc_bgr is not None:
+                    self._jpegs["pointcloud"] = self._encode_jpeg(pc_bgr)
+                    self._stream_render_ts["pointcloud"] = done_m
 
     def _loop(self) -> None:
         while not self._stop_evt.is_set():

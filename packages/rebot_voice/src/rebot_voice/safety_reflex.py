@@ -10,6 +10,7 @@ import re
 import time
 from dataclasses import dataclass
 
+from rebot_contracts.intent import emergency, non_action, RESET, normalized
 from .models import VoiceSafetyAction
 
 # Standard binary command IDs for offline USB-serial voice modules (SU-03T / LD3320 / ASRPRO)
@@ -33,24 +34,6 @@ class SafetyMatch:
 class SafetyKeywordInterceptor:
     """Zero-allocation regex/substring matcher guaranteed well under 50 ms budget."""
 
-    # Ordered highest-severity first (E-Stop ALWAYS wins over any other token)
-    _ESTOP_PATTERNS = (
-        "急停",
-        "紧急停止",
-        "立刻停",
-        "马上停",
-        "停下",
-        "停止运动",
-        "别动",
-        "救命",
-        "e-stop",
-        "estop",
-        "emergency stop",
-        "halt",
-        "freeze",
-    )
-    _ESTOP_EXACT = {"停", "停!", "停。", "stop", "stop!"}
-
     _SAFE_HOME_PATTERNS = (
         "安全归位",
         "回零",
@@ -67,29 +50,13 @@ class SafetyKeywordInterceptor:
     _RESUME_SHORT = ("继续",)
     _DISABLE_PATTERNS = ("失能电机", "关闭电机", "disable motors")
 
-    _NON_ESTOP_BLOCKERS = (
-        "不要",
-        "不用",
-        "先别",
-        "别",
-        "怎么",
-        "如何",
-        "什么",
-        "为什么",
-        "能不能",
-        "可以吗",
-        "吗",
-        "?",
-        "？",
-        "don't",
-        "do not",
-        "how to",
-        "what is",
-    )
-
     def match(self, text: str = "", hardware_cmd_id: int | None = None) -> SafetyMatch | None:
         t0 = time.perf_counter()
 
+        if hardware_cmd_id == 1 or emergency(text):
+            return SafetyMatch(VoiceSafetyAction.ESTOP, "emergency", (time.perf_counter()-t0)*1000, text.strip() or "急停")
+        if non_action(text) or normalized(text) in RESET:
+            return None
         if hardware_cmd_id is not None and hardware_cmd_id in HARDWARE_CMD_MAP:
             action, label = HARDWARE_CMD_MAP[hardware_cmd_id]
             return SafetyMatch(
@@ -102,87 +69,13 @@ class SafetyKeywordInterceptor:
         raw = text.strip()
         if not raw:
             return None
-        cleaned = re.sub(r"[\s,，。！!？?、]+", " ", raw.lower()).strip()
-        compact = cleaned.replace(" ", "")
-
-        if cleaned in self._ESTOP_EXACT or compact in self._ESTOP_EXACT:
-            return SafetyMatch(
-                action=VoiceSafetyAction.ESTOP,
-                matched_rule="exact_stop",
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                normalized_text=raw,
-            )
-        for pat in self._ESTOP_PATTERNS:
-            if pat in cleaned or pat in compact:
-                return SafetyMatch(
-                    action=VoiceSafetyAction.ESTOP,
-                    matched_rule=f"estop:{pat}",
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    normalized_text=raw,
-                )
-
-        # After fail-safe E-Stop checks, never trigger non-E-Stop actions on negations or questions
-        raw_low = raw.lower()
-        if any(tok in raw_low for tok in self._NON_ESTOP_BLOCKERS):
-            return None
-
-        # Short ambiguous commands only match standalone/brief phrases (never inside "把红方块归位到托盘")
-        is_short = len(compact) <= 6
-        for pat in self._SAFE_HOME_PATTERNS:
-            if pat in cleaned or pat in compact:
-                return SafetyMatch(
-                    action=VoiceSafetyAction.SAFE_HOME,
-                    matched_rule=f"safe_home:{pat}",
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    normalized_text=raw,
-                )
-        if is_short and any(pat in compact for pat in self._SAFE_HOME_SHORT):
-            return SafetyMatch(
-                action=VoiceSafetyAction.SAFE_HOME,
-                matched_rule="safe_home:short",
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                normalized_text=raw,
-            )
-
-        for pat in self._PAUSE_PATTERNS:
-            if pat in cleaned or pat in compact:
-                return SafetyMatch(
-                    action=VoiceSafetyAction.PAUSE,
-                    matched_rule=f"pause:{pat}",
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    normalized_text=raw,
-                )
-        if is_short and any(pat in compact for pat in self._PAUSE_SHORT):
-            return SafetyMatch(
-                action=VoiceSafetyAction.PAUSE,
-                matched_rule="pause:short",
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                normalized_text=raw,
-            )
-
-        for pat in self._RESUME_PATTERNS:
-            if pat in cleaned or pat in compact:
-                return SafetyMatch(
-                    action=VoiceSafetyAction.RESUME,
-                    matched_rule=f"resume:{pat}",
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    normalized_text=raw,
-                )
-        if is_short and any(pat in compact for pat in self._RESUME_SHORT):
-            return SafetyMatch(
-                action=VoiceSafetyAction.RESUME,
-                matched_rule="resume:short",
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                normalized_text=raw,
-            )
-
-        for pat in self._DISABLE_PATTERNS:
-            if pat in cleaned or pat in compact:
-                return SafetyMatch(
-                    action=VoiceSafetyAction.DISABLE,
-                    matched_rule=f"disable:{pat}",
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    normalized_text=raw,
-                )
-
+        phrase = re.sub(r"^(?:请|帮我|请帮我|现在|马上|立即|please )+", "", normalized(raw))
+        for action, phrases in (
+            (VoiceSafetyAction.SAFE_HOME, self._SAFE_HOME_PATTERNS + self._SAFE_HOME_SHORT + ("安全回零", "机械臂回零")),
+            (VoiceSafetyAction.PAUSE, self._PAUSE_PATTERNS + self._PAUSE_SHORT + ("暂停一下", "暂停任务")),
+            (VoiceSafetyAction.RESUME, self._RESUME_PATTERNS + self._RESUME_SHORT + ("继续任务", "恢复任务")),
+            (VoiceSafetyAction.DISABLE, self._DISABLE_PATTERNS),
+        ):
+            if phrase in phrases:
+                return SafetyMatch(action, f"{action.value}:{phrase}", (time.perf_counter()-t0)*1000, raw)
         return None

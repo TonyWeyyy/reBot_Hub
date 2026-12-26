@@ -7,35 +7,7 @@ global_safety:
   tactile_guard: true
   max_speed_rad_s: 0.35
 nodes:
-  - id: "ready_start"
-    kind: "action"
-    plugin: "teleop.move_ready"
-    params:
-      use_vision_obs_pose: true
-    next: "cbf_enable"
-  - id: "cbf_enable"
-    kind: "action"
-    plugin: "force.cbf_filter_toggle"
-    params:
-      enabled: true
-      margin_m: 0.045
-    next: "patrol_sweep"
-  - id: "patrol_sweep"
+  - id: "collision_reflex_move"
     kind: "action"
     plugin: "force.collision_reflex_move"
-    params:
-      use_saved_waypoints: true
-      collision_torque_nm: 2.8
-      speed_m_s: 0.08
-    next: "detect_scene"
-  - id: "detect_scene"
-    kind: "action"
-    plugin: "perception.detect_scene"
-    params:
-      cam_id: "wrist_rgbd"
-    next: "ready_end"
-  - id: "ready_end"
-    kind: "action"
-    plugin: "teleop.move_ready"
-    params:
-      use_vision_obs_pose: true
+    params: {}

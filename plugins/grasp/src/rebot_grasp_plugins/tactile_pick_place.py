@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -23,6 +24,9 @@ from rebot_core import (
     PluginRegistry,
     PluginResult,
     resolve_motion_speed_profile,
+    tactile_close_and_hold,
+    tactile_release_and_open,
+    tactile_verify_hold,
 )
 
 from .force_policy import ForcePolicyMapper, GraspMemoryEntry, GraspMemoryStore
@@ -53,40 +57,20 @@ def _open_gripper_and_settle(
     *,
     is_mock_backend: bool,
     timeout_s: float = 1.2,
+    verify_mock: bool = False,
 ) -> None:
     try:
-        ctx.bridge.gripper_force_release()
-    except Exception:
-        pass
-    try:
-        ctx.bridge.set_tactile_config(enabled=False)
-    except Exception:
-        pass
-    opened = ctx.bridge.stream_joint_trajectory(
-        [q_hold] * 4,
-        gripper_deg=float(open_deg),
-        holder="grasp_pick_open",
-        mode=ControlMode.TRAJ_TRACK,
-        max_speed_rad_s=0.30,
-        cbf_enabled=False,
-        dt_s=0.015,
-        dry_run=False,
-        cancel_event=ctx.cancel_event,
-        wait_for_arrival=(not is_mock_backend),
-        require_arrival=ctx.bridge.backend_name == "real",
-        check_gripper_arrival=True,
-    )
-    if not opened.get("ok"):
-        raise RuntimeError(f"夹爪打开失败 {opened.get('error')}")
-    if getattr(ctx.bridge, "rt_daemon", None) is not None:
-        deadline = time.monotonic() + float(timeout_s)
-        while time.monotonic() < deadline:
-            if ctx.cancel_event.is_set():
-                break
-            js = ctx.bridge.read_joint_state()
-            if js is not None and abs(float(js.gripper_deg) - float(open_deg)) <= 12.0:
-                break
-            time.sleep(0.02)
+        tactile_release_and_open(
+            ctx,
+            q_hold,
+            open_deg,
+            is_mock_backend=is_mock_backend,
+            timeout_s=timeout_s,
+            verify_mock=verify_mock,
+        )
+        return
+    except RuntimeError:
+        raise
 
 
 def _v13_tactile_ready(frame) -> bool:
@@ -120,12 +104,10 @@ def _diagnose_tactile_frame(frame: Any, tier: str) -> dict[str, Any]:
     total_adc = round(float(getattr(frame, "total_force_adc", 0.0) or 0.0), 1)
     peak_adc = round(float(getattr(frame, "peak_cell_adc", 0.0) or 0.0), 1)
     slip = bool(getattr(frame, "slip_detected", False))
-    if not sensor_ok:
-        code, cn = "tactile_offline", "SEN0705 触觉传感器离线或单指丢帧"
-    elif not verified:
-        code, cn = "tactile_unverified", "尚未完成 V13.1 空载归零与双指核验"
-    elif age_ms is None or age_ms < 0 or age_ms > 200.0:
-        code, cn = "tactile_stale", f"SEN0705 触觉数据过期（age={age_ms}ms > 200ms）"
+    from rebot_contracts import v13
+    reason = v13.frame_error(frame)
+    if reason:
+        code, cn = reason, v13.FAULT_LABELS.get(reason,reason)
     elif slip:
         code, cn = "tactile_slip", "检测到接触滑移或压力中心突变"
     else:
@@ -145,6 +127,21 @@ def _diagnose_tactile_frame(frame: Any, tier: str) -> dict[str, Any]:
     }
 
 
+def _memory_fields(status, mode, size):
+    probe = status.get("probe", {})
+    payload = status.get("payload", {})
+    return dict(
+        measured_stiffness_adc_per_mm=probe.get("stiffness_adc_per_mm"),
+        firmness_score=probe.get("firmness"),
+        buckling_detected=probe.get("buckling_detected", False),
+        measured_weight_n=payload.get("estimated_weight_n") if payload.get("valid") else None,
+        initial_tier=mode,
+        escalations=status.get("recoveries", 0),
+        size_3d_m=size,
+        calibration_version=v13.VERSION,
+    )
+
+
 def execute_tactile_pick(
     ctx: PluginExecutionContext,
     params: dict[str, Any],
@@ -153,10 +150,10 @@ def execute_tactile_pick(
     req_target = str(params.get("target_label") or params.get("target") or "").strip()
     req_grasp_id = str(params.get("grasp_id") or "").strip()
     grasp = ctx.belief.selected_grasp
-    if req_grasp_id and ctx.belief.grasp_candidates:
-        matched_grasp = ctx.belief.select_grasp_by_id(req_grasp_id)
-        if matched_grasp is not None:
-            grasp = matched_grasp
+    if req_grasp_id:
+        grasp = ctx.belief.select_grasp_by_id(req_grasp_id)
+        if grasp is None:
+            return PluginResult(ok=False, summary="指定抓姿已失效，请重新规划", error="stale_grasp")
     tgt_obj = ctx.belief.get_object_by_id_or_label(req_target) if req_target else None
     req_alg = str(params.get("algorithm") or "").strip().lower()
     use_sidecup_req = params.get("use_sidecup")
@@ -166,12 +163,19 @@ def execute_tactile_pick(
         except Exception:
             use_sidecup_req = True
 
+    if grasp is not None and req_target and (
+            tgt_obj is None or (ctx.belief.grasp_target_id is not None
+            and ctx.belief.grasp_target_id != tgt_obj.obj_id)
+            or (ctx.belief.grasp_target_label and ctx.belief.grasp_target_label != tgt_obj.label)):
+        ctx.belief.update_grasps([])
+        ctx.belief.clear_twin_rehearsal()
+        return PluginResult(ok=False, error="stale_grasp", summary="抓姿与当前目标不匹配，请重新预演")
     need_replan = grasp is None
     if not need_replan and req_alg and grasp is not None:
         if grasp.planner_layer != req_alg and not (bool(use_sidecup_req) and grasp.planner_layer == "sidecup"):
             need_replan = True
     if need_replan:
-        plan_res = plan_grasp_candidates(ctx, params)
+        plan_res = plan_grasp_candidates(ctx, {**params, "target": req_target})
         if not plan_res.ok or ctx.belief.selected_grasp is None:
             return plan_res
         grasp = ctx.belief.selected_grasp
@@ -197,10 +201,16 @@ def execute_tactile_pick(
     is_v13_inst = v13.installed(ctx.profile)
     mapper = ForcePolicyMapper(v13=is_v13_inst)
     mem_match = memory_store.find_best_match(target_label) if memory_store else None
-    explicit_tier = params.get("force_tier")
+    prefs = ctx.vision_config_store.snapshot() if getattr(ctx, "vision_config_store", None) else {}
+    explicit_tier = v13.resolve_force(params, prefs) if is_v13_inst else params.get("force_tier")
+    size = list(tgt_obj.size_3d_m) if tgt_obj is not None else None
+    sid = None
+    tg_st = {}
+    gravity = bool(params.get("gravity_feedforward_enabled", prefs.get("gravity_feedforward_enabled", False)))
     fragility = int(params.get("fragility_score", 4 if "cup" in target_label.lower() else 3))
-    # Default to AUTO stiffness probe on V13.1 unless operator/caller explicitly chose L1..L6
-    default_req_tier = "auto" if (is_v13_inst and not explicit_tier and fragility < 5) else str(explicit_tier or grasp.recommended_force_tier)
+    if tgt_obj is not None:
+        fragility = max(fragility, {"L1_ultra_fragile":5,"L2_fragile":4}.get(tgt_obj.fragility_hint,0))
+    default_req_tier = str(explicit_tier or grasp.recommended_force_tier)
     force_plan = mapper.synthesize(
         requested_tier=str(explicit_tier or default_req_tier),
         fragility_score=fragility,
@@ -268,6 +278,18 @@ def execute_tactile_pick(
     if return_to_observe and obs_q is not None and not ik.segment_clear(knots[-1], obs_q):
         return PluginResult(ok=False, summary=f"Unsafe pick return: {ik.last_collision}", error="self_collision")
 
+    tier_cmd = "auto" if force_plan.auto_probe else force_plan.tier.value
+    if params.get("handover_pick") and ctx.bridge.backend_name == "real":
+        # Detect again after approval. Never apply a preview to another instance or path.
+        signature = (target_label, tier_cmd, grasp.planner_layer, transit_speed, approach_speed, retreat_speed)
+        if dry_run:
+            ctx.bridge.handover_preview = (time.monotonic(), signature, np.asarray(full_q))
+        else:
+            preview = getattr(ctx.bridge, "handover_preview", None)
+            if (not preview or time.monotonic()-preview[0]>120 or preview[1]!=signature
+                or preview[2].shape!=np.shape(full_q) or not np.allclose(preview[2],full_q,atol=.035,rtol=0)):
+                return PluginResult(ok=False,error="preview_required",summary="请先预演本次抓取。目标、起点、路径或力控变化后需重新预演。")
+            ctx.bridge.handover_preview = None
     if dry_run:
         ctx.belief.set_shadow_trajectory(full_q, full_tcp)
         return PluginResult(
@@ -296,11 +318,17 @@ def execute_tactile_pick(
     is_real_sensors = not bool(getattr(ctx.bridge, "mock_sensors", True))
     is_mock_backend = str(getattr(ctx.bridge, "backend_name", "mock")) == "mock"
     require_arrival = not is_mock_backend
-    tac_initial = ctx.bridge.read_tactile() or ctx.belief.tactile
+    tac_initial = ctx.bridge.read_tactile()
+    if tac_initial is None and is_mock_backend:
+        tac_initial = ctx.belief.tactile
     tactile_online = bool(tac_initial is not None and getattr(tac_initial, "sensor_ok", True))
     is_v13 = ctx.profile.assembly.end_effector == "tactile_gripper_v13"
     pads_installed = ctx.profile.assembly.tactile_pads == "sen0705_tactile_pads"
     require_pair = ctx.bridge.backend_name == "real" and is_v13
+    if require_pair:
+        guard = ctx.bridge.get_tactile_guard_status()
+        if not guard.get("ok") or guard.get("session_id") or guard.get("v13_held") or ctx.belief.held_object:
+            return PluginResult(ok=False, summary="未确认空载或仍在持物，请检查夹持状态并主动释放", error="object_held")
     if require_pair and (not pads_installed or not tactile_guard or not v13.ready(tac_initial)):
         if not pads_installed:
             msg = "当前装配未安装 SEN0705 触觉垫，无法执行 V13.1 闭环抓取"
@@ -319,7 +347,6 @@ def execute_tactile_pick(
     use_closed_loop_tactile = bool(tactile_guard and tactile_online and v13.installed(ctx.profile))
 
     # Configure L0 tactile guard force tier cleanly via keyword args before physical grasp
-    tier_cmd = "auto" if force_plan.auto_probe else force_plan.tier.value
     try:
         guard = ctx.bridge.set_tactile_config(enabled=use_closed_loop_tactile, force_tier=force_plan.tier.value)
         if require_pair and not (guard.get("ok") and guard.get("enabled")):
@@ -328,6 +355,25 @@ def execute_tactile_pick(
         if require_pair:
             return PluginResult(ok=False, summary=f"无法启动触觉保护 {exc}", error="tactile_guard_unavailable")
 
+    prior = None
+    if require_pair and force_plan.auto_probe:
+        enabled = bool(params.get("vlm_prior_enabled", prefs.get("vlm_prior_enabled", True)))
+        pic = None
+        if enabled and "grasp_prior" not in params and hasattr(ctx.bridge, "read_camera"):
+            try:
+                pic = ctx.bridge.read_camera("wrist_rgbd", max_age_s=0.4, include_depth=False)
+            except (OSError, RuntimeError, TypeError):
+                pic = None
+        prior = mapper.build_grasp_prior(
+            target_label,
+            size,
+            explicit=params.get("grasp_prior"),
+            memory=memory_store.find_best_match(target_label, require_success=False)
+            if memory_store
+            else None,
+            enabled=enabled,
+            rgb=pic[0] if pic else None,
+        )
     # Phase 0: release any previous force hold & open gripper cleanly
     _open_gripper_and_settle(ctx, list(st.q_act_rad), float(ee.open_deg), is_mock_backend=is_mock_backend)
 
@@ -335,15 +381,28 @@ def execute_tactile_pick(
     if require_pair and is_real_sensors and hasattr(ctx.bridge, "tare_tactile"):
         try:
             tare_res = ctx.bridge.tare_tactile(preserve_verified=True)
-            if tare_res.get("ok"):
-                t_tare_dl = time.monotonic() + 0.25
-                while time.monotonic() < t_tare_dl:
-                    tf_t = ctx.bridge.read_tactile()
-                    if tf_t is not None and v13.ready(tf_t) and float(tf_t.total_force_adc) < 40.0:
-                        break
-                    time.sleep(0.02)
-        except Exception:
-            pass
+            if not tare_res.get("ok"):
+                return PluginResult(
+                    ok=False, error="tare_failed", summary=f"夹爪归零失败 {tare_res.get('error')}"
+                )
+            tare_ns = time.monotonic_ns()
+            t_tare_dl = time.monotonic() + 0.25
+            while time.monotonic() < t_tare_dl:
+                tf_t = ctx.bridge.read_tactile()
+                if (
+                    v13.ready(tf_t)
+                    and tf_t.monotonic_ns > tare_ns
+                    and tf_t.total_force_adc < 40
+                    and tf_t.peak_cell_adc < 40
+                ):
+                    break
+                time.sleep(0.02)
+            else:
+                return PluginResult(
+                    ok=False, error="tare_unconfirmed", summary="归零后未收到有效的双指空载帧，已停止接近"
+                )
+        except Exception as exc:
+            return PluginResult(ok=False, error="tare_failed", summary=f"夹爪归零失败 {exc}")
 
     # Phase 1a: move from current pose to pregrasp and settle cleanly before inserting
     r1a = ctx.bridge.stream_joint_trajectory(
@@ -425,129 +484,101 @@ def execute_tactile_pick(
     closed_target = float(ee.open_deg)
     using_l0_force = False
 
+    def fail_pick(reason, *, slipped=False, cancel=True):
+        if sid and cancel:
+            ctx.bridge.set_tactile_config(session_id=sid, cancel=True)
+        if memory_store:
+            snapshot = tg_st if not sid or tg_st.get("session_id") == sid else {}
+            memory_store.record(
+                GraspMemoryEntry(
+                    target_name=target_label,
+                    success=False,
+                    slipped=slipped or bool(snapshot.get("object_dropped")),
+                    failure_reason=str(reason),
+                    **_memory_fields(snapshot, tier_cmd, size),
+                )
+            )
+
     if require_pair:
-        # Unified 4-stage V13.1 closed-loop grasp (ported from rebot_tactile/controller.py):
-        # APPROACH -> TOUCH_ALIGN (generous centering, no close-phase slip false abort) -> FORCE_REGULATE -> HOLDING.
-        # L0 TactileGraspGuard executes touch-brake, auto stiffness probe, compliant J7 MIT & anti-crush relief.
-        lease = ctx.bridge.acquire_motion_lease("grasp_pick_close", ControlMode.TRAJ_TRACK)
-        stable, last = 0, -1
-        empty_ticks = 0
-        unready_ticks = 0
-        overload_ticks = 0
-        eccentric_used = False
-        tactile_aborted = False
-        abort_reason = ""
-        last_frame = None
-        touch_adc_cfg = 80.0
-        tg_st: dict[str, Any] = {}
-        try:
-            for close_iter in range(500):
-                frame = ctx.bridge.read_tactile()
-                if frame is not None:
-                    last_frame = frame
-                if force_plan.auto_probe and hasattr(ctx.bridge, "get_tactile_guard_status") and close_iter % 2 == 0:
-                    try:
-                        res = ctx.bridge.get_tactile_guard_status()
-                        if isinstance(res, dict):
-                            tg_st = res
-                    except Exception:
-                        pass
-                status = ctx.bridge.get_safety_status()
-                if ctx.cancel_event.is_set():
-                    tactile_aborted = True
-                    abort_reason = "cancelled"
-                    break
-                if status.estop_latched or status.m6_fault_latched:
-                    tactile_aborted = True
-                    abort_reason = f"safety_latched:{status.estop_source or status.m6_reason}"
-                    break
-                if not v13.ready(frame):
-                    unready_ticks += 1
-                    if unready_ticks >= 10:
-                        diag_u = _diagnose_tactile_frame(frame, force_plan.tier.value)
-                        tactile_aborted = True
-                        abort_reason = diag_u["reason_code"]
-                        break
-                else:
-                    unready_ticks = 0
-                    if (
-                        frame.peak_cell_adc >= force_plan.max_peak_taxel_adc
-                        or frame.total_force_adc >= force_plan.max_hold_force_adc
-                    ):
-                        overload_ticks += 1
-                        overshoot_releases += 1
-                        if overload_ticks >= 12:
-                            tactile_aborted = True
-                            abort_reason = (
-                                "peak_overload"
-                                if frame.peak_cell_adc >= force_plan.max_peak_taxel_adc
-                                else "hold_overload"
-                            )
-                            break
-                    else:
-                        overload_ticks = 0
-                        if frame.seq > last:
-                            last = frame.seq
-                            reached, reach_kind, ecc_warn = v13.single_finger_or_pair_ready(
-                                frame,
-                                force_plan.tier.value,
-                                target_override=tg_st.get("auto_target_adc") if force_plan.auto_probe else None,
-                                peak_override=tg_st.get("auto_peak_adc") if force_plan.auto_probe else None,
-                                touch_adc=touch_adc_cfg,
-                            )
-                            if not reached and force_plan.auto_probe:
-                                # Under AUTO mode L0 may settle softly on light toys once dual/single contact is firm
-                                if tg_st.get("ok") and tg_st.get("phase") == "HOLDING" and float(frame.total_force_adc) >= 80.0:
-                                    reached = True
-                                    reach_kind = "auto_stiffness_hold"
-                                    ecc_warn = bool(min(float(frame.left_force_adc), float(frame.right_force_adc)) < touch_adc_cfg)
-                            if reached:
-                                stable += 1
-                                eccentric_used = eccentric_used or ecc_warn
-                                if stable >= 3:
-                                    grasped_ok = True
-                                    if reach_kind == "auto_stiffness_hold":
-                                        close_reason = "verified_auto_stiffness_hold"
-                                    elif ecc_warn:
-                                        close_reason = "verified_eccentric_contact"
-                                    elif reach_kind == "target_force":
-                                        close_reason = "verified_dual_contact"
-                                    else:
-                                        close_reason = "verified_peak_limited_dual_contact"
-                                    break
-                            else:
-                                stable = 0
-                js_now = ctx.bridge.read_joint_state()
-                if (
-                    js_now is not None
-                    and frame is not None
-                    and v13.ready(frame)
-                    and float(js_now.gripper_deg) <= float(ee.closed_deg) + 2.0
-                    and float(frame.total_force_adc) < 80.0
-                ):
-                    empty_ticks += 1
-                    if empty_ticks >= 15:
-                        close_reason = "reached_closed_without_contact"
-                        break
-                else:
-                    empty_ticks = 0
-                ctx.bridge.send_rt_command(RTCommandPacket(
-                    robot_id=ctx.profile.primary_robot().robot_id, lease_id=lease.lease_id,
-                    mode=ControlMode.TRAJ_TRACK, q_des_rad=knots[1].tolist(),
-                    gripper_deg=float(ee.closed_deg), max_speed_rad_s=.25, armed=True,
-                    tactile_guard_enabled=True, tactile_force_tier=tier_cmd))
-                time.sleep(.02)
-        finally:
-            ctx.bridge.release_motion_lease(lease.lease_id)
+        pending_manual = None
+        if prior:
+            store = getattr(ctx, "vision_config_store", None)
+            pending_manual = (
+                store.consume_stepless_target()
+                if hasattr(store, "consume_stepless_target")
+                else prefs.get("stepless_target_force_adc")
+            )
+        outcome = tactile_close_and_hold(
+            ctx,
+            q_hold=knots[1].tolist(),
+            tier_cmd=tier_cmd,
+            force_plan=force_plan,
+            closed_deg=float(ee.closed_deg),
+            open_deg=float(ee.open_deg),
+            prior=prior,
+            gravity=gravity,
+            auto_overrides=params.get("auto_grasp_overrides", prefs.get("auto_grasp_overrides")),
+            manual_target_force_adc=params.get("stepless_target_force_adc", pending_manual) if prior else None,
+            holder="grasp_pick_close",
+            max_iters=500,
+            poll_dt_s=0.02,
+            diagnose_fn=_diagnose_tactile_frame,
+        )
+        sid = outcome.session_id
+        tg_st = outcome.guard_status
+        last_frame = outcome.last_frame
+        eccentric_used = outcome.eccentric_used
+        tactile_aborted = outcome.tactile_aborted
+        abort_reason = outcome.abort_reason
+        grasped_ok = outcome.grasped
+        close_reason = outcome.close_reason
+        if abort_reason == "grasp_session":
+            return PluginResult(ok=False, error="grasp_session", summary=str(tg_st.get("error") or abort_reason))
+        if abort_reason == "session_missing":
+            return PluginResult(ok=False, error="session_missing", summary="实时控制器不支持本次无级抓取")
         if tactile_aborted:
+            fail_pick(abort_reason, cancel=False)
             diag_abort = _diagnose_tactile_frame(last_frame, force_plan.tier.value)
+            incident = tg_st.get("incident")
+            first = incident["first"] if incident else {}
+            if incident:
+                diag_abort["observed_after_stop"] = dict(diag_abort)
+                for key in ("age_ms", "left_adc", "right_adc", "peak_adc", "total_adc"):
+                    if first.get(key) is not None:
+                        diag_abort[key] = first[key]
+                diag_abort["incident"] = incident
+                diag_abort["reason_code"] = abort_reason
+                diag_abort["reason_cn"] = v13.FAULT_LABELS.get(abort_reason, abort_reason)
             diag_abort["abort_reason"] = abort_reason
             js_abort = ctx.bridge.read_joint_state()
             abort_deg = float(js_abort.gripper_deg) if js_abort is not None else float(ee.open_deg)
+            inc_id = ""
+            try:
+                from rebot_contracts import IncidentManager
+                mgr = getattr(ctx, "_grasp_incident_mgr", None)
+                if mgr is None:
+                    mgr = IncidentManager(pre_s=5.0, post_s=0.5)
+                    try:
+                        ctx._grasp_incident_mgr = mgr
+                    except Exception:
+                        pass
+                inc_id = mgr.trigger_incident(
+                    reason_code=str(abort_reason or "pick_tactile_aborted"),
+                    subsystem="grasp",
+                    summary=f"V13 pick aborted ({abort_reason}): {target_label}",
+                    severity="WARNING",
+                    details={"target_label": target_label, "tactile_diag": diag_abort, "gripper_deg": round(abort_deg, 2)},
+                    post_s=0.0,
+                    flush_now=True,
+                )
+            except Exception:
+                pass
             log_hub_event(
                 "grasp",
                 "pick_tactile_aborted",
                 level="WARNING",
+                reason_code=str(abort_reason or "pick_tactile_aborted"),
+                incident_id=inc_id,
                 summary=(
                     f"V13 pick aborted ({abort_reason}): L={diag_abort['left_adc']} "
                     f"R={diag_abort['right_adc']} total={diag_abort['total_adc']} "
@@ -564,7 +595,7 @@ def execute_tactile_pick(
             )
             try:
                 status_end = ctx.bridge.get_safety_status()
-                if not ctx.cancel_event.is_set() and not status_end.estop_latched and not status_end.m6_fault_latched and status_end.motors_enabled:
+                if abort_reason != "session_lost" and not ctx.cancel_event.is_set() and not status_end.estop_latched and not status_end.m6_fault_latched and status_end.motors_enabled:
                     ctx.bridge.set_tactile_config(enabled=False)
                     _open_gripper_and_settle(ctx, knots[1].tolist(), float(ee.open_deg), is_mock_backend=is_mock_backend)
                     ctx.bridge.stream_joint_trajectory(
@@ -573,22 +604,18 @@ def execute_tactile_pick(
                     )
             except Exception:
                 pass
-            _reason_labels = {
-                "asymmetric_contact": "单侧指尖偏心受力未能在对中窗口建立双指接触",
-                "peak_overload": f"单点峰值超限 (peak={diag_abort['peak_adc']:.0f}/{force_plan.max_peak_taxel_adc:.0f} ADC)",
-                "hold_overload": f"总压力超限 (total={diag_abort['total_adc']:.0f}/{force_plan.max_hold_force_adc:.0f} ADC)",
-                "tactile_slip": "检测到物体滑移或压力中心突变",
-                "tactile_offline": "SEN0705 触觉传感器离线或单指丢帧",
-                "tactile_unverified": "V13.1 双指核验状态失效",
-                "tactile_stale": f"SEN0705 触觉数据过期 ({diag_abort['age_ms']}ms)",
-                "cancelled": "任务已取消",
-            }
-            detail_cn = _reason_labels.get(abort_reason, abort_reason or diag_abort["reason_cn"])
+            detail_cn = v13.FAULT_LABELS.get(abort_reason, abort_reason or diag_abort["reason_cn"])
+            if incident:
+                first_reason = first.get("reason_code")
+                if first_reason and first_reason != abort_reason:
+                    detail_cn += "。首次异常为" + v13.FAULT_LABELS.get(first_reason, first_reason)
+                if first.get("seq") is None:
+                    detail_cn += "。故障帧缺失，以下为最近可读值"
             return PluginResult(
                 ok=False,
                 summary=(
-                    f"触觉保护中止：{detail_cn}（L={diag_abort['left_adc']:.0f}, "
-                    f"R={diag_abort['right_adc']:.0f}, peak={diag_abort['peak_adc']:.0f} ADC），已松爪退回预抓取位"
+                    f"触觉保护中止。{detail_cn}（L={diag_abort['left_adc']:.0f}, "
+                    f"R={diag_abort['right_adc']:.0f}, peak={diag_abort['peak_adc']:.0f} ADC），已中止抓取"
                 ),
                 error="tactile_aborted",
                 data={
@@ -599,53 +626,66 @@ def execute_tactile_pick(
                     "gripper_deg": round(abort_deg, 2),
                 },
             )
-        feedback = ctx.bridge.read_joint_state()
-        tac_confirm = ctx.bridge.read_tactile()
-        if close_reason == "reached_closed_without_contact":
-            closed_target = float(feedback.gripper_deg) if feedback is not None else float(ee.closed_deg)
-            grasped_ok = False
-        else:
-            confirm_ok = bool(
-                feedback
-                and grasped_ok
-                and v13.ready(tac_confirm)
-                and float(getattr(tac_confirm, "total_force_adc", 0.0) or 0.0) >= 60.0
-                and float(getattr(tac_confirm, "peak_cell_adc", 0.0) or 0.0) < force_plan.max_peak_taxel_adc
+        if not outcome.ok:
+            fail_pick("contact_unconfirmed")
+            diag_cf = _diagnose_tactile_frame(last_frame, force_plan.tier.value)
+            inc_id_cf = ""
+            try:
+                from rebot_contracts import IncidentManager
+                mgr = getattr(ctx, "_grasp_incident_mgr", None)
+                if mgr is None:
+                    mgr = IncidentManager(pre_s=5.0, post_s=0.5)
+                    try:
+                        ctx._grasp_incident_mgr = mgr
+                    except Exception:
+                        pass
+                inc_id_cf = mgr.trigger_incident(
+                    reason_code="pick_contact_unconfirmed",
+                    subsystem="grasp",
+                    summary=f"V13 contact unconfirmed: {target_label} ({close_reason})",
+                    severity="WARNING",
+                    details={"target_label": target_label, "close_reason": close_reason, "tactile_diag": diag_cf},
+                    post_s=0.0,
+                    flush_now=True,
+                )
+            except Exception:
+                pass
+            log_hub_event(
+                "grasp",
+                "pick_contact_unconfirmed",
+                level="WARNING",
+                reason_code="pick_contact_unconfirmed",
+                incident_id=inc_id_cf,
+                summary=(
+                    f"V13 contact unconfirmed: L={diag_cf['left_adc']} "
+                    f"R={diag_cf['right_adc']} total={diag_cf['total_adc']} peak={diag_cf['peak_adc']}"
+                ),
+                data={"target_label": target_label, "close_reason": close_reason, "tactile_diag": diag_cf},
             )
-            if not confirm_ok:
-                diag_cf = _diagnose_tactile_frame(tac_confirm or last_frame, force_plan.tier.value)
-                log_hub_event(
-                    "grasp",
-                    "pick_contact_unconfirmed",
-                    level="WARNING",
-                    summary=(
-                        f"V13 dual contact unconfirmed: L={diag_cf['left_adc']} "
-                        f"R={diag_cf['right_adc']} total={diag_cf['total_adc']} peak={diag_cf['peak_adc']}"
-                    ),
-                    data={"target_label": target_label, "close_reason": close_reason, "tactile_diag": diag_cf},
-                )
-                try:
-                    status_end = ctx.bridge.get_safety_status()
-                    if status_end.motors_enabled and not status_end.estop_latched and not status_end.m6_fault_latched and not ctx.cancel_event.is_set():
-                        ctx.bridge.set_tactile_config(enabled=False)
-                        _open_gripper_and_settle(ctx, knots[1].tolist(), float(ee.open_deg), is_mock_backend=is_mock_backend)
-                        ctx.bridge.stream_joint_trajectory(
-                            list(reversed(q_approach)), gripper_deg=float(ee.open_deg), holder="grasp_pick_abort",
-                            mode=ControlMode.TRAJ_TRACK, max_speed_rad_s=0.30, cbf_enabled=False, dt_s=0.015, dry_run=False,
-                        )
-                except Exception:
-                    pass
-                return PluginResult(
-                    ok=False,
-                    summary=(
-                        f"未建立稳定双指接触（L={diag_cf['left_adc']:.0f}, "
-                        f"R={diag_cf['right_adc']:.0f}, total={diag_cf['total_adc']:.0f}, "
-                        f"peak={diag_cf['peak_adc']:.0f} ADC），取消抬升"
-                    ),
-                    error="contact_unconfirmed",
-                    data={"close_reason": close_reason, "tactile_diag": diag_cf, "force_tier": force_plan.tier.value},
-                )
-            closed_target = float(feedback.gripper_deg)
+            try:
+                status_end = ctx.bridge.get_safety_status()
+                if status_end.motors_enabled and not status_end.estop_latched and not status_end.m6_fault_latched and not ctx.cancel_event.is_set():
+                    ctx.bridge.set_tactile_config(enabled=False)
+                    _open_gripper_and_settle(ctx, knots[1].tolist(), float(ee.open_deg), is_mock_backend=is_mock_backend)
+                    ctx.bridge.stream_joint_trajectory(
+                        list(reversed(q_approach)), gripper_deg=float(ee.open_deg), holder="grasp_pick_abort",
+                        mode=ControlMode.TRAJ_TRACK, max_speed_rad_s=0.30, cbf_enabled=False, dt_s=0.015, dry_run=False,
+                    )
+            except Exception:
+                pass
+            return PluginResult(
+                ok=False,
+                summary=(
+                    f"未建立稳定接触（L={diag_cf['left_adc']:.0f}, "
+                    f"R={diag_cf['right_adc']:.0f}, total={diag_cf['total_adc']:.0f}, "
+                    f"peak={diag_cf['peak_adc']:.0f} ADC），取消抬升"
+                ),
+                error="contact_unconfirmed",
+                data={"close_reason": close_reason, "tactile_diag": diag_cf, "force_tier": force_plan.tier.value},
+            )
+        if not grasped_ok:
+            fail_pick(close_reason, cancel=False)
+        closed_target = outcome.closed_target_deg
     elif use_closed_loop_tactile:
         min_close_deg = float(ee.closed_deg) + 4.0 if is_real_sensors else max(
             ee.closed_deg + 8.0,
@@ -814,11 +854,74 @@ def execute_tactile_pick(
             },
         )
 
+    def _recover_after_hold_failure(q_curr: list[float], *, retreat_up: bool = False) -> tuple[bool, str]:
+        """Auto-release & open if jaws are confirmed empty (<40 ADC); otherwise keep holding to prevent drops."""
+        try:
+            tac_now = ctx.bridge.read_tactile()
+            status_end = ctx.bridge.get_safety_status()
+            if (
+                not status_end.motors_enabled
+                or status_end.estop_latched
+                or status_end.m6_fault_latched
+                or ctx.cancel_event.is_set()
+            ):
+                return False, ""
+            is_empty = bool(
+                tac_now is not None
+                and v13.ready(tac_now)
+                and float(tac_now.total_force_adc) < 40.0
+                and max(
+                    float(tac_now.left_force_adc),
+                    float(tac_now.right_force_adc),
+                    float(tac_now.peak_cell_adc),
+                )
+                < 40.0
+            )
+            if is_empty:
+                try:
+                    tactile_release_and_open(
+                        ctx,
+                        q_curr,
+                        float(ee.open_deg),
+                        session_id=sid,
+                        is_mock_backend=is_mock_backend,
+                    )
+                except Exception:
+                    pass
+                ctx.belief.set_held_object(None)
+                if retreat_up and q_retreat:
+                    try:
+                        ctx.bridge.stream_joint_trajectory(
+                            q_retreat,
+                            gripper_deg=float(ee.open_deg),
+                            holder="grasp_pick_abort",
+                            mode=ControlMode.TRAJ_TRACK,
+                            max_speed_rad_s=0.30,
+                            cbf_enabled=False,
+                            dt_s=0.015,
+                            dry_run=False,
+                        )
+                    except Exception:
+                        pass
+                return True, "（触觉确认空载，已自动解除并张爪复位）"
+            return False, "（检测到夹爪仍持物，已保持夹持防掉落，请接住物体后点击「张开夹爪」释放）"
+        except Exception:
+            return False, ""
+
     # Phase 3a & 3b: 2cm tactile micro test-lift (enabled for V13.1 as well) + vertical retreat while maintaining grip
+    contact_state = ctx.bridge.read_joint_state()
     hold_grip = closed_target
     slipped = False
     pre_lift_force = float(getattr(ctx.bridge.read_tactile(), "total_force_adc", 0.0) or 0.0) if require_pair else 0.0
     if not tactile_fallback_used and (force_plan.enable_micro_test_lift or require_pair):
+        if sid and gravity:
+            time.sleep(0.10)
+            ctx.bridge.capture_payload_baseline(sid)
+        if sid:
+            check = ctx.bridge.get_tactile_guard_status()
+            if check.get("session_id") != sid or not check.get("settled"):
+                fail_pick("unstable_before_lift")
+                return PluginResult(ok=False, error="unstable_grasp", summary="持物状态改变，取消试抬")
         r3a = ctx.bridge.stream_joint_trajectory(
             q_test_lift,
             gripper_deg=closed_target,
@@ -837,6 +940,7 @@ def execute_tactile_pick(
             check_gripper_arrival=False,
         )
         if not r3a.get("ok"):
+            fail_pick(r3a.get("error") or "transfer_failed", slipped=slipped)
             if using_l0_force:
                 try:
                     ctx.bridge.gripper_force_release()
@@ -846,17 +950,41 @@ def execute_tactile_pick(
                 ctx.bridge.set_tactile_config(enabled=False)
             except Exception:
                 pass
-            return PluginResult(ok=False, summary=f"Test-lift aborted: {r3a.get('error')}", error=str(r3a.get("error")))
+            recovered_empty, rec_note = _recover_after_hold_failure(knots[1].tolist(), retreat_up=True)
+            return PluginResult(
+                ok=False,
+                summary=f"Test-lift aborted: {r3a.get('error')}{rec_note}",
+                error=str(r3a.get("error")),
+                data={"recovered_empty": recovered_empty},
+            )
         time.sleep(0.08 if not is_real_sensors else 0.20)
         tac = ctx.bridge.read_tactile() or ctx.belief.tactile
         post_lift_force = float(getattr(tac, "total_force_adc", 0.0) or 0.0) if tac is not None else 0.0
         force_drop_slip = bool(require_pair and pre_lift_force >= 120.0 and post_lift_force < 0.80 * pre_lift_force)
         slipped = bool(getattr(tac, "slip_detected", False)) or force_drop_slip
-        if slipped and post_lift_force >= 40.0:
-            # Bounded gentle re-tighten (-2.0 deg within hard peak/hold caps, matching rebot_tactile test_lift_and_adapt)
-            hold_grip = max(ee.closed_deg + 2.0, closed_target - 2.0)
-        else:
-            hold_grip = max(ee.closed_deg + 5.0, closed_target - (6.0 if slipped else 0.0))
+        if sid:
+            if gravity:
+                ctx.bridge.estimate_and_apply_gravity_ff(sid)
+            deadline = time.monotonic() + 1.5
+            while True:
+                tg_st = ctx.bridge.get_tactile_guard_status()
+                if (
+                    tg_st.get("session_id") != sid
+                    or tg_st.get("phase") == "FAULT_HOLD"
+                    or ctx.cancel_event.is_set()
+                    or time.monotonic() > deadline
+                ):
+                    fail_pick("unstable_after_lift", slipped=slipped)
+                    recovered_empty, rec_note = _recover_after_hold_failure(knots[2].tolist(), retreat_up=True)
+                    return PluginResult(
+                        ok=False,
+                        error="unstable_grasp",
+                        summary=f"试抬后夹持不稳定，已停止搬运{rec_note}",
+                        data={"tactile_guard": tg_st, "recovered_empty": recovered_empty},
+                    )
+                if tg_st.get("settled"):
+                    break
+                time.sleep(0.02)
         retreat_seg = q_retreat
     else:
         retreat_seg = q_test_lift + q_retreat
@@ -881,6 +1009,7 @@ def execute_tactile_pick(
         check_gripper_arrival=False,
     )
     if not r3b.get("ok"):
+        fail_pick(r3b.get("error") or "transfer_failed", slipped=slipped)
         if using_l0_force:
             try:
                 ctx.bridge.gripper_force_release()
@@ -890,7 +1019,13 @@ def execute_tactile_pick(
             ctx.bridge.set_tactile_config(enabled=False)
         except Exception:
             pass
-        return PluginResult(ok=False, summary=f"Retreat aborted: {r3b.get('error')}", error=str(r3b.get("error")))
+        recovered_empty, rec_note = _recover_after_hold_failure(knots[2].tolist(), retreat_up=False)
+        return PluginResult(
+            ok=False,
+            summary=f"Retreat aborted: {r3b.get('error')}{rec_note}",
+            error=str(r3b.get("error")),
+            data={"recovered_empty": recovered_empty},
+        )
 
     # Phase 4: smoothly return to saved observation pose while holding object (rebot_grasp pick_only parity)
     returned_to_observe = False
@@ -904,7 +1039,7 @@ def execute_tactile_pick(
             max_speed_rad_s=max_speed,
             cbf_enabled=False,
             tactile_guard_enabled=bool(require_pair),
-            tactile_force_tier=force_plan.tier.value if require_pair else "",
+            tactile_force_tier=tier_cmd if require_pair else "",
             dt_s=0.015,
             dry_run=False,
             cancel_event=ctx.cancel_event,
@@ -913,6 +1048,7 @@ def execute_tactile_pick(
             check_gripper_arrival=False,
         )
         if not r4.get("ok"):
+            fail_pick(r4.get("error") or "transfer_failed", slipped=slipped)
             if using_l0_force:
                 try:
                     ctx.bridge.gripper_force_release()
@@ -922,10 +1058,12 @@ def execute_tactile_pick(
                 ctx.bridge.set_tactile_config(enabled=False)
             except Exception:
                 pass
+            recovered_empty, rec_note = _recover_after_hold_failure(knots[3].tolist(), retreat_up=False)
             return PluginResult(
                 ok=False,
-                summary=f"抓起后返回观测位姿失败: {r4.get('error')}",
+                summary=f"抓起后返回观测位姿失败: {r4.get('error')}{rec_note}",
                 error=str(r4.get("error") or "return_observe_failed"),
+                data={"recovered_empty": recovered_empty},
             )
         returned_to_observe = True
 
@@ -938,10 +1076,29 @@ def execute_tactile_pick(
             except Exception:
                 pass
             ctx.belief.set_held_object(None)
+            inc_id_sl = ""
+            try:
+                from rebot_contracts import IncidentManager
+                mgr = getattr(ctx, "_grasp_incident_mgr", None)
+                if mgr is None:
+                    mgr = IncidentManager(pre_s=5.0, post_s=0.5)
+                inc_id_sl = mgr.trigger_incident(
+                    reason_code="pick_object_slipped",
+                    subsystem="grasp",
+                    summary=f"Object slipped/dropped during retreat or transit: {target_label} ({st_hold.get('reason')})",
+                    severity="WARNING",
+                    details=dict(st_hold or {}),
+                    post_s=0.0,
+                    flush_now=True,
+                )
+            except Exception:
+                pass
             log_hub_event(
                 "grasp",
                 "pick_object_slipped",
                 level="WARNING",
+                reason_code="pick_object_slipped",
+                incident_id=inc_id_sl,
                 summary=f"Object slipped/dropped during retreat or transit: {target_label} ({st_hold.get('reason')})",
                 data=st_hold,
             )
@@ -958,44 +1115,78 @@ def execute_tactile_pick(
         hold_grip = float(st_hold.get("pos_deg", hold_grip))
 
     if require_pair:
-        tac_post = ctx.bridge.read_tactile()
-        post_ok = bool(
-            tac_post is not None
-            and v13.ready(tac_post)
-            and float(tac_post.total_force_adc) >= 60.0
-        )
-        if tac_post is not None and not post_ok:
-            time.sleep(0.03)
-            tac_post = ctx.bridge.read_tactile() or tac_post
-            post_ok = bool(v13.ready(tac_post) and float(tac_post.total_force_adc) >= 60.0)
-        if tac_post is not None and not post_ok:
+        post_ok, tac_post, tg_post = tactile_verify_hold(ctx, session_id=sid, require_pair=True)
+        if not post_ok:
+                fail_pick("contact_lost", slipped=True)
                 diag_post = _diagnose_tactile_frame(tac_post, force_plan.tier.value)
                 ctx.belief.set_held_object(None)
+                q_curr_post = list(obs_q) if returned_to_observe and obs_q is not None else knots[3].tolist()
+                recovered_empty, rec_note = _recover_after_hold_failure(q_curr_post, retreat_up=False)
+                inc_id_sl2 = ""
+                try:
+                    from rebot_contracts import IncidentManager
+                    mgr = getattr(ctx, "_grasp_incident_mgr", None)
+                    if mgr is None:
+                        mgr = IncidentManager(pre_s=5.0, post_s=0.5)
+                    inc_id_sl2 = mgr.trigger_incident(
+                        reason_code="pick_object_slipped",
+                        subsystem="grasp",
+                        summary=f"V13 contact lost during retreat or return: {target_label} ({diag_post['reason_cn']})",
+                        severity="WARNING",
+                        details={"target_label": target_label, "tactile_diag": diag_post, "recovered_empty": recovered_empty},
+                        post_s=0.0,
+                        flush_now=True,
+                    )
+                except Exception:
+                    pass
                 log_hub_event(
                     "grasp",
                     "pick_object_slipped",
                     level="WARNING",
+                    reason_code="pick_object_slipped",
+                    incident_id=inc_id_sl2,
                     summary=f"V13 contact lost during retreat or return: {target_label} ({diag_post['reason_cn']})",
-                    data={"target_label": target_label, "tactile_diag": diag_post},
+                    data={"target_label": target_label, "tactile_diag": diag_post, "recovered_empty": recovered_empty},
                 )
                 return PluginResult(
                     ok=False,
-                    summary=f"抬升/回位途中双指接触丢失或超限（L={diag_post['left_adc']:.0f}, R={diag_post['right_adc']:.0f}, peak={diag_post['peak_adc']:.0f} ADC）",
+                    summary=(
+                        f"抬升/回位途中接触丢失或超限（L={diag_post['left_adc']:.0f}, "
+                        f"R={diag_post['right_adc']:.0f}, peak={diag_post['peak_adc']:.0f} ADC）{rec_note}"
+                    ),
                     error="object_slipped",
                     data={
                         "target_label": target_label,
                         "algorithm_used": grasp.planner_layer,
                         "tactile_diag": diag_post,
+                        "recovered_empty": recovered_empty,
                     },
                 )
+        tg_st = tg_post or tg_st
 
+    if sid:
+        tg_st=ctx.bridge.get_tactile_guard_status()
+        if tg_st.get("session_id")!=sid or not tg_st.get("settled"):
+            fail_pick("unstable_after_transfer",slipped=slipped)
+            q_curr_tr = list(obs_q) if returned_to_observe and obs_q is not None else knots[3].tolist()
+            recovered_empty, rec_note = _recover_after_hold_failure(q_curr_tr, retreat_up=False)
+            return PluginResult(
+                ok=False,
+                error="unstable_grasp",
+                summary=f"搬运后未确认稳定持物{rec_note}",
+                data={"tactile_guard": tg_st, "recovered_empty": recovered_empty},
+            )
+        overshoot_releases=tg_st.get("relief_steps",0)
     tac_final = ctx.bridge.read_tactile() or ctx.belief.tactile
     ctx.belief.set_held_object(target_label)
+    if tgt_obj is not None and contact_state is not None:
+        ctx.belief.held_geometry = (tgt_obj, tuple(contact_state.tcp_pos_m), tuple(contact_state.tcp_quat_wxyz))
     if memory_store:
         memory_store.record(
             GraspMemoryEntry(
                 target_name=target_label,
-                final_tier=force_plan.tier.value,
+                final_tier=tg_st.get("active_tier",force_plan.tier.value),
+                **_memory_fields(tg_st,tier_cmd,size),
                 final_force_adc=float((getattr(tac_final, "total_force_adc", 0.0) if tac_final is not None else 0.0) or force_plan.target_force_adc),
                 slipped=slipped,
                 overshoot_releases=overshoot_releases,
@@ -1015,17 +1206,26 @@ def execute_tactile_pick(
             "returned_to_observe": returned_to_observe,
         },
     )
+    report = ""
+    if sid:
+        probe=tg_st.get("probe",{})
+        payload=tg_st.get("payload",{})
+        weight=f"{payload['estimated_weight_n']:.2f} N" if payload.get("valid") else "未确认"
+        report=(f" AUTO 硬度 {probe.get('firmness',0):.2f}，刚度 {probe.get('stiffness_adc_per_mm',0):.0f} ADC/mm，"
+                f"屈曲保护{'已触发' if probe.get('buckling_detected') else '未触发'}，重量{weight}，补夹 {tg_st.get('recoveries',0)} 次")
     return PluginResult(
         ok=True,
         summary=(
             f"Picked {target_label} using {grasp.planner_layer} ({force_plan.tier.value}, "
             f"mode={'motor_torque_fallback' if tactile_fallback_used else 'sen0705_closed_loop'}, "
-            f"slip={slipped}, relief={overshoot_releases})"
+            f"slip={slipped}, relief={overshoot_releases}){report}"
         ),
         data={
             "target_label": target_label,
             "algorithm_used": grasp.planner_layer,
-            "force_tier": force_plan.tier.value,
+            "force_tier": tg_st.get("active_tier",force_plan.tier.value),
+            "tactile_guard":tg_st,
+            "force_mode":tier_cmd,
             "motion_speed": speed_prof["key"],
             "transit_speed_rad_s": round(transit_speed, 3),
             "tactile_fallback_used": tactile_fallback_used,
@@ -1048,6 +1248,14 @@ def execute_container_place(
     params: dict[str, Any],
 ) -> PluginResult:
     """Execute rim-clearance container-aware placement preserving wrist orientation and smooth release."""
+    if params.get("compliant"):
+        from rebot_force_plugins.skills import force_compliant_place
+        if not params.get("place_pos_m") and params.get("destination"):
+            obj=ctx.belief.get_object_by_id_or_label(str(params["destination"]))
+            if obj is None:
+                return PluginResult(ok=False,error="destination_lost",summary="未确认目标容器，保持夹持")
+            params=dict(params,place_pos_m=list(obj.position_base_m))
+        return force_compliant_place(ctx,params)
     place_pos = params.get("place_pos_m")
     if place_pos is None:
         dest_query = str(params.get("destination", "tray")).strip()
@@ -1058,8 +1266,16 @@ def execute_container_place(
         else:
             place_pos = (0.24, -0.15, 0.055)
     px, py, pz = [float(v) for v in place_pos]
+    cfg_store = getattr(ctx, "vision_config_store", None)
+    cfg_snap = cfg_store.snapshot() if cfg_store is not None and hasattr(cfg_store, "snapshot") else {}
+    raw_place_off = params.get("place_xyz_offset_m", cfg_snap.get("place_xyz_offset_m", [0.0, 0.0, 0.0]))
+    if isinstance(raw_place_off, (list, tuple)) and len(raw_place_off) == 3:
+        px += max(-0.08, min(0.08, float(raw_place_off[0])))
+        py += max(-0.08, min(0.08, float(raw_place_off[1])))
+        pz += max(-0.08, min(0.08, float(raw_place_off[2])))
     shield_cfg = ctx.profile.primary_robot().safety_shield
-    min_place_z = max(0.03, float(shield_cfg.table_z_m) + float(shield_cfg.table_clearance_m) + 0.01)
+    table_clearance_m = float(params.get("table_clearance_m", cfg_snap.get("table_clearance_m", shield_cfg.table_clearance_m)))
+    min_place_z = max(0.02, float(shield_cfg.table_z_m) + table_clearance_m + 0.01)
     rim_clearance = float(params.get("rim_clearance_m", 0.10))
 
     pre_place = (px, py, min(0.45, max(min_place_z, pz) + rim_clearance))
@@ -1123,7 +1339,18 @@ def execute_container_place(
     is_mock_sensors = bool(getattr(ctx.bridge, "mock_sensors", True))
     require_pair_place = bool(v13.installed(ctx.profile) and not is_mock_sensors)
     v13_holding_place = bool(require_pair_place and float(st.gripper_deg) < float(ee.open_deg) - 5.0)
+    place_sid = None
     place_force_tier = str(params.get("force_tier") or "L4_standard")
+    if require_pair_place and hasattr(ctx.bridge, "get_tactile_guard_status"):
+        held = ctx.bridge.get_tactile_guard_status()
+        if held.get("session_id"):
+            if not held.get("settled"):
+                return PluginResult(ok=False, error="unstable_grasp", summary="未确认稳定持物，禁止放置运动")
+            place_sid = held["session_id"]
+            place_force_tier = "auto"
+            v13_holding_place = True
+        elif held.get("v13_held"):
+            place_force_tier = held["v13_held"]
     require_arrival = not is_mock_backend
     r1 = ctx.bridge.stream_joint_trajectory(
         q_desc,
@@ -1143,6 +1370,8 @@ def execute_container_place(
         check_gripper_arrival=False,
     )
     if not r1.get("ok"):
+        if place_sid:
+            ctx.bridge.set_tactile_config(session_id=place_sid,cancel=True)
         try:
             ctx.bridge.gripper_force_release()
         except Exception:
@@ -1153,6 +1382,10 @@ def execute_container_place(
             pass
         return PluginResult(ok=False, summary=f"Place descent aborted: {r1.get('error')}", error=str(r1.get("error")))
 
+    if place_sid:
+        check=ctx.bridge.get_tactile_guard_status()
+        if check.get("session_id")!=place_sid or not check.get("settled"):
+            return PluginResult(ok=False,error="unstable_grasp",summary="到达放置点后持物状态变化，未松爪")
     # Release force hold cleanly before opening and retracting vertically
     _open_gripper_and_settle(ctx, knots[1].tolist(), float(ee.open_deg), is_mock_backend=is_mock_backend)
     time.sleep(0.02 if is_mock_backend else 0.40)
@@ -1211,7 +1444,17 @@ def execute_container_place(
 
 
 def register_plugins(registry: PluginRegistry) -> list[str]:
+    from .dynamic_pick import run_dynamic
     specs = [
+        (PluginManifest(
+            id="grasp.dynamic_6d_cbf",version="2.1.0",domain="control",
+            archetype=PluginArchetype.SYNC_TOOL,
+            description="动态目标 6D 预测避障抓放（单次，需监视器先锁定目标）",
+            runtime=PluginRuntimeSpec(mode="in_process",env="hub",vram_mb=0),
+            requires_calibration=["handeye","gravity","tactile","gripper","mit_gains"],
+            inputs=["target","container","placement","attach_mode","lead_s","speed","force_tier"],
+            outputs=["phases","trajectory"],risk_tier=RiskTier.L3_CONTACT_OR_CALIB,requires_lease=True,
+        ),run_dynamic),
         (
             PluginManifest(
                 id="grasp.plan_candidates",
@@ -1235,7 +1478,9 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                 description="Execute L1-L6 tactile-guarded pick with 2cm micro test-lift and GraspMemoryStore writeback.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
                 requires_calibration=["handeye"],
-                inputs=["target", "target_label", "force_tier", "fragility_score", "surface_friction", "max_speed_rad_s", "cbf_enabled", "tactile_guard"],
+                inputs=["target", "target_label", "force_tier", "fragility_score", "surface_friction", "max_speed_rad_s", "cbf_enabled", "tactile_guard",
+                        "return_to_observe", "handover_pick",
+                        "stepless_target_force_adc","grasp_prior","vlm_prior_enabled","gravity_feedforward_enabled","auto_grasp_overrides"],
                 outputs=["target_label", "force_tier", "slipped"],
                 risk_tier=RiskTier.L2_REAL_MOTION,
                 requires_lease=True,

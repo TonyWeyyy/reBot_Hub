@@ -60,6 +60,7 @@ class ReBotDesktopWindow(Gtk.Window):
         url: str,
         icon_path: Path | None = None,
         managed_backend_proc: subprocess.Popen[bytes] | None = None,
+        backend: str = "real", profile: str = "",
     ) -> None:
         super().__init__(title="ReBot Hub Studio — B601-RS Embodied AI Platform")
         self.url = url.rstrip("/")
@@ -104,23 +105,32 @@ class ReBotDesktopWindow(Gtk.Window):
         self.connect("delete-event", self._on_delete_event)
         self.connect("destroy", self._on_destroy)
         self._closing = False
+        self._backend, self._profile = backend, profile
+        self._retry = threading.Event()
+        self._startup_lock = threading.Lock()
+        self.webview.connect("load-failed", self._load_failed)
+        self.webview.connect("notify::uri", lambda view, _: self._retry.set() if view.get_uri() == "about:blank#retry" else None)
 
+        from desktop_startup import monitor_backend
         threading.Thread(target=self._wait_and_load_url, daemon=True).start()
+        threading.Thread(target=monitor_backend, args=(self,), daemon=True).start()
+
+    def _load_failed(self, view, event, uri, error):
+        if self._closing or not uri.startswith("http"):
+            return False
+        view.load_html(SPLASH_HTML, "about:blank")
+        threading.Thread(target=self._wait_and_load_url, daemon=True).start()
+        return True
 
     def _wait_and_load_url(self) -> None:
-        health_url = f"{self.url}/api/health"
-        bust_url = f"{self.url}/?_ts={int(time.time())}"
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
+        from desktop_startup import wait_ready
+        if self._startup_lock.acquire(False):
             try:
-                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
-                    if resp.status == 200:
-                        GLib.idle_add(self.webview.load_uri, bust_url)
-                        return
-            except Exception:
-                pass
-            time.sleep(0.25)
-        GLib.idle_add(self.webview.load_uri, bust_url)
+                wait_ready(self, self._backend, self._profile,
+                           lambda page: GLib.idle_add(self.webview.load_html, page, "about:blank"),
+                           lambda uri: GLib.idle_add(self.webview.load_uri, uri))
+            finally:
+                self._startup_lock.release()
 
     def _trigger_estop_async(self) -> None:
         def _post() -> None:
@@ -147,7 +157,10 @@ class ReBotDesktopWindow(Gtk.Window):
             self._is_fullscreen = not self._is_fullscreen
             return True
         if (state & Gdk.ModifierType.CONTROL_MASK) and keyval in (Gdk.KEY_r, Gdk.KEY_R):
-            self.webview.reload_bypass_cache()
+            if self._startup_lock.locked():
+                self._retry.set()
+            else:
+                threading.Thread(target=self._wait_and_load_url, daemon=True).start()
             return True
         return False
 
@@ -207,15 +220,10 @@ def main() -> None:
 
     backend_proc: subprocess.Popen[bytes] | None = None
     if not args.attach_only:
-        # Check if gateway is already running on this port
-        already_up = False
-        try:
-            with urllib.request.urlopen(f"{url.rstrip('/')}/api/health", timeout=0.5) as resp:
-                already_up = resp.status == 200
-        except Exception:
-            already_up = False
-
-        if not already_up:
+        from desktop_startup import reserve_startup
+        # Keep this descriptor alive until process teardown has completed.
+        launch_guard = reserve_startup(args.port)
+        if launch_guard is not None:
             rebot_bin = hub_root / ".envs" / "hub" / "bin" / "rebot"
             cmd = [
                 str(rebot_bin),
@@ -225,12 +233,12 @@ def main() -> None:
                 args.backend,
                 "--port",
                 str(args.port),
-                "--real-sensors" if args.real_sensors else "--mock-sensors",
+                "--real-sensors" if args.real_sensors or args.backend == "real" else "--mock-sensors",
             ]
-            backend_proc = subprocess.Popen(cmd, cwd=str(hub_root))
+            backend_proc = subprocess.Popen(cmd, cwd=str(hub_root), start_new_session=True)
 
     try:
-        win = ReBotDesktopWindow(url=url, icon_path=icon_path, managed_backend_proc=backend_proc)
+        win = ReBotDesktopWindow(url=url, icon_path=icon_path, managed_backend_proc=backend_proc, backend=args.backend, profile=args.profile)
 
         def _sig_exit(*_a: object) -> None:
             GLib.idle_add(win._on_destroy, win)

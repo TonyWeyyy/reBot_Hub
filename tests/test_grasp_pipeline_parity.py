@@ -160,9 +160,13 @@ def test_safety_shield_workspace_relaxed_and_user_obs_pose_allowed() -> None:
 def test_stream_joint_trajectory_arrival_verification_fails_when_stalled(tmp_path: Path, monkeypatch: Any) -> None:
     bridge, _ctx = _make_runtime(tmp_path, "arr_fail")
     try:
-        # Ignore streamed RT commands so joint error remains large at timeout
-        monkeypatch.setattr(bridge, "send_rt_command", lambda *_a, **_kw: None)
+        # Keep valid heartbeats while holding the initial position. Dropping
+        # the whole packet exercises the watchdog instead of arrival timeout.
         q0 = list(bridge.read_joint_state().q_act_rad)
+        send = bridge.send_rt_command
+        def stall(packet):
+            return send(packet.model_copy(update={"q_des_rad": q0, "dq_des_rad_s": [0.]*6}))
+        monkeypatch.setattr(bridge, "send_rt_command", stall)
         q_far = [q0[0] + 0.35] + list(q0[1:])
         res = bridge.stream_joint_trajectory(
             [q0, q_far],
@@ -682,6 +686,9 @@ def test_anygrasp_license_diagnostic_and_probe_failure(monkeypatch: Any) -> None
         get_feature_id=lambda: "N48653159963195872945",
         create_detector=lambda _cfg: object(),
     )
+    import torch
+    monkeypatch.setattr(torch.cuda,"is_available",lambda: True)
+    monkeypatch.setitem(sys.modules, "MinkowskiEngine", types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, "gsnet", fake_gsnet)
     try:
         dge._ensure_anygrasp_loaded()

@@ -41,7 +41,6 @@ GUIDES = [
  ("mcap","mobile","手机|移动端|配对|二维码|局域网","黑盒与设置 → 多端配对。确认同一局域网后使用配对入口。移动端不能合入开发补丁。","App"),
  ("mcap","model","推理模型|Ollama|大模型|云端|本地模型|离线|模型设置","从聊天框模型选择器刷新本地模型并检查连接。默认使用本地推理。联网检索与云端推理分开授权，仅本次有效。无可用模型时可查本地资料。","ModelCatalogSettingsCard"),
  ("mcap","agent","开发助手|研究助手|智能助手|Agent|隔离开发|代码审查|合入|聊天记录","在聊天栏选助手、诊断、研究或开发。开发助手在隔离快照中修改和测试，查看差异、风险和测试报告后仅本机可确认合入。合入不自动部署。","App"),
- ("calib","wall","右墙|右侧|340 mm|工作空间|现场验收","标定与调参中检查工作空间验收状态、装配和环境记录。预检不能替代现场验收，禁止绕过保护。","RightWallAcceptance"),
 ]
 GUIDE_META: dict[str, dict[str, str]] = {
     "cad": {"units": "mm / ° / g", "requirements": "固定附件支持 STEP/STP/STL/3MF/OBJ/PLY", "limits": "5 组姿态 × 3 开度静态检查，不覆盖全路径轨迹，不生成关节或驱动"},
@@ -175,6 +174,17 @@ class Knowledge:
                 v=self.embedder.encode([text]+[r[2] for r in rows],normalize_embeddings=True)
                 rows=[r for _,r in sorted(zip(v[1:]@v[0],rows),reverse=True)]
             except (ImportError,ValueError,OSError):pass
+        # Keep code searches explicit. Historical manuals and test fixtures should not
+        # outrank commissioning instructions when answering an operational question.
+        if not prefix and not symbols and not re.search(r"版本历史|旧版|变更记录|v[0-9]|test", text.lower()):
+            def priority(row):
+                path = row[0]
+                if path.startswith("tests/") or re.match(r"docs/V[0-9]", path):
+                    return 2
+                if path in ("docs/HUB_COMMISSIONING_ZH.md", "docs/PROJECT_STATUS.md") or path.startswith("skills/"):
+                    return 0
+                return 1
+            rows.sort(key=priority)
         return [dict(source=r[0],line=r[1],content=r[2][:1050]) for r in rows[:limit]]
 
     def history(self,session):

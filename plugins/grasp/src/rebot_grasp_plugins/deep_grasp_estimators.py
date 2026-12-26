@@ -674,8 +674,8 @@ def estimate_sidecup_grasps(
     min_grasp_z: float = 0.02,
     obstacle_clear_fn: Any = None,
     allow_synthetic_fallback: bool = False,
-    sensor_pad_offset_m: float = 0.01156,
-    radial_bias_m: float = 0.0,
+    sensor_pad_offset_m: float = 0.0171,
+    radial_bias_m: float = -0.010,
     diag_out: dict[str, Any] | None = None,
 ) -> list[GraspCandidate]:
     """Full point-cloud oblique side-body grasp planner for upright hollow cups (ported from cup_grasp_utils)."""
@@ -687,6 +687,34 @@ def estimate_sidecup_grasps(
     if depth_m is not None and meta is not None and float(meta.fx) > 1.0:
         h, w = depth_m.shape[:2]
         tgt_px = _target_pixel_mask(obj, seg_mask, (h, w), dilate_px=0)
+        if seg_mask is not None and int(np.count_nonzero(tgt_px)) >= 100:
+            try:
+                import cv2  # noqa: PLC0415
+
+                kernel = np.ones((3, 3), dtype=np.uint8)
+                eroded = cv2.erode(tgt_px.astype(np.uint8), kernel, iterations=2) > 0
+                if int(np.count_nonzero(eroded)) >= 80:
+                    tgt_px = eroded
+                else:
+                    eroded1 = cv2.erode(tgt_px.astype(np.uint8), kernel, iterations=1) > 0
+                    if int(np.count_nonzero(eroded1)) >= 80:
+                        tgt_px = eroded1
+            except Exception:
+                eroded = tgt_px.copy()
+                if h >= 3 and w >= 3:
+                    eroded[1:-1, 1:-1] = (
+                        tgt_px[1:-1, 1:-1]
+                        & tgt_px[:-2, 1:-1]
+                        & tgt_px[2:, 1:-1]
+                        & tgt_px[1:-1, :-2]
+                        & tgt_px[1:-1, 2:]
+                    )
+                    eroded[0, :] = False
+                    eroded[-1, :] = False
+                    eroded[:, 0] = False
+                    eroded[:, -1] = False
+                if int(np.count_nonzero(eroded)) >= 80:
+                    tgt_px = eroded
         pts_cam, us, vs = _build_camera_pointcloud(
             depth_m,
             meta,
@@ -714,9 +742,27 @@ def estimate_sidecup_grasps(
                 diag_out.update({"reason": "too_few_above_table_pts", "pts": int(len(pts_base))})
             return []
 
+        # 3D MAD outlier rejection in initial radial/lateral frame to suppress silhouette flying pixels
+        init_med_xy = np.median(pts_base[:, :2], axis=0)
+        init_norm = float(np.hypot(init_med_xy[0], init_med_xy[1]))
+        if init_norm >= 1e-4:
+            u_rad0 = init_med_xy / init_norm
+            u_lat0 = np.array([-u_rad0[1], u_rad0[0]], dtype=np.float64)
+            rad_all = pts_base[:, :2] @ u_rad0
+            lat_all = pts_base[:, :2] @ u_lat0
+            rad_med = float(np.median(rad_all))
+            lat_med = float(np.median(lat_all))
+            mad_rad = float(np.median(np.abs(rad_all - rad_med)))
+            mad_lat = float(np.median(np.abs(lat_all - lat_med)))
+            rad_tol = max(0.055, 3.0 * 1.4826 * mad_rad)
+            lat_tol = max(0.055, 3.0 * 1.4826 * mad_lat)
+            inliers = (np.abs(rad_all - rad_med) <= rad_tol) & (np.abs(lat_all - lat_med) <= lat_tol)
+            if int(np.count_nonzero(inliers)) >= 30:
+                pts_base = pts_base[inliers]
+
         z_vals = pts_base[:, 2]
         z_lo = max(0.0, float(np.percentile(z_vals, 5)))
-        z_hi = float(np.percentile(z_vals, 98))
+        z_hi = float(np.percentile(z_vals, 95))
         cup_height = z_hi - z_lo
         if cup_height < 0.055:
             if diag_out is not None:
@@ -741,15 +787,19 @@ def estimate_sidecup_grasps(
         lat_lo = float(np.percentile(lat_proj, 5))
         lat_hi = float(np.percentile(lat_proj, 95))
         mid_width = lat_hi - lat_lo
-        if mid_width > 0.087:
+        if mid_width > 0.092:
             if diag_out is not None:
                 diag_out.update({"reason": "cup_too_wide", "mid_width_m": round(mid_width, 4)})
             return []
 
         est_radius = float(np.clip(0.5 * mid_width, 0.022, 0.044))
-        r_front = float(np.percentile(rad_proj, 3))
-        r_center = r_front + est_radius + float(radial_bias_m)
         lat_center = 0.5 * (lat_lo + lat_hi)
+        center_strip = rad_proj[np.abs(lat_proj - lat_center) <= max(0.012, 0.40 * est_radius)]
+        if len(center_strip) >= 12:
+            r_front = float(np.percentile(center_strip, 15))
+        else:
+            r_front = float(np.percentile(rad_proj, 10))
+        r_center = r_front + est_radius + float(radial_bias_m)
         center_xy = r_center * u_rad + lat_center * u_lat
         cx, cy = float(center_xy[0]), float(center_xy[1])
         cz = max(max(0.042, min_grasp_z), z_lo + 0.52 * cup_height)
@@ -757,7 +807,8 @@ def estimate_sidecup_grasps(
         pre_off = 0.090
         ret_off = 0.100
 
-        for pitch in (0.35, 0.50, 0.65, 0.80):
+        canonical_pitch = 0.50  # 28.6 deg unified preferred pitch across table positions
+        for pitch in (canonical_pitch, 0.44, 0.56, 0.38, 0.64, 0.76):
             ax = math.cos(yaw) * math.cos(pitch)
             ay = math.sin(yaw) * math.cos(pitch)
             az = -math.sin(pitch)
@@ -766,16 +817,16 @@ def estimate_sidecup_grasps(
             tz = cz - float(sensor_pad_offset_m) * az
             pre = (round(tx - pre_off * ax, 4), round(ty - pre_off * ay, 4), round(tz - pre_off * az, 4))
             grp = (round(tx, 4), round(ty, 4), round(tz, 4))
-            ret = (round(tx, 4), round(ty, 4), round(min(0.48, tz + ret_off), 4))
+            ret = (round(tx, 4), round(ty, 4), round(min(0.50, tz + ret_off), 4))
             if not all(
-                0.08 <= p[0] <= 0.60 and -0.40 <= p[1] <= 0.40 and min_grasp_z <= p[2] <= 0.50
+                0.08 <= p[0] <= 0.65 and -0.42 <= p[1] <= 0.42 and min_grasp_z <= p[2] <= 0.52
                 for p in (pre, grp, ret)
             ):
                 continue
-            if math.hypot(grp[0], grp[1]) > 0.58:
+            if math.hypot(grp[0], grp[1]) > 0.62:
                 continue
             quat = _pitch_quat_wxyz(pitch, yaw)
-            score = round(0.95 - 0.06 * pitch + 0.10 * clear_bonus, 4)
+            score = round(0.98 - 0.14 * abs(pitch - canonical_pitch) + 0.05 * clear_bonus, 4)
             candidates.append(
                 GraspCandidate(
                     grasp_id=f"sidecup_{uuid.uuid4().hex[:6]}",
@@ -808,7 +859,8 @@ def estimate_sidecup_grasps(
         ux, uy = cx / r_xy, cy / r_xy
         cup_center = (cx + 0.012 * ux, cy + 0.012 * uy, max(min_grasp_z + 0.015, cz + 0.01))
         yaw = math.atan2(uy, ux)
-        for pitch in (0.45, 0.60, 0.75, 0.90):
+        canonical_pitch = 0.50
+        for pitch in (canonical_pitch, 0.44, 0.56, 0.68):
             quat = _pitch_quat_wxyz(pitch, yaw)
             pre = (
                 round(cup_center[0] - 0.08 * math.cos(pitch) * ux, 4),
@@ -817,7 +869,7 @@ def estimate_sidecup_grasps(
             )
             grp = (round(cup_center[0], 4), round(cup_center[1], 4), round(cup_center[2], 4))
             ret = (round(cup_center[0], 4), round(cup_center[1], 4), round(min(0.45, cup_center[2] + 0.11), 4))
-            score = round(0.90 - 0.05 * pitch + 0.10 * clear_bonus, 4)
+            score = round(0.94 - 0.14 * abs(pitch - canonical_pitch) + 0.05 * clear_bonus, 4)
             candidates.append(
                 GraspCandidate(
                     grasp_id=f"sidecup_{uuid.uuid4().hex[:6]}",
@@ -838,6 +890,7 @@ def estimate_sidecup_grasps(
 
 _GRASPNET_LOCK = threading.RLock()
 _GRASPNET_NET: Any = None
+_GRASPNET_LAST_USED: float = 0.0
 
 
 def _resolve_graspnet_paths() -> tuple[Path, Path]:
@@ -896,6 +949,8 @@ def _ensure_graspnet_loaded() -> Any:
         net.load_state_dict(checkpoint["model_state_dict"])
         net.eval()
         _GRASPNET_NET = net
+        global _GRASPNET_LAST_USED
+        _GRASPNET_LAST_USED = time.monotonic()
         return _GRASPNET_NET
 
 
@@ -911,6 +966,8 @@ def estimate_graspnet_grasps(
     v13_pad_offset_m: float = 0.0,
 ) -> list[GraspCandidate]:
     """Estimate 6-DoF collision-checked parallel-jaw grasps via GraspNet-baseline."""
+    global _GRASPNET_LAST_USED
+    _GRASPNET_LAST_USED = time.monotonic()
     if depth_m is None or meta is None:
         raise AlgorithmUnavailableError("GraspNet 需要真实深度图与相机内参（请确认 wrist_rgbd 在线且非 mock 模式）")
     net = _ensure_graspnet_loaded()
@@ -1052,6 +1109,7 @@ def estimate_graspnet_grasps(
 
 _ANYGRASP_LOCK = threading.RLock()
 _ANYGRASP_DET: Any = None
+_ANYGRASP_LAST_USED: float = 0.0
 
 
 def _resolve_anygrasp_paths() -> tuple[Path, Path]:
@@ -1172,7 +1230,54 @@ def _ensure_anygrasp_loaded() -> Any:
                 f"AnyGrasp create_detector() 返回 None (Feature ID={fid})，请检查本机 License、Docker 网卡 MAC 与权重 {ckpt}"
             )
         _ANYGRASP_DET = det
+        global _ANYGRASP_LAST_USED
+        _ANYGRASP_LAST_USED = time.monotonic()
         return _ANYGRASP_DET
+
+
+def unload_deep_grasp_models(*, targets: tuple[str, ...] = ("graspnet", "anygrasp")) -> dict[str, bool]:
+    """Unload cached GraspNet / AnyGrasp GPU models and release CUDA cache."""
+    import gc  # noqa: PLC0415
+
+    global _GRASPNET_NET, _GRASPNET_LAST_USED, _ANYGRASP_DET, _ANYGRASP_LAST_USED
+    want = {str(t).strip().lower() for t in targets}
+    unloaded = {"graspnet": False, "anygrasp": False}
+    if "graspnet" in want:
+        with _GRASPNET_LOCK:
+            if _GRASPNET_NET is not None:
+                _GRASPNET_NET = None
+                _GRASPNET_LAST_USED = 0.0
+                unloaded["graspnet"] = True
+    if "anygrasp" in want:
+        with _ANYGRASP_LOCK:
+            if _ANYGRASP_DET is not None:
+                _ANYGRASP_DET = None
+                _ANYGRASP_LAST_USED = 0.0
+                unloaded["anygrasp"] = True
+    if any(unloaded.values()):
+        gc.collect()
+        if "torch" in sys.modules:
+            try:
+                tmod = sys.modules["torch"]
+                if hasattr(tmod, "cuda") and tmod.cuda.is_available():
+                    tmod.cuda.empty_cache()
+            except Exception:
+                pass
+    return unloaded
+
+
+def deep_grasp_models_status() -> dict[str, Any]:
+    now_m = time.monotonic()
+    with _GRASPNET_LOCK:
+        gn_loaded = _GRASPNET_NET is not None
+        gn_idle = round(max(0.0, now_m - _GRASPNET_LAST_USED), 1) if (gn_loaded and _GRASPNET_LAST_USED > 0.0) else (0.0 if gn_loaded else None)
+    with _ANYGRASP_LOCK:
+        ag_loaded = _ANYGRASP_DET is not None
+        ag_idle = round(max(0.0, now_m - _ANYGRASP_LAST_USED), 1) if (ag_loaded and _ANYGRASP_LAST_USED > 0.0) else (0.0 if ag_loaded else None)
+    return {
+        "graspnet": {"loaded": gn_loaded, "idle_s": gn_idle},
+        "anygrasp": {"loaded": ag_loaded, "idle_s": ag_idle},
+    }
 
 
 def estimate_anygrasp_grasps(
@@ -1187,6 +1292,8 @@ def estimate_anygrasp_grasps(
     v13_pad_offset_m: float = 0.0,
 ) -> list[GraspCandidate]:
     """Estimate collision-free 6-DoF grasps using AnyGrasp SDK + segmentation region steering."""
+    global _ANYGRASP_LAST_USED
+    _ANYGRASP_LAST_USED = time.monotonic()
     if depth_m is None or meta is None:
         raise AlgorithmUnavailableError("AnyGrasp 需要真实深度图与相机内参（请确认 wrist_rgbd 在线且非 mock 模式）")
     det = _ensure_anygrasp_loaded()

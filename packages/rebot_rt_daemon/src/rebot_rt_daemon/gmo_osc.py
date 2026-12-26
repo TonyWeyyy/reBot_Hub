@@ -105,8 +105,9 @@ class OperationalSpaceController:
         q_max: np.ndarray | None = None,
         dt_s: float = 0.005,
         gravity_override: np.ndarray | None = None,
+        orientation_wxyz=None,
     ) -> np.ndarray:
-        tcp_pos, _, J = self.dyn.fk_and_jacobian(q)
+        tcp_pos, tcp_rot, J = self.dyn.fk_and_jacobian(q)
         M, c_dq, g_dyn = self.dyn.mass_matrix_and_coriolis(q, dq)
         g = np.asarray(gravity_override, dtype=np.float64) if gravity_override is not None else g_dyn
 
@@ -135,6 +136,12 @@ class OperationalSpaceController:
         f_task = kp_xyz * pos_err - kd_xyz * v_pos + f_ff
 
         tau_task = J_pos.T @ f_task
+        if orientation_wxyz is not None:
+            error = _quat_wxyz_to_mat3(orientation_wxyz) @ tcp_rot.T
+            skew = (error - error.T) * .5
+            axis = skew[[2, 0, 1], [1, 2, 0]]
+            moment = np.clip(3. * axis - .35 * (J[3:] @ dq), -.5, .5)
+            tau_task += J[3:].T @ moment
 
         # Dynamically consistent nullspace posture & wrist orientation damping
         M_inv = np.linalg.inv(M + 1e-4 * np.eye(6))

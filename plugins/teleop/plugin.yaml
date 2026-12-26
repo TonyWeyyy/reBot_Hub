@@ -1,5 +1,5 @@
 bundle_id: "teleop"
-version: "0.2.0"
+version: "0.3.0"
 entrypoint: "rebot_teleop_plugins:register_plugins"
 plugins:
   - teleop.delta_jog
@@ -10,4 +10,7 @@ plugins:
   - teleop.device_step
   - teleop.digital_twin_v15
   - teleop.tcp_pivot_orbit
+  - teach.drag_session
+  - teach.replay_path
   - visual_servo.palm_follow_v14
+  - utility.wait

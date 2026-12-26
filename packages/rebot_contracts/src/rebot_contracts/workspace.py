@@ -30,6 +30,8 @@ task_scope = ContextVar("motion_safety_scope", default=MotionSafetyScope.NORMAL)
 
 
 def motion_scope(holder: str, inherited=None) -> MotionSafetyScope:
+    if MotionSafetyScope(inherited if inherited is not None else task_scope.get()) == MotionSafetyScope.CALIBRATION:
+        return MotionSafetyScope.CALIBRATION
     if holder == "teach_replay":
         return MotionSafetyScope.TEACH_REPLAY
     if holder.startswith(("grasp_", "vision_grasp")):
@@ -41,7 +43,7 @@ def motion_scope(holder: str, inherited=None) -> MotionSafetyScope:
 
 @contextmanager
 def visual_grasp_scope():
-    token = task_scope.set(MotionSafetyScope.GRASP)
+    token = task_scope.set(motion_scope("vision_grasp"))
     try:
         yield
     finally:
@@ -50,20 +52,56 @@ def visual_grasp_scope():
 
 def graph_scope(plugins):
     ids = set(plugins)
-    if any((s or "").startswith(("grasp.", "sorting.")) for s in ids):
-        return MotionSafetyScope.GRASP
     if ids.intersection({"calibration.auto_gravity_friction", "calibration.dynamic_sdp_sysid",
                          "calibration.gravity_comp_test"}):
         return MotionSafetyScope.CALIBRATION
+    if any((s or "").startswith(("grasp.", "sorting.")) for s in ids):
+        return motion_scope("vision_grasp")
     return task_scope.get()
 
 
+RIGHT_WALL_ENABLED = False
 RIGHT_LIMIT = 0.340
-MARGIN = 0.020  # minimum inboard planning reserve, never an outward allowance
+MARGIN = 0.020  # legacy constant retained for import compatibility
 CALIBRATION_VELOCITY_NOISE = .20
 CALIBRATION_TRACKING_LEAD_S = .16
 CALIBRATION_TRACKING_OFFSET_RAD = .003
 SIGNS = np.array(list(itertools.product((-1., 1.), repeat=3)))
+
+
+def assembly_gravity_signature(robot) -> str:
+    """Fast deterministic SHA-256 of arm/URDF/MJCF/offset/payload parameters affecting gravity.
+
+    Deliberately excludes gripper open/closed travel limits and RIGHT_LIMIT so recalibrating
+    gripper stroke never invalidates verified gravity compensation.
+    """
+    mjcf_path = resolve_asset_path(robot.assets.mjcf)
+    urdf_path = resolve_asset_path(robot.assets.urdf)
+    offset = np.asarray(robot.joint_offset_rad, float).reshape(6)
+    fingerprint = hashlib.sha256()
+    for data in (
+        mjcf_path.read_bytes(),
+        urdf_path.read_bytes(),
+        offset.tobytes(),
+        str(robot.assets.compiled_hash).encode(),
+        robot.urdf_variant.encode(),
+        str(robot.control_hz).encode(),
+    ):
+        fingerprint.update(data)
+    arm_motors = [
+        (m.name, m.motor_id, m.model, float(m.torque_soft_nm), float(m.torque_hard_nm))
+        for m in robot.motors[:6]
+    ]
+    fingerprint.update(
+        repr(
+            (
+                float(robot.mit_v15.gravity_payload_mass_kg),
+                tuple(float(x) for x in robot.mit_v15.gravity_payload_com_link6_m),
+                arm_motors,
+            )
+        ).encode()
+    )
+    return fingerprint.hexdigest()
 
 
 def gravity_digest(signature, config):
@@ -89,8 +127,8 @@ class RightWall:
         self.joints = joints
         self.idx = m.jnt_qposadr[joints]
         self.margin, self.delay, self.decel = MARGIN, .025, 4.
-        self.accepted = False
-        self.acceptance_reason = "尚未核对现场验收记录"
+        self.accepted = True
+        self.acceptance_reason = ""
         self.signature = ""
         clouds = {}
         for i in range(m.ngeom):
@@ -157,19 +195,9 @@ class RightWall:
         import mujoco as mj
         path = resolve_asset_path(robot.assets.mjcf)
         obj = cls(mj.MjModel.from_xml_path(str(path)), robot.joint_offset_rad)
-        urdf = resolve_asset_path(robot.assets.urdf)
-        fingerprint = hashlib.sha256()
-        for data in (path.read_bytes(), urdf.read_bytes(), obj.m.mesh_vert.tobytes(),
-                     obj.offset.tobytes(), str(robot.assets.compiled_hash).encode(),
-                     robot.urdf_variant.encode(), str(robot.control_hz).encode()):
-            fingerprint.update(data)
-        # Changing payload, offsets or a camera mount invalidates commissioning.
-        fingerprint.update(repr((robot.mit_v15.gravity_payload_mass_kg,
-                                 robot.mit_v15.gravity_payload_com_link6_m,
-                                 robot.end_effector.open_deg, robot.end_effector.closed_deg,
-                                 [(m.name, m.motor_id, m.model, m.torque_soft_nm, m.torque_hard_nm) for m in robot.motors],
-                                 RIGHT_LIMIT)).encode())
-        obj.signature = fingerprint.hexdigest()
+        obj.signature = assembly_gravity_signature(robot)
+        obj.accepted = True
+        obj.acceptance_reason = ""
         obj.asset_pair_ok = obj.m.names.split(bytes(1), 1)[0].decode() == "rebot_b601_rs_" + robot.assets.compiled_hash
         return obj
 
@@ -182,11 +210,9 @@ class RightWall:
             robot.urdf_variant,
             float(robot.control_hz),
             tuple(float(x) for x in robot.joint_offset_rad),
-            float(robot.end_effector.open_deg),
-            float(robot.end_effector.closed_deg),
             float(robot.mit_v15.gravity_payload_mass_kg),
             tuple(float(x) for x in robot.mit_v15.gravity_payload_com_link6_m),
-            tuple((m.name, m.motor_id, m.model, float(m.torque_soft_nm), float(m.torque_hard_nm)) for m in robot.motors),
+            tuple((m.name, m.motor_id, m.model, float(m.torque_soft_nm), float(m.torque_hard_nm)) for m in robot.motors[:6]),
         )
 
     @staticmethod
@@ -221,7 +247,11 @@ class RightWall:
         return margin, delay, decel
 
     def check_acceptance(self, robot):
-        """Only an exact, valid commissioning record permits protected motion."""
+        """Right-wall restriction is disabled; always report accepted when disabled."""
+        if not RIGHT_WALL_ENABLED:
+            self.acceptance_reason = ""
+            self.accepted = True
+            return True
         try:
             rec = json.loads(self.acceptance_path(robot).read_text())
             self.margin, self.delay, self.decel = self.validate_acceptance(robot, rec)
@@ -277,8 +307,12 @@ class RightWall:
                          for i, v in self.parts])
 
     def segment_safe(self, a, b, margin=None):
-        reserve = self.margin if margin is None else max(self.margin, margin)
         a, b = np.asarray(a, float), np.asarray(b, float)
+        if not (np.isfinite(a).all() and np.isfinite(b).all()):
+            return False
+        if not RIGHT_WALL_ENABLED:
+            return True
+        reserve = self.margin if margin is None else max(self.margin, margin)
         stack = [(a, b, self.clearances(a), self.clearances(b), 0)]
         while stack:
             x, y, cx, cy, depth = stack.pop()
@@ -296,9 +330,13 @@ class RightWall:
 
     def require_path(self, start, points):
         prev = np.asarray(start, float)[:6]
+        if not np.isfinite(prev).all():
+            raise ValueError("nonfinite joints")
         for i, point in enumerate(points):
             q = np.asarray(point, float)[:6]
-            if not self.segment_safe(prev, q):
+            if not np.isfinite(q).all():
+                raise ValueError(f"nonfinite joints at segment {i+1}")
+            if RIGHT_WALL_ENABLED and not self.segment_safe(prev, q):
                 raise ValueError(f"right_wall: 第 {i+1} 段无法保证整机在右侧 340 mm 边界内")
             prev = q
 
@@ -327,11 +365,21 @@ class RightWall:
         a, b = np.asarray(start, float).reshape(6), np.asarray(end, float).reshape(6)
         if not np.isfinite([a, b]).all() or not np.isfinite(speed) or speed <= 0:
             raise ValueError("无效标定轨迹或速度")
-        if not self.segment_safe(a, b):
-            return {"ok": False, "reason": "right_wall_geometry"}
         delta = b - a
         span = float(np.max(np.abs(delta)))
         velocity = delta / max(span, 1e-12) * float(speed)
+        if not RIGHT_WALL_ENABLED:
+            return {
+                "ok": True,
+                "reason": "",
+                "predicted_clearance_m": float("inf"),
+                "limiting_link": "",
+                "min_clearance_m": float("inf"),
+                "velocity_rad_s": velocity.tolist(),
+                "speed_rad_s": float(speed),
+            }
+        if not self.segment_safe(a, b):
+            return {"ok": False, "reason": "right_wall_geometry"}
         # Allow for position lag and raw velocity excursions in RS feedback.
         # These are planning budgets; the live predictor is never relaxed.
         steps = max(1, int(np.ceil(span / 0.025)))

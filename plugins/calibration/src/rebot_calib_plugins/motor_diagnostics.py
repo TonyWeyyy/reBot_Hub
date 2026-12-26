@@ -1150,12 +1150,13 @@ class MotorDiagnosticsService:
                 source = "real_can"
             else:
                 # Return accurate live/cached simulated parameter value
-                name = next((p["name"] for p in ROBSTRIDE_PARAM_CATALOG if p["addr"] == param_addr), f"0x{param_addr:04X}")
-                if card is not None and param_addr == 0x7019:
+                _cat = get_damiao_register_catalog() if v == "damiao" else ROBSTRIDE_PARAM_CATALOG
+                name = next((p["name"] for p in _cat if p["addr"] == param_addr), f"0x{param_addr:04X}")
+                if v == "robstride" and card is not None and param_addr == 0x7019:
                     val = round(card.pos_rad, 5)
-                elif card is not None and param_addr == 0x701B:
+                elif v == "robstride" and card is not None and param_addr == 0x701B:
                     val = round(card.vel_rad_s, 4)
-                elif card is not None and param_addr == 0x701C:
+                elif v == "robstride" and card is not None and param_addr == 0x701C:
                     val = round(card.vbus_v, 2)
                 elif card is not None and name in card.params:
                     val = card.params[name]
@@ -1358,7 +1359,7 @@ class MotorDiagnosticsService:
                         elif action == "store_params":
                             m.store_parameters()
                         elif action in ("enable", "move"):
-                            raise RuntimeError("单电机缺少全臂反馈，禁止绕过 RT 右侧安全保护")
+                            raise RuntimeError("单电机缺少全臂反馈，禁止绕过 RT 整机安全保护")
                         elif action in ("disable", "stop"):
                             m.disable()
                             card.enabled = False

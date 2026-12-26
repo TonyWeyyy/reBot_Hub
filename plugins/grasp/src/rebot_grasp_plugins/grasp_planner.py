@@ -9,6 +9,11 @@ from typing import Any
 import numpy as np
 from rebot_contracts import DetectedObject, GraspCandidate, log_hub_event
 from rebot_core import PluginExecutionContext, PluginResult
+from rebot_core.vision_grasp_config import (
+    ORIGINAL_CUP_GRASP_XYZ_OFFSET_M,
+    ORIGINAL_CUP_RADIAL_BIAS_M,
+    ORIGINAL_CUP_SENSOR_PAD_OFFSET_M,
+)
 
 from .deep_grasp_estimators import (
     AlgorithmUnavailableError,
@@ -49,6 +54,27 @@ V13_PAD_MAX_X = 0.02306
 V13_TIP_X = 0.02406
 
 
+def _finite_candidate(c):
+    return (np.isfinite([*c.pregrasp_pos_m, *c.grasp_pos_m, *c.retreat_pos_m,
+                         *c.quat_wxyz, c.score, c.width_m]).all()
+            and np.linalg.norm(c.quat_wxyz) > 1e-8 and c.width_m >= 0)
+
+
+def _clearance_margin(ik, knots, candidate, ctx):
+    # Only a tie-breaker. It never overrides the path and collision checks.
+    clearance = min(_obstacle_clearance_score(point, ctx) for point in
+                    (candidate.pregrasp_pos_m, candidate.grasp_pos_m, candidate.retreat_pos_m))
+    if not hasattr(ik, "q_min") or not hasattr(ik, "q_max"):
+        return clearance
+    low, high = np.asarray(ik.q_min), np.asarray(ik.q_max)
+    q = np.asarray(knots)
+    if q.ndim != 2 or low.shape != q.shape[1:] or high.shape != low.shape:
+        return clearance
+    span = np.maximum(high - low, 1e-8)
+    margin = np.minimum(q - low, high - q) / span
+    return clearance + float(np.clip(2 * margin.min(), 0, 1))
+
+
 def _select_target_object(
     ctx: PluginExecutionContext,
     target_query: str,
@@ -64,6 +90,18 @@ def _select_target_object(
         if non_dest:
             return non_dest[0]
     return objs[0]
+
+
+def target_position_issue(obj, robot):
+    """Filter depth/extrinsic outliers. TCP workspace and IK are checked separately."""
+    xyz = np.asarray(obj.position_base_m, dtype=float)
+    bounds = robot.safety_shield
+    if (xyz.shape != (3,) or not np.isfinite(xyz).all() or not np.any(xyz)
+            or np.any(xyz < np.asarray(bounds.workspace_min_m) - .15)
+            or np.any(xyz > np.asarray(bounds.workspace_max_m) + .15)
+            or np.linalg.norm(xyz[:2]) > bounds.workspace_max_radius_m + .15):
+        return f"目标基座坐标异常 {xyz.tolist()} m，请检查深度图和手眼标定"
+    return ""
 
 
 def plan_grasp_candidates(
@@ -87,7 +125,21 @@ def plan_grasp_candidates(
         exclude_dest = str(cfg_snap.get("destination") or "").strip().lower()
 
     target_obj = _select_target_object(ctx, target_query, exclude_dest)
+    expected = params.get("expected_object")
+    if expected and (target_obj is None or expected != {
+            "id": target_obj.obj_id, "label": target_obj.label, "color": target_obj.color_tag}):
+        ctx.belief.update_grasps([])
+        ctx.belief.clear_twin_rehearsal()
+        return PluginResult(ok=False, error="target_changed", summary="目标编号或外观已变化，请重新选择")
+    if target_obj is not None and getattr(ctx.bridge, "backend_name", None) == "real":
+        issue = target_position_issue(target_obj, ctx.profile.primary_robot())
+        if issue:
+            ctx.belief.update_grasps([])
+            ctx.belief.clear_twin_rehearsal()
+            return PluginResult(ok=False, error="invalid_target_position", summary=issue)
     if target_obj is None:
+        ctx.belief.update_grasps([])
+        ctx.belief.clear_twin_rehearsal()
         if target_query and ctx.belief.detected_objects:
             seen_lbls = ", ".join(f"#{o.obj_id}:{o.label}" for o in ctx.belief.detected_objects[:8])
             summary_msg = f"未在当前画面找到目标 '{target_query}'（当前检测到: {seen_lbls}）"
@@ -120,9 +172,8 @@ def plan_grasp_candidates(
     ik = ChainedPinocchioIK(ctx.profile)
     shield_cfg = ctx.profile.primary_robot().safety_shield
     table_clearance_m = float(params.get("table_clearance_m", cfg_snap.get("table_clearance_m", shield_cfg.table_clearance_m)))
-    min_grasp_z = max(0.012, float(shield_cfg.table_z_m) + table_clearance_m)
-    grasp_xyz_off = np.asarray(params.get("grasp_xyz_offset_m", cfg_snap.get("grasp_xyz_offset_m", [0.0, 0.0, 0.0])), dtype=np.float64).reshape(3)
-    grasp_depth_bias_m = float(params.get("grasp_depth_bias_m", cfg_snap.get("grasp_depth_bias_m", 0.0)))
+    min_grasp_z = max(0.002, float(shield_cfg.table_z_m) + table_clearance_m)
+    is_cup_target = _is_cup_candidate_label(target_obj)
 
     cam_id = str(params.get("cam_id", "wrist_rgbd"))
     use_fusion = bool(params.get("use_depth_fusion", False))
@@ -134,15 +185,46 @@ def plan_grasp_candidates(
     depth_m = frame[1] if frame is not None else None
     meta = frame[2] if frame is not None else ctx.belief.camera_metas.get(cam_id)
     seg_mask = ctx.belief.get_detection_mask(target_obj.obj_id)
+    depth_fraction = None
+    if depth_m is not None and seg_mask is not None and np.shape(seg_mask) == np.shape(depth_m):
+        depth_samples = np.asarray(depth_m)[np.asarray(seg_mask, dtype=bool)]
+        if depth_samples.size:
+            depth_fraction = float(np.mean(np.isfinite(depth_samples) & (depth_samples > 0)))
     from rebot_contracts import v13 as _v13
     has_v13 = bool(_v13.installed(ctx.profile))
     # Align object midpoint onto SEN0705 fingertip pad center (+11.56 mm from gripper_end)
     v13_pad_offset_m = V13_PAD_CENTER_X if has_v13 else 0.0
 
+    # Strict isolation: cup targets use ONLY cup-specific parameters (original project 1:1 defaults);
+    # non-cup targets use ONLY general parameters. Never mix or stack both.
+    if is_cup_target:
+        comp_profile = "cup"
+        active_xyz_off = np.asarray(
+            params.get(
+                "cup_grasp_xyz_offset_m",
+                cfg_snap.get("cup_grasp_xyz_offset_m", ORIGINAL_CUP_GRASP_XYZ_OFFSET_M),
+            ),
+            dtype=np.float64,
+        ).reshape(3)
+        active_depth_bias_m = 0.0
+        cup_radial_bias_m = float(
+            params.get("cup_radial_bias_m", cfg_snap.get("cup_radial_bias_m", ORIGINAL_CUP_RADIAL_BIAS_M))
+        )
+        sidecup_pad_offset_m = ORIGINAL_CUP_SENSOR_PAD_OFFSET_M if has_v13 else 0.0
+    else:
+        comp_profile = "general"
+        active_xyz_off = np.asarray(
+            params.get("grasp_xyz_offset_m", cfg_snap.get("grasp_xyz_offset_m", [0.0, 0.0, 0.0])),
+            dtype=np.float64,
+        ).reshape(3)
+        active_depth_bias_m = float(params.get("grasp_depth_bias_m", cfg_snap.get("grasp_depth_bias_m", 0.0)))
+        cup_radial_bias_m = 0.0
+        sidecup_pad_offset_m = 0.0
+
     raw_candidates: list[GraspCandidate] = []
     sidecup_diag: dict[str, Any] = {}
     obb_diag: dict[str, Any] = {}
-    if use_sidecup and _is_cup_candidate_label(target_obj):
+    if use_sidecup and is_cup_target:
         raw_candidates.extend(
             estimate_sidecup_grasps(
                 target_obj,
@@ -152,8 +234,8 @@ def plan_grasp_candidates(
                 min_grasp_z=min_grasp_z,
                 obstacle_clear_fn=lambda p: _obstacle_clearance_score(p, ctx),
                 allow_synthetic_fallback=is_mock_sensors,
-                sensor_pad_offset_m=v13_pad_offset_m,
-                radial_bias_m=0.0,
+                sensor_pad_offset_m=sidecup_pad_offset_m,
+                radial_bias_m=cup_radial_bias_m,
                 diag_out=sidecup_diag,
             )
         )
@@ -215,8 +297,8 @@ def plan_grasp_candidates(
         alg_cands = []
 
     raw_candidates.extend(alg_cands)
-    # Apply user interactive XYZ compensation + depth bias + tip-aware table clearance
-    if float(np.linalg.norm(grasp_xyz_off)) > 1e-6 or abs(grasp_depth_bias_m) > 1e-6 or has_v13:
+    # Apply active XYZ compensation (strictly isolated cup vs general) + depth bias + tip-aware table clearance
+    if float(np.linalg.norm(active_xyz_off)) > 1e-6 or abs(active_depth_bias_m) > 1e-6 or has_v13:
         adjusted_cands: list[GraspCandidate] = []
         table_floor_tip = float(shield_cfg.table_z_m) + table_clearance_m
         for cand in raw_candidates:
@@ -230,7 +312,24 @@ def plan_grasp_candidates(
                 ],
                 dtype=np.float64,
             )
-            delta = grasp_xyz_off + tcp_x * grasp_depth_bias_m
+            if comp_profile == "cup":
+                r_xy = math.hypot(float(tcp_x[0]), float(tcp_x[1]))
+                if r_xy > 1e-4:
+                    u_rad = np.array([float(tcp_x[0]) / r_xy, float(tcp_x[1]) / r_xy, 0.0], dtype=np.float64)
+                else:
+                    g_xy = max(1e-4, math.hypot(float(cand.grasp_pos_m[0]), float(cand.grasp_pos_m[1])))
+                    u_rad = np.array(
+                        [float(cand.grasp_pos_m[0]) / g_xy, float(cand.grasp_pos_m[1]) / g_xy, 0.0],
+                        dtype=np.float64,
+                    )
+                u_lat = np.array([-u_rad[1], u_rad[0], 0.0], dtype=np.float64)
+                delta = (
+                    active_xyz_off[0] * u_rad
+                    + active_xyz_off[1] * u_lat
+                    + np.array([0.0, 0.0, active_xyz_off[2]], dtype=np.float64)
+                )
+            else:
+                delta = active_xyz_off + tcp_x * active_depth_bias_m
             gp = np.asarray(cand.grasp_pos_m, dtype=np.float64) + delta
             # Tip-aware clearance: p_tcp.z + V13_TIP_X * tcp_x.z >= table_z + table_clearance_m
             tip_ext = V13_TIP_X if has_v13 else 0.0
@@ -251,6 +350,7 @@ def plan_grasp_candidates(
                 )
             )
         raw_candidates = adjusted_cands
+    raw_candidates = [c for c in raw_candidates if _finite_candidate(c)]
     raw_count = len(raw_candidates)
     if not raw_candidates:
         if vis_out:
@@ -325,7 +425,8 @@ def plan_grasp_candidates(
                     pos_tol_m=pos_tol,
                     rot_tol_rad=rot_tol,
                 )
-                if ok_ch:
+                if (ok_ch and len(cand_knots) == 3 and np.isfinite(err_pos)
+                        and np.isfinite(cand_knots).all()):
                     trv = joint_travel_cost(st.q_act_rad, cand_knots)
                     if best_knots is None or trv < best_travel:
                         best_knots = cand_knots
@@ -334,9 +435,13 @@ def plan_grasp_candidates(
                         best_travel = trv
             if best_knots is not None:
                 cand_use = cand if best_quat == cand.quat_wxyz else cand.model_copy(update={"quat_wxyz": best_quat})
-                R_g = quat_wxyz_to_rot(cand_use.quat_wxyz)
-                tilt_deg = float(np.degrees(np.arccos(np.clip(float(np.dot(R_g[:, 0], [0.0, 0.0, -1.0])), -1.0, 1.0))))
-                composite = float(cand_use.score) - 0.05 * (tilt_deg / 90.0) - 0.02 * best_travel
+                if cand_use.planner_layer == "sidecup":
+                    # SideCup ranks proximity to canonical 28.6 deg pitch highest; keep travel tie-break gentle.
+                    composite = float(cand_use.score) - 0.004 * best_travel
+                else:
+                    R_g = quat_wxyz_to_rot(cand_use.quat_wxyz)
+                    tilt_deg = float(np.degrees(np.arccos(np.clip(float(np.dot(R_g[:, 0], [0.0, 0.0, -1.0])), -1.0, 1.0))))
+                    composite = float(cand_use.score) - 0.05 * (tilt_deg / 90.0) - 0.02 * best_travel
                 ik_feasible.append((composite, cand_use, best_knots, best_err))
         if ik_feasible:
             break
@@ -361,13 +466,18 @@ def plan_grasp_candidates(
             },
         )
 
-    ik_feasible.sort(key=lambda item: item[0], reverse=True)
+    ik_feasible.sort(key=lambda item: (item[0], _clearance_margin(ik, item[2], item[1], ctx)),
+                     reverse=True)
     feasible_cands = [c for _, c, _, _ in ik_feasible]
     best_comp, best, knots, best_pos_err = ik_feasible[0]
     if vis_out:
         id_map = vis_out.get("cand_id_to_gg_idx") or {}
         vis_out["selected_grasp_idx"] = int(id_map.get(best.grasp_id, 0)) if best.planner_layer == vis_out.get("algorithm") else -1
         ctx.belief.update_grasp_vis_snapshot(vis_out)
+    if ctx.belief.get_object_by_id_or_label(target_obj.obj_id) != target_obj:
+        ctx.belief.update_grasps([])
+        ctx.belief.clear_twin_rehearsal()
+        return PluginResult(ok=False, error="target_changed", summary="规划期间目标已变化，请重新检测")
     ctx.belief.update_grasps(
         feasible_cands,
         best,
@@ -384,6 +494,7 @@ def plan_grasp_candidates(
             f"grasp={best.grasp_pos_m} pre={best.pregrasp_pos_m} ik_err={best_pos_err*1000:.1f}mm"
         ),
         data={
+            "depth_valid_fraction": depth_fraction,
             "target_label": target_obj.label,
             "target_pos_base_m": list(target_obj.position_base_m),
             "algorithm_requested": requested_alg,
@@ -395,6 +506,9 @@ def plan_grasp_candidates(
             "width_m": best.width_m,
             "ik_pos_err_mm": round(best_pos_err * 1000.0, 2),
             "composite_score": round(best_comp, 4),
+            "compensation_profile": comp_profile,
+            "applied_xyz_offset_m": [round(float(v), 4) for v in active_xyz_off],
+            "cup_radial_bias_m": round(cup_radial_bias_m, 4) if is_cup_target else None,
         },
     )
     return PluginResult(
@@ -408,8 +522,12 @@ def plan_grasp_candidates(
             "algorithm_requested": requested_alg,
             "algorithm_used": best.planner_layer,
             "use_sidecup": use_sidecup,
+            "compensation_profile": comp_profile,
+            "applied_xyz_offset_m": [round(float(v), 4) for v in active_xyz_off],
+            "cup_radial_bias_m": round(cup_radial_bias_m, 4) if is_cup_target else None,
             "raw_candidate_count": raw_count,
             "ik_feasible_count": len(feasible_cands),
+            "depth_valid_fraction": depth_fraction,
             "selected_grasp": best.model_dump(mode="json"),
             "candidates": [c.model_dump(mode="json") for c in feasible_cands],
         },

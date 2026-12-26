@@ -40,7 +40,7 @@ class PluginRuntimeSpec(BaseModel):
 class PluginManifest(BaseModel):
     id: str
     version: str = "0.1.0"
-    domain: Literal["calibration", "perception", "planning", "control", "teleop", "policy", "mlops", "rl", "simulation"]
+    domain: Literal["calibration", "perception", "planning", "control", "teleop", "policy", "mlops", "rl", "simulation", "utility"]
     archetype: PluginArchetype
     description: str = ""
     runtime: PluginRuntimeSpec = Field(default_factory=PluginRuntimeSpec)

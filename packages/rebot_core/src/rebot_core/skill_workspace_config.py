@@ -29,7 +29,7 @@ def _clamp_vec3(raw: Any, fallback: list[float]) -> list[float]:
         return list(fallback)
     return [
         round(max(0.10, min(0.50, vals[0])), 4),
-        round(max(-0.22, min(0.32, vals[1])), 4),
+        round(max(-0.38, min(0.42, vals[1])), 4),
         round(max(0.025, min(0.48, vals[2])), 4),
     ]
 
@@ -76,6 +76,8 @@ class SkillWorkspaceConfigStore:
         self._path = Path(config_path).expanduser() if config_path else default_skill_workspace_config_path()
         self._lock = threading.RLock()
         self._data: dict[str, Any] = {
+            "dynamic_grasp": {},
+            "contact_tasks": {},
             "patrol_waypoints": [
                 {"id": "wp_left", "name": "左视点", "pos_m": [0.24, 0.14, 0.26], "q_rad": None, "source": "preset"},
                 {"id": "wp_mid", "name": "中视点", "pos_m": [0.26, 0.0, 0.28], "q_rad": None, "source": "preset"},
@@ -138,7 +140,7 @@ class SkillWorkspaceConfigStore:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     return
-                for key in ("patrol_waypoints", "patrol_collision_torque_nm", "wipe_patch", "place_spot", "handover_pose", "handover_points", "default_handover_point_id", "panoramic_viewpoints"):
+                for key in ("dynamic_grasp", "contact_tasks", "patrol_waypoints", "patrol_collision_torque_nm", "wipe_patch", "place_spot", "handover_pose", "handover_points", "default_handover_point_id", "panoramic_viewpoints"):
                     if key in raw and raw[key] is not None:
                         if isinstance(self._data.get(key), dict) and isinstance(raw[key], dict):
                             self._data[key].update(raw[key])
@@ -159,8 +161,24 @@ class SkillWorkspaceConfigStore:
             return copy.deepcopy(self._data)
 
     # ── Patrol ────────────────────────────────────────────────────────────
+    def save_task_settings(self, key, settings):
+        if key not in ("dynamic_grasp", "contact_tasks"):
+            raise ValueError(key)
+        with self._lock:
+            self._data[key] = dict(settings)
+            self._save_unlocked()
+        return self.snapshot()[key]
+
+    def _clear_confirmation(self, task):
+        state = self._data.get("contact_tasks", {}).get(task)
+        if state:
+            state["confirmed"] = False
+            if task == "patrol":
+                state.update(resume_index=0, clearance_m=0.0)
+
     def update_patrol(self, *, collision_torque_nm: float | None = None, waypoints: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         with self._lock:
+            self._clear_confirmation("patrol")
             if collision_torque_nm is not None:
                 self._data["patrol_collision_torque_nm"] = round(max(1.2, min(6.0, float(collision_torque_nm))), 2)
             if isinstance(waypoints, list):
@@ -177,7 +195,7 @@ class SkillWorkspaceConfigStore:
                             "source": str(wp.get("source") or "custom"),
                         }
                     )
-                if cleaned:
+                if cleaned or not waypoints:
                     self._data["patrol_waypoints"] = cleaned
             self._save_unlocked()
             return self.snapshot()
@@ -196,6 +214,7 @@ class SkillWorkspaceConfigStore:
                     "source": "taught",
                 }
             )
+            self._clear_confirmation("patrol")
             self._data["patrol_waypoints"] = wps
             self._save_unlocked()
             return self.snapshot()
@@ -203,6 +222,7 @@ class SkillWorkspaceConfigStore:
     def remove_patrol_waypoint(self, wp_id: str) -> dict[str, Any]:
         with self._lock:
             wps = [w for w in (self._data.get("patrol_waypoints") or []) if w.get("id") != wp_id]
+            self._clear_confirmation("patrol")
             self._data["patrol_waypoints"] = wps
             self._save_unlocked()
             return self.snapshot()
@@ -226,6 +246,7 @@ class SkillWorkspaceConfigStore:
                 cur["has_taught_center"] = True
             elif "has_taught_center" in patch:
                 cur["has_taught_center"] = bool(patch["has_taught_center"])
+            self._clear_confirmation("wipe")
             self._data["wipe_patch"] = cur
             self._save_unlocked()
             return self.snapshot()
@@ -250,6 +271,7 @@ class SkillWorkspaceConfigStore:
                 cur["use_current_xy"] = False
             elif "has_taught_spot" in patch:
                 cur["has_taught_spot"] = bool(patch["has_taught_spot"])
+            self._clear_confirmation("place")
             self._data["place_spot"] = cur
             self._save_unlocked()
             return self.snapshot()
@@ -426,7 +448,7 @@ class SkillWorkspaceConfigStore:
     def update_panoramic_viewpoints(self, viewpoints: list[dict[str, Any]]) -> dict[str, Any]:
         with self._lock:
             cleaned: list[dict[str, Any]] = []
-            for idx, vp in enumerate(viewpoints[:5], start=1):
+            for idx, vp in enumerate(viewpoints[:8], start=1):
                 if not isinstance(vp, dict):
                     continue
                 q_ok = _validate_q6(vp["q_rad"])

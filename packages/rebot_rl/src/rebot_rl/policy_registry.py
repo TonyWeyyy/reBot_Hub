@@ -63,6 +63,22 @@ class RLPolicyPlugin(BasePlugin):
         q_sim = q_cur.copy()
         tactile_summary = np.zeros(6, dtype=np.float64)
 
+        robot = ctx.profile.primary_robot()
+        ee = robot.end_effector
+        grip_lo = min(float(ee.closed_deg), float(ee.open_deg))
+        grip_hi = max(float(ee.closed_deg), float(ee.open_deg))
+        q_lo = np.full(6, -2.8, dtype=np.float64)
+        q_hi = np.full(6, 2.8, dtype=np.float64)
+        ik_checker = None
+        try:
+            from rebot_grasp_plugins.ik_solver import ChainedPinocchioIK
+
+            ik_checker = ChainedPinocchioIK(ctx.profile)
+            q_lo = np.asarray(ik_checker.dyn.q_min, dtype=np.float64).reshape(6)
+            q_hi = np.asarray(ik_checker.dyn.q_max, dtype=np.float64).reshape(6)
+        except Exception:
+            pass
+
         for _ in range(steps):
             tcp = approximate_b601_fk(q_sim)
             obs = ObsBuilder.build(
@@ -76,11 +92,23 @@ class RLPolicyPlugin(BasePlugin):
             )
             raw_act = self._policy.predict(obs)
             safe_cmd, _, _ = self._safety.sanitize_action(raw_act, q_sim, tcp, 0.0)
-            q_sim = np.clip(q_sim + safe_cmd[:6], -2.8, 2.8)
-            grip = float(np.clip(grip + safe_cmd[6], 18.0, 100.0))
+            q_sim = np.clip(q_sim + safe_cmd[:6], q_lo, q_hi)
+            grip = float(np.clip(grip + safe_cmd[6], grip_lo, grip_hi))
             waypoints.append([round(float(v), 5) for v in q_sim])
             tcp_next = approximate_b601_fk(q_sim)
             tcp_path.append([round(float(v), 4) for v in tcp_next])
+
+        if ik_checker is None and ctx.bridge.backend_name == "real":
+            return PluginResult(ok=False, summary="缺少轨迹碰撞检查器", error="collision_checker_unavailable")
+        if ik_checker is not None and any(
+                not ik_checker.path_collision_free(a, b)
+                for a, b in zip([q_cur, *waypoints[:-1]], waypoints)):
+
+            return PluginResult(
+                ok=False,
+                summary=f"RL 策略轨迹未通过自碰撞检查: {ik_checker.last_collision}",
+                error="self_collision_blocked",
+            )
 
         final_dist = float(np.linalg.norm(approximate_b601_fk(q_sim) - target_xyz))
         dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN

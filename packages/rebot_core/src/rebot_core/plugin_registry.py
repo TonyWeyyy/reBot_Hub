@@ -277,6 +277,11 @@ class PluginRegistry:
             )
             return PluginResult(ok=False, summary=f"Unknown plugin: {plugin_id}", error="plugin_not_found")
 
+        if ctx.execution_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP) and hasattr(ctx.bridge, "plugin_camera_issue"):
+            issue = ctx.bridge.plugin_camera_issue(plugin_id, params)
+            if issue:
+                return PluginResult(ok=False, summary=issue, error="camera_unavailable")
+
         # Hard Sim/Real Isolation: NEVER allow SIM_RUN to energize or command real 48V motors!
         backend_name = str(getattr(ctx.bridge, "backend_name", "mujoco"))
         if (
@@ -355,6 +360,9 @@ class PluginRegistry:
                     data={"plugin_id": plugin_id, "mode": ctx.execution_mode.value},
                 )
                 return PluginResult(ok=False, summary=summary, error="real_motors_disabled")
+            from rebot_contracts.authorization import motion_approval
+            if getattr(ctx.bridge, "operator_required", False) and not motion_approval.get():
+                return PluginResult(ok=False, summary="请先在本机工作站确认", error="local_confirmation_required")
 
         physical_grasp = (backend_name == "real" and plugin_id in ("grasp.execute_pick", "grasp.execute_place")
                           and ctx.execution_mode in (ExecutionMode.REAL_AUTO, ExecutionMode.REAL_STEP))
@@ -406,49 +414,59 @@ class PluginRegistry:
                 )
             acquired_vram = True
 
-        try:
-            res = plugin.execute(ctx, call_params)
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            if res.shadow_trajectory:
-                ctx.belief.set_shadow_trajectory(res.shadow_trajectory, res.shadow_tcp_path)
-            if not res.ok:
-                if threading.current_thread().name != "rebot-world-watcher":
+        from rebot_contracts.hub_logging import log_context as _log_ctx
+        with _log_ctx(plugin_id=plugin_id):
+            try:
+                res = plugin.execute(ctx, call_params)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if res.shadow_trajectory:
+                    ctx.belief.set_shadow_trajectory(res.shadow_trajectory, res.shadow_tcp_path)
+                if not res.ok:
+                    if threading.current_thread().name != "rebot-world-watcher":
+                        log_hub_event(
+                            "plugin",
+                            "plugin_failed",
+                            level="ERROR",
+                            summary=f"Plugin {plugin_id} returned ok=False ({elapsed_ms}ms): {res.summary or res.error}",
+                            reason_code=str(res.error or "plugin_failed")[:80],
+                            duration_ms=elapsed_ms,
+                            plugin_id=plugin_id,
+                            data={
+                                "plugin_id": plugin_id,
+                                "mode": ctx.execution_mode.value,
+                                "elapsed_ms": elapsed_ms,
+                                "error": res.error,
+                                "params": call_params,
+                            },
+                        )
+                elif (
+                    plugin.manifest.risk_tier != RiskTier.L0_READONLY
+                    and threading.current_thread().name != "rebot-world-watcher"
+                ):
                     log_hub_event(
                         "plugin",
-                        "plugin_failed",
-                        level="ERROR",
-                        summary=f"Plugin {plugin_id} returned ok=False ({elapsed_ms}ms): {res.summary or res.error}",
-                        data={
-                            "plugin_id": plugin_id,
-                            "mode": ctx.execution_mode.value,
-                            "elapsed_ms": elapsed_ms,
-                            "error": res.error,
-                            "params": call_params,
-                        },
+                        "plugin_ok",
+                        level="INFO",
+                        summary=f"Plugin {plugin_id} succeeded ({elapsed_ms}ms): {res.summary}",
+                        duration_ms=elapsed_ms,
+                        plugin_id=plugin_id,
+                        data={"plugin_id": plugin_id, "mode": ctx.execution_mode.value, "elapsed_ms": elapsed_ms},
                     )
-            elif (
-                plugin.manifest.risk_tier != RiskTier.L0_READONLY
-                and threading.current_thread().name != "rebot-world-watcher"
-            ):
+                return res
+            except Exception as exc:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 log_hub_event(
                     "plugin",
-                    "plugin_ok",
-                    level="INFO",
-                    summary=f"Plugin {plugin_id} succeeded ({elapsed_ms}ms): {res.summary}",
-                    data={"plugin_id": plugin_id, "mode": ctx.execution_mode.value, "elapsed_ms": elapsed_ms},
+                    "plugin_exception",
+                    level="ERROR",
+                    summary=f"Plugin {plugin_id} raised {type(exc).__name__} ({elapsed_ms}ms): {exc}",
+                    reason_code=f"plugin_exc_{type(exc).__name__}",
+                    duration_ms=elapsed_ms,
+                    plugin_id=plugin_id,
+                    data={"plugin_id": plugin_id, "mode": ctx.execution_mode.value, "params": dict(params or {})},
+                    exc=exc,
                 )
-            return res
-        except Exception as exc:
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            log_hub_event(
-                "plugin",
-                "plugin_exception",
-                level="ERROR",
-                summary=f"Plugin {plugin_id} raised {type(exc).__name__} ({elapsed_ms}ms): {exc}",
-                data={"plugin_id": plugin_id, "mode": ctx.execution_mode.value, "params": dict(params or {})},
-                exc=exc,
-            )
-            return PluginResult(ok=False, summary=f"Plugin {plugin_id} failed: {exc}", error=str(exc))
-        finally:
-            if acquired_vram:
-                ctx.vram.release_slot(plugin_id)
+                return PluginResult(ok=False, summary=f"Plugin {plugin_id} failed: {exc}", error=str(exc))
+            finally:
+                if acquired_vram:
+                    ctx.vram.release_slot(plugin_id)

@@ -109,9 +109,9 @@ def test_perception_grasp_sidecup_force_and_teleop_plugins_end_to_end(tmp_path: 
         r_cbf = reg.execute_plugin("force.cbf_filter_toggle", ctx, {"enabled": True, "margin_m": 0.05})
         assert r_cbf.ok and r_cbf.data["margin_m"] == 0.05
         r_wipe = reg.execute_plugin("force.constant_force_wipe", ctx, {"cycles": 1, "steps_per_cycle": 6})
-        assert r_wipe.ok
+        assert not r_wipe.ok and not r_wipe.data["contact_detected"]
         r_cplace = reg.execute_plugin("force.compliant_place", ctx, {"steps": 6})
-        assert r_cplace.ok
+        assert not r_cplace.ok and not r_cplace.data.get("released")
 
         # 5. Teleop safe jog & safe home
         r_jog = reg.execute_plugin("teleop.delta_jog", ctx, {"delta_q_rad": [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], "steps": 6})

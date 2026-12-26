@@ -7,26 +7,7 @@ global_safety:
   tactile_guard: true
   max_speed_rad_s: 0.30
 nodes:
-  - id: "cbf_on"
-    kind: "action"
-    plugin: "force.cbf_filter_toggle"
-    params:
-      enabled: true
-      margin_m: 0.04
-    next: "soft_down"
-  - id: "soft_down"
+  - id: "compliant_place"
     kind: "action"
     plugin: "force.compliant_place"
-    params:
-      use_current_xy: true
-      target_z_m: 0.04
-      stiffness_z: 80.0
-      contact_torque_nm: 2.2
-      down_force_n: 1.4
-    next: "retreat_ready"
-  - id: "retreat_ready"
-    kind: "action"
-    plugin: "teleop.move_ready"
-    params:
-      use_vision_obs_pose: true
-      max_speed_rad_s: 0.35
+    params: {}

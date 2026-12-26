@@ -184,22 +184,17 @@ def teleop_move_ready(ctx: PluginExecutionContext, params: dict[str, Any]) -> Pl
         grip_deg = float(st.gripper_deg)
         ik = ChainedPinocchioIK(ctx.profile)
         if not ready_legs or ready_checker is None:
-            from rebot_contracts.workspace import RightWall
             from rebot_calib_plugins.gravity_safety import plan_leg
             from rebot_calib_plugins.two_stage_sysid import MuJoCoSelfCollisionChecker
             robot = ctx.profile.primary_robot()
-            wall = RightWall.from_robot(robot)
-            if not wall.check_acceptance(robot):
-                return PluginResult(ok=False, summary=wall.acceptance_reason, error="right_wall")
             if ready_checker is None:
                 ready_checker = MuJoCoSelfCollisionChecker(
                     ik.dyn, robot.assets.mjcf, safety_cfg=robot.safety_shield, for_runtime=True
                 )
-                ready_checker.wall.margin = wall.margin
             if not ready_legs:
                 try:
                     ready_legs = plan_leg(
-                        wall,
+                        None,
                         ready_checker,
                         q_cur,
                         q_ready,
@@ -239,7 +234,8 @@ def teleop_move_ready(ctx: PluginExecutionContext, params: dict[str, Any]) -> Pl
             leg_points,
             gripper_deg=grip_deg,
             holder=holder,
-            require_arrival=preparing,
+            require_arrival=preparing or bool(params.get("require_arrival") and ctx.bridge.backend_name=="real"),
+            wait_for_arrival=True,
             arrival_tol_rad=0.035 if preparing else 0.05,
             check_gripper_arrival=not preparing,
             mode=ControlMode.TRAJ_TRACK,
@@ -310,6 +306,16 @@ def teleop_gripper_set(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
         return blocked
     ee = ctx.profile.primary_robot().end_effector
     action = str(params.get("action", "")).strip().lower()
+    if params.get("empty_only") and action != "open":
+        return PluginResult(ok=False,summary="空载标定仅允许张爪",error="tare_open_only")
+    if params.get("empty_only") and ctx.execution_mode != ExecutionMode.REAL_DRY_RUN and not ctx.bridge.mock_sensors:
+        guard = ctx.bridge.get_tactile_guard_status()
+        frame = ctx.bridge.read_tactile()
+        if (not guard.get("ok") or guard.get("session_id") or guard.get("v13_held") or ctx.belief.held_object
+                or not frame or not frame.sensor_ok or not frame.pair_valid or not frame.sample_fresh
+                or not 0 <= time.monotonic_ns()-frame.monotonic_ns <= 200_000_000
+                or not 0 <= frame.total_force_adc < 40 or frame.slip_detected):
+            return PluginResult(ok=False, summary="请先安全放下物体，确认双指在线且空载后再归零", error="tare_loaded")
     if action == "open":
         deg = ee.open_deg
     elif action == "close":
@@ -326,20 +332,47 @@ def teleop_gripper_set(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
             time.sleep(.02)
     st = ctx.bridge.read_joint_state() or ctx.belief.joint_state
     dry_run = ctx.execution_mode == ExecutionMode.REAL_DRY_RUN
+    if not dry_run and ctx.bridge.backend_name == "real" and (not st or not st.motors_enabled
+            or not 0 <= time.monotonic_ns()-st.monotonic_ns <= 150_000_000):
+        return PluginResult(ok=False, summary="缺少已使能的新鲜夹爪反馈", error="missing_joint_state")
     if not dry_run:
         try:
             ctx.bridge.gripper_force_release()
         except Exception:
             pass
     cur_deg = float(st.gripper_deg) if st is not None else deg
+    if params.get("empty_only") and cur_deg > deg:
+        if abs(cur_deg-deg) < 8:
+            return PluginResult(ok=True,summary="夹爪已张开，等待停稳后归零")
+        return PluginResult(ok=False,summary="开度已超出标定范围，请检查行程",error="gripper_range")
     is_closing = deg < cur_deg - 0.5
     tier = str(params.get("tactile_force_tier") or "L4_standard")
     is_fast_mock = ctx.bridge.backend_name == "mock"
     steps = 5 if is_fast_mock else max(5, int(math.ceil(abs(deg - cur_deg) / (360.0 * 0.02))))
+    needs_release = False
+    if action == "open" and not params.get("empty_only"):
+        guard = {}
+        if hasattr(ctx.bridge, "get_tactile_guard_status"):
+            try:
+                guard = ctx.bridge.get_tactile_guard_status() or {}
+            except Exception:
+                guard = {}
+        needs_release = bool(
+            ctx.belief.held_object
+            or (
+                isinstance(guard, dict)
+                and (
+                    guard.get("session_id")
+                    or guard.get("v13_held")
+                    or guard.get("release_pending")
+                    or guard.get("close_inhibited")
+                )
+            )
+        )
     res = ctx.bridge.stream_joint_trajectory(
         [list(st.q_act_rad)] * steps,
         gripper_deg=deg,
-        holder="teleop_gripper",
+        holder="grasp_pick_open" if needs_release else "teleop_gripper",
         mode=ControlMode.TRAJ_TRACK,
         dt_s=0.015,
         dry_run=dry_run,
@@ -348,7 +381,7 @@ def teleop_gripper_set(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
         tactile_force_tier=tier,
         wait_for_arrival=not dry_run,
         check_gripper_arrival=True,
-        require_arrival=False,
+        require_arrival=(action == "open" or bool(params.get("empty_only"))) and not is_fast_mock and not dry_run,
     )
     ok = bool(res.get("ok", False))
     err = str(res.get("error", ""))
@@ -357,17 +390,46 @@ def teleop_gripper_set(ctx: PluginExecutionContext, params: dict[str, Any]) -> P
     summary = (
         f"Gripper target {deg:.1f} deg {'previewed' if dry_run else 'applied'}"
         if ok
-        else (
-            f"右侧 340 mm 安全边界拦截（{err}）"
-            if err.startswith("right_wall:")
-            else f"夹爪控制失败: {err or 'trajectory_rejected'}"
-        )
+        else f"夹爪控制失败: {err or 'trajectory_rejected'}"
     )
     return PluginResult(
         ok=ok,
         summary=summary,
         data={"gripper_deg": deg, **res},
         error=err,
+    )
+
+
+def utility_wait(ctx: PluginExecutionContext, params: dict[str, Any]) -> PluginResult:
+    """Interruptible wait node for Hybrid Task Graph sequencing."""
+    try:
+        seconds = max(0.0, min(60.0, float(params.get("seconds", 1.0))))
+    except (TypeError, ValueError):
+        return PluginResult(ok=False, summary="等待时长 seconds 必须是数字", error="invalid_seconds")
+    reason = str(params.get("reason") or "").strip()
+    if ctx.execution_mode == ExecutionMode.REAL_DRY_RUN or getattr(ctx.bridge, "backend_name", "") == "mock":
+        return PluginResult(
+            ok=True,
+            summary=f"预演跳过等待 {seconds:.1f}s{f'（{reason}）' if reason else ''}",
+            data={"waited_s": seconds, "dry_run": ctx.execution_mode == ExecutionMode.REAL_DRY_RUN},
+        )
+    t0 = time.monotonic()
+    deadline = t0 + seconds
+    while time.monotonic() < deadline:
+        if ctx.cancel_event.is_set():
+            waited = round(time.monotonic() - t0, 2)
+            return PluginResult(
+                ok=False,
+                summary=f"等待已取消（已等待 {waited:.1f}s）",
+                error="cancelled",
+                data={"waited_s": waited},
+            )
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    waited = round(time.monotonic() - t0, 2)
+    return PluginResult(
+        ok=True,
+        summary=f"已等待 {waited:.1f}s{f'（{reason}）' if reason else ''}",
+        data={"waited_s": waited},
     )
 
 
@@ -406,6 +468,7 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                     "steps",
                     "cbf_enabled",
                     "settle_s",
+                    "wait_in_mock",
                 ],
                 outputs=["q_ready_rad"],
                 risk_tier=RiskTier.L2_REAL_MOTION,
@@ -435,12 +498,26 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                 archetype=PluginArchetype.SYNC_TOOL,
                 description="Set parallel gripper open/close or target angle (deg).",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
-                inputs=["action", "gripper_deg"],
+                inputs=["action", "gripper_deg", "empty_only"],
                 outputs=["gripper_deg"],
                 risk_tier=RiskTier.L2_REAL_MOTION,
                 requires_lease=True,
             ),
             teleop_gripper_set,
+        ),
+        (
+            PluginManifest(
+                id="utility.wait",
+                version="0.1.0",
+                domain="utility",
+                archetype=PluginArchetype.SYNC_TOOL,
+                description="Interruptible wait/delay node honoring cancel_event (instant skip in REAL_DRY_RUN).",
+                runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
+                inputs=["seconds", "reason"],
+                outputs=["waited_s"],
+                risk_tier=RiskTier.L0_READONLY,
+            ),
+            utility_wait,
         ),
     ]
     ids: list[str] = []

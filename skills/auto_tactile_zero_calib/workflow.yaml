@@ -11,6 +11,7 @@ nodes:
     plugin: "teleop.gripper_set"
     params:
       action: "open"
+      empty_only: true
     next: "tactile_zero"
   - id: "tactile_zero"
     kind: "action"

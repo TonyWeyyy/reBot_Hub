@@ -32,6 +32,7 @@ from rebot_contracts import (
 )
 from rebot_core import BeliefStore, CallablePlugin, PluginExecutionContext, PluginRegistry, PluginResult
 
+from .twin_hold import SupersededCheck, TwinHold
 from .tcp_pivot_controller import (
     VALID_TCP_PIVOT_PATTERNS,
     TcpPivotIKSolver,
@@ -108,8 +109,8 @@ class DigitalTwinTeleopV15Service:
             self._q_min = np.array([-2.78, -0.05, -0.05, -1.55, -1.55, -3.12], dtype=np.float64)
             self._q_max = np.array([2.78, 3.12, 3.12, 1.55, 1.55, 3.12], dtype=np.float64)
 
-        from .twin_hold import TwinHold
         self.operator = TwinHold(self)
+        self._last_rejection = ("", 0.)
         self._active = False
         self._mode: TwinMode = "MONITOR"
         self._armed = False
@@ -161,6 +162,16 @@ class DigitalTwinTeleopV15Service:
         self._pivot_rot_err_deg = 0.0
         self._capture_pivot_anchor(self._home_q)
 
+    def refresh_profile_config(self) -> None:
+        """Reload calibrated gripper bounds and home pose from the active HardwareProfile."""
+        with self._lock:
+            robot = self.profile.primary_robot()
+            self._home_q = np.asarray(robot.home_joints_rad or [0.0, 0.35, 0.37, 0.0, 0.0, 0.0], dtype=np.float64)
+            self._gripper_closed_deg = float(robot.end_effector.closed_deg)
+            self._gripper_open_deg = float(robot.end_effector.open_deg)
+            self._grip_lo = min(self._gripper_closed_deg, self._gripper_open_deg)
+            self._grip_hi = max(self._gripper_closed_deg, self._gripper_open_deg)
+
     def set_before_start_hook(self, hook: Callable[[], None]) -> None:
         self._on_before_start = hook
 
@@ -189,10 +200,10 @@ class DigitalTwinTeleopV15Service:
         lock_orientation: bool = True,
         R_ref: np.ndarray | None = None,
     ) -> tuple[np.ndarray, float]:
-        """Solve workspace-clamped 3D Pinocchio DLS IK respecting q_min/q_max, x >= 0.08, y >= -0.30, r <= 0.42m, z >= 0.05m."""
+        """Solve workspace-clamped 3D Pinocchio DLS IK respecting q_min/q_max, x >= 0.08, configured Y limits, r <= 0.42m, z >= 0.05m."""
         tgt = np.asarray(target_xyz, dtype=np.float64).reshape(3).copy()
         tgt[0] = max(0.08, float(tgt[0]))
-        tgt[1] = max(-0.30, float(tgt[1]))
+        tgt[1] = max(self.profile.primary_robot().safety_shield.workspace_min_m[1], float(tgt[1]))
         r_xy = math.hypot(float(tgt[0]), float(tgt[1]))
         if r_xy > 0.42:
             scale = 0.42 / r_xy
@@ -309,15 +320,41 @@ class DigitalTwinTeleopV15Service:
             except Exception:
                 pass
 
+    def _report_rejection(self, action, exc):
+        now = time.monotonic()
+        key = (action, str(exc))
+        if self._last_rejection[0] != key or now-self._last_rejection[1] > 2.:
+            self._last_rejection = key, now
+            log_hub_event("twin_v15", "operator_rejected", level="WARNING",
+                          summary=f"{action}: {exc}", data=dict(action=action, mode=self._mode,
+                          pulse_age_ms=self.operator.pulse_age_ms, measured_deg=self.operator.measured_deg,
+                          target_deg=self._gripper_des_deg))
+
     def operator_action(self, **req):
         with self._lock:
             tok = str(req.get("token") or "")
             action = str(req.get("action") or "")
+            # A tick fault can race the browser's last heartbeat and pointer-up. Keep
+            # the original diagnostic and never authorize a command on the old token.
+            if (not self.operator.token and not self._armed and not self._lease_id
+                    and action in ("pulse", "release", "leave") and tok
+                    and secrets.compare_digest(self.operator.ended_token, tok)):
+                if action == "pulse":
+                    return {"ok": False, "session_ended": True,
+                            "error": (self._last_error or "控制已停止") + "，请重新同步"}
+                return {"ok": True, "session_ended": True}
             was_holder = bool(self.operator.token and tok and secrets.compare_digest(self.operator.token, tok))
             try:
+                if (was_holder and action == "pulse" and not self._armed
+                        and self._arm_reason == "REACHED"):
+                    return {"ok": True, "completed": True}
                 result = self.operator.request(**req)
                 return {"ok": True, **result}
             except Exception as exc:
+                if isinstance(exc, SupersededCheck) or (action in ("start","run","preview","home")
+                        and self.operator.seq != req.get("seq")):
+                    return {"ok": False, "error": "操作已被取代", "superseded": True}
+                self._report_rejection(action, exc)
                 # v2.0 fix: preview rejections are non-destructive (keep checked/anchor intact and emit preview_warning).
                 if action == "preview":
                     return {"ok": False, "preview_warning": str(exc), "error": str(exc), "summary": str(exc)}
@@ -1081,6 +1118,7 @@ class DigitalTwinTeleopV15Service:
                     )
             except Exception as exc:
                 with self._lock:
+                    self._report_rejection("tick", exc)
                     self._last_error = str(exc)
                     if self.operator.real or self.operator.token:
                         self.operator.halt(str(exc), forget=True)
@@ -1099,6 +1137,8 @@ class DigitalTwinTeleopV15Service:
                 "mode": self._mode,
                 "armed": bool(self._armed),
                 "operator_synced": bool(self.operator.token),
+                "pulse_age_ms": self.operator.pulse_age_ms,
+                "measured_gripper_deg": self.operator.measured_deg,
                 "operator_live": bool(self.operator.live),
                 "q_des_rad": [round(float(x), 5) for x in self._q_des_rad],
                 "gripper_des_deg": round(float(self._gripper_des_deg), 2),

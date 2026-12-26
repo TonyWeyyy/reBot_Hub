@@ -86,9 +86,11 @@ def test_v13_four_stage_auto_stiffness_and_close_phase_slip_immunity() -> None:
             auto_probe=True,
         )
     assert guard.phase == "HOLDING" and d_h.settled is True
-    guard.step(TactileFrame(seq=120, sensor_ok=True, v13_verified=True, left_force_adc=300.0, right_force_adc=300.0, total_force_adc=600.0, peak_cell_adc=200.0, cop_left_rc=(1.5, 1.5), cop_right_rc=(1.5, 1.5), monotonic_ns=time.monotonic_ns()), g - 6.0, allow_centering=True, holding_in_air=True)
+    first = guard.step(TactileFrame(seq=120, sensor_ok=True, v13_verified=True, left_force_adc=300.0, right_force_adc=300.0, total_force_adc=600.0, peak_cell_adc=200.0, cop_left_rc=(1.5, 1.5), cop_right_rc=(1.5, 1.5), monotonic_ns=time.monotonic_ns()), g - 6.0, allow_centering=True, holding_in_air=True)
     d_slip = guard.step(TactileFrame(seq=121, sensor_ok=True, v13_verified=True, left_force_adc=300.0, right_force_adc=300.0, total_force_adc=600.0, peak_cell_adc=200.0, cop_left_rc=(1.5, 1.5), cop_right_rc=(1.5, 1.5), monotonic_ns=time.monotonic_ns()), g - 6.0, allow_centering=True, holding_in_air=True)
-    assert d_slip.slip_escalated is True and d_slip.reason == "slip_tighten" and d_slip.gripper_deg_cmd == pytest.approx(g - 7.5)
+    assert first.slip_escalated and first.reason == "slip_tighten", first
+    assert first.gripper_deg_cmd == pytest.approx(g - 7.0)
+    assert not d_slip.slip_escalated and d_slip.reason != "slip_tighten", d_slip
 
 
 def test_force_policy_auto_respects_fragility_ceilings() -> None:
@@ -146,7 +148,7 @@ def test_sensor_daemon_base_frame_handeye_comp_and_preserve_verified_tare() -> N
     sd._t_cam2tcp_cache[cam.cam_id] = T_c2t
     sd._t_comp_cache[cam.cam_id] = np.array([0.01, -0.02, 0.03])
     # Rotate TCP 90 deg about Z: TCP-frame comp would become [0.02, 0.01, 0.03], BASE-frame stays [0.01, -0.02, 0.03]
-    fake_st = SimpleNamespace(tcp_pos_m=(0.3, 0.1, 0.2), tcp_quat_wxyz=(np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)))
+    fake_st = SimpleNamespace(monotonic_ns=time.monotonic_ns(),tcp_pos_m=(0.3, 0.1, 0.2), tcp_quat_wxyz=(np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)))
     sd._shm_state_reader = SimpleNamespace(read=lambda: fake_st)
     T_out = np.asarray(sd._read_live_t_cam2base(cam), dtype=float).reshape(4, 4)
     np.testing.assert_allclose(T_out[:3, 3], [0.31, 0.08, 0.23], atol=1e-6)
@@ -250,7 +252,8 @@ def test_dynamic_sdp_single_tick_transient_can_hold_vs_double_tick_estop(tmp_pat
         rt.stop()
 
 
-def test_split_process_auto_mode_sync_and_pick_state_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("stepless", [False, True])
+def test_split_process_auto_mode_sync_and_pick_state_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stepless: bool) -> None:
     from rebot_contracts import ExecutionMode, GraspCandidate, JointState, LeaseInfo, RTCommandPacket, SafetyStatus
     from rebot_core import BeliefStore, PluginExecutionContext, VramSlotManager
     from rebot_grasp_plugins.tactile_pick_place import execute_tactile_pick
@@ -294,13 +297,18 @@ def test_split_process_auto_mode_sync_and_pick_state_reset(tmp_path: Path, monke
         def get_safety_status(self) -> SafetyStatus:
             return SafetyStatus(robot_id=rcfg.robot_id, motors_enabled=True)
 
+        closing = False
+
         def get_tactile_guard_status(self) -> dict:
+            if not self.closing:
+                return {"ok": True, "session_id": None, "v13_held": ""}
             rpc_polls["n"] += 1
             return {
                 "ok": True,
                 "phase": "HOLDING",
-                "auto_mode": True,
-                "auto_stiffness_done": True,
+                "auto_mode": stepless,
+                "auto_stiffness_done": stepless,
+                "session_id":"split" if stepless else None,
                 "auto_target_adc": 950.0,
                 "auto_peak_adc": 600.0,
                 "settled": True,
@@ -312,6 +320,7 @@ def test_split_process_auto_mode_sync_and_pick_state_reset(tmp_path: Path, monke
             }
 
         def acquire_motion_lease(self, holder: str, mode: ControlMode) -> LeaseInfo:
+            self.closing = holder == "grasp_pick_close"
             return LeaseInfo(lease_id="l_auto", holder=holder, robot_id=rcfg.robot_id, mode=mode)
 
         def release_motion_lease(self, _lid: str) -> SafetyStatus:
@@ -321,7 +330,7 @@ def test_split_process_auto_mode_sync_and_pick_state_reset(tmp_path: Path, monke
             pass
 
         def set_tactile_config(self, **_kw) -> dict:
-            return {"ok": True, "enabled": bool(_kw.get("enabled", False))}
+            return {"ok": True, "enabled": bool(_kw.get("enabled", False)), "session_id":"split"}
 
         def gripper_force_release(self) -> dict:
             return {"ok": True}
@@ -358,10 +367,13 @@ def test_split_process_auto_mode_sync_and_pick_state_reset(tmp_path: Path, monke
         vram=VramSlotManager(probe_gpu=False),
         execution_mode=ExecutionMode.REAL_AUTO,
     )
-    r_pick = execute_tactile_pick(pctx, {"target": "toy", "grasp_id": "g_auto_split"})
+    params = {"target":"toy","grasp_id":"g_auto_split"}
+    if stepless:
+        params["force_control_mode"] = "stepless"
+    r_pick = execute_tactile_pick(pctx, params)
     assert r_pick.ok is True, r_pick.summary
     assert rpc_polls["n"] >= 1
-    assert r_pick.data["close_reason"] == "verified_auto_stiffness_hold"
+    assert r_pick.data["close_reason"] == ("verified_auto_stiffness_hold" if stepless else "verified_dual_contact")
 
     # (b) ReBotRTDaemon RPC get_tactile_guard_status, acquire_lease("grasp_pick_close") reset, and explicit tier clears auto_mode
     rt = ReBotRTDaemon(

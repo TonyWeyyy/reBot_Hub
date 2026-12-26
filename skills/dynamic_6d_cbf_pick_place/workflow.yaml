@@ -1,0 +1,13 @@
+graph_id: skill_dynamic_6d_cbf_pick_place
+version: "1.0"
+robot_id: b601_rs_primary
+execution_mode: REAL_DRY_RUN
+global_safety:
+  cbf_enabled: true
+  tactile_guard: true
+  max_speed_rad_s: 0.35
+nodes:
+  - id: intercept
+    kind: action
+    plugin: grasp.dynamic_6d_cbf
+    params: {}

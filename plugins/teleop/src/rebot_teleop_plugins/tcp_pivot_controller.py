@@ -117,6 +117,7 @@ class TcpPivotPlanResult:
     max_rot_err_deg: float
     max_joint_jump_rad: float
     error: str = ""
+    lead_count: int = 0
 
 
 def _get_cached_dynamics(profile: HardwareProfile) -> Any:
@@ -547,6 +548,15 @@ def plan_tcp_pivot_orbit(
             or r_xy > max_r
         ):
             return f"workspace_violation(p_tcp={np.round(p_raw, 4).tolist()})"
+        v_r_xy = math.hypot(float(p_virt[0]), float(p_virt[1]))
+        if (
+            float(p_virt[0]) < float(ws_min[0])
+            or float(p_virt[0]) > float(ws_max[0])
+            or float(p_virt[1]) < float(ws_min[1])
+            or float(p_virt[1]) > float(ws_max[1])
+            or v_r_xy > max_r
+        ):
+            return f"virtual_tcp_workspace_violation(p_virt={np.round(p_virt, 4).tolist()})"
         if float(p_virt[2]) < z_floor:
             return f"virtual_tcp_below_table(z={float(p_virt[2]):.4f})"
         return None
@@ -682,6 +692,7 @@ def plan_tcp_pivot_orbit(
                 max_rot_err_deg=round(max_rot, 3),
                 max_joint_jump_rad=round(max_jump, 4),
                 error="",
+                lead_count=len(lead_q),
             )
 
         last_err = failed_reason
@@ -827,9 +838,9 @@ def teleop_tcp_pivot_orbit(ctx: PluginExecutionContext, params: dict[str, Any]) 
     if continuous:
         from .twin_teleop_v15 import get_active_twin_v15_service
 
-        if anchor_pos_m is not None and len(plan.q_traj) > 12:
+        if anchor_pos_m is not None and plan.lead_count > 0:
             lead_res = ctx.bridge.stream_joint_trajectory(
-                plan.q_traj[:12],
+                plan.q_traj[: plan.lead_count],
                 gripper_deg=target_grip_deg,
                 holder="teleop_tcp_pivot_lead",
                 mode=ControlMode.TRAJ_TRACK,

@@ -1,0 +1,102 @@
+.rb-task-cam {
+  display: grid;
+  gap: 9px;
+  font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rb-task-cam small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.rb-task-image {
+  position: relative;
+  line-height: 0;
+  background: var(--stage-bg);
+  border: 1px solid var(--border-etched);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.rb-task-image img {
+  width: 100%;
+  height: auto;
+  touch-action: none;
+  cursor: crosshair;
+}
+.rb-task-image:fullscreen {
+  margin: auto;
+  width: fit-content !important;
+  height: fit-content !important;
+}
+.rb-task-image:fullscreen img {
+  width: auto;
+  max-width: 100vw;
+  max-height: 100vh;
+}
+.rb-task-image button {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+}
+.rb-task-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr));
+  gap: 6px;
+}
+.rb-task-cam label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.rb-task-grid label {
+  align-items: stretch;
+  flex-direction: column;
+}
+.rb-task-cam :is(input:not([type="checkbox"]), select) {
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-card-solid);
+  color: var(--text);
+  border: 1px solid var(--border);
+  outline: none;
+  transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+.rb-task-cam :is(input:not([type="checkbox"]), select):focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.rb-task-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.rb-task-row [aria-pressed="true"] {
+  color: var(--primary-btn-fg);
+  background: var(--primary-btn-bg);
+  border-color: var(--primary-btn-bg);
+}
+.rb-task-cam progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.rb-grasp-steps {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  gap: 4px;
+  font-weight: 600;
+}
+.rb-route svg {
+  display: block;
+  margin: auto;
+  max-height: 156px;
+  width: 100%;
+  background: var(--bg-well);
+  border: 1px solid var(--border-etched);
+  border-radius: 8px;
+}

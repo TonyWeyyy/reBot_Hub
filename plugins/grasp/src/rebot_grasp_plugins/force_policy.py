@@ -9,7 +9,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rebot_contracts import ForceTier, get_assets_root
+from rebot_contracts import ForceTier, GraspPrior, get_assets_root, v13
+from rebot_core.vlm_service import VLMService
+
+_prior_service = VLMService()
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,15 @@ class GraspMemoryEntry:
     overshoot_releases: int = 0
     success: bool = True
     timestamp: str = ""
+    measured_stiffness_adc_per_mm: float | None = None
+    measured_weight_n: float | None = None
+    buckling_detected: bool = False
+    firmness_score: float | None = None
+    initial_tier: str = ""
+    escalations: int = 0
+    calibration_version: str = ""
+    size_3d_m: list[float] | None = None
+    failure_reason: str = ""
 
 
 def _norm_key(name: str) -> str:
@@ -152,6 +164,34 @@ class ForcePolicyMapper:
 
     def __init__(self, *, v13: bool = False):
         self.v13 = v13
+
+    def build_grasp_prior(self, label, size=None, *, explicit=None, memory=None, enabled=True, rgb=None):
+        prior = (
+            GraspPrior.model_validate(explicit)
+            if explicit is not None
+            else _prior_service.assess_physical_grasp(label, size, rgb, timeout_s=1.85 if enabled else 0)
+        )
+        if (
+            memory
+            and memory.calibration_version == v13.VERSION
+            and memory.object_key == _norm_key(label)
+            and size is not None
+            and memory.size_3d_m
+            and len(memory.size_3d_m) == len(size) == 3
+            and all(abs(a - b) < max(0.005, 0.15 * b) for a, b in zip(size, memory.size_3d_m))
+        ):
+            if memory.buckling_detected:
+                return prior.model_copy(update=dict(buckling_history=True, fragility=5))
+            if (
+                memory.success
+                and memory.firmness_score is not None
+                and 0 <= memory.firmness_score <= 1
+                and explicit is None
+            ):
+                return prior.model_copy(
+                    update=dict(firmness=0.35 * prior.firmness + 0.65 * memory.firmness_score)
+                )
+        return prior
 
     def synthesize(
         self,

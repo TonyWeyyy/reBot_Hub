@@ -187,6 +187,7 @@ export function AgentWorkspace({
   const [guides, setGuides] = useState<Awaited<ReturnType<ReBotClient["agentGuides"]>>>([]);
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
+  const [infoMsg, setInfoMsg] = useState("");
   const [category, setCategory] = useState("偏好");
   const [noteFilter, setNoteFilter] = useState("全部");
   const [noteDraft, setNoteDraft] = useState("");
@@ -224,7 +225,7 @@ export function AgentWorkspace({
   const visibleNotes = (data?.notes ?? []).filter(n => noteFilter === "全部" || n.category === noteFilter);
   const isWorkspaceTab = (WORKSPACE_TABS as readonly string[]).includes(tab);
 
-  if (!tab && !error) {
+  if (!tab && !error && !infoMsg) {
     return null;
   }
 
@@ -233,6 +234,11 @@ export function AgentWorkspace({
       {error && (
         <button type="button" className="rb-mini-btn rb-text-danger" style={{ marginBottom: 4 }} onClick={() => setError("")}>
           {error} ×
+        </button>
+      )}
+      {infoMsg && (
+        <button type="button" className="rb-mini-btn rb-text-ok" style={{ marginBottom: 4 }} onClick={() => setInfoMsg("")}>
+          {infoMsg} ×
         </button>
       )}
 
@@ -450,7 +456,10 @@ export function AgentWorkspace({
                     className="rb-mini-btn"
                     onClick={() => {
                       void client.saveAgentResearchConfig({ search_url: searchUrl.trim() })
-                        .then(() => setError("已保存研究搜索引擎配置"))
+                        .then(() => {
+                          setError("");
+                          setInfoMsg("已保存研究搜索引擎配置");
+                        })
                         .catch(err => setError(String(err)));
                     }}
                   >
@@ -503,6 +512,13 @@ export function Evidence({ client, extra, go }: { client: ReBotClient; extra: Ag
 
   return (
     <div className="hub-evidence">
+      {!!extra.evidence?.length && <details className="rb-diagnostic-details">
+        <summary>任务 {extra.run_id} · {extra.evidence.length} 条关联证据</summary>
+        {extra.evidence.map((e, i) => <section key={i}>
+          <strong>{e.ts ? new Date(e.ts * 1000).toLocaleTimeString() : ""} {e.event}</strong>
+          <pre>{JSON.stringify(e.metrics, null, 2)}</pre>
+        </section>)}
+      </details>}
       {extra.plan && <div className="rb-muted">规划：{extra.plan.join(" → ")}</div>}
       {!!extra.tool_calls?.length && (
         <details>

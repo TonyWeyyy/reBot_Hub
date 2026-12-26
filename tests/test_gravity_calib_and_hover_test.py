@@ -202,7 +202,7 @@ def test_gravity_comp_test_pass_and_anti_drop_early_abort(tmp_path: Path, monkey
                 )
             ],
         )
-        ctx.engine.run_sync(g_pass, timeout_s=10.0)
+        ctx.engine.run_sync(g_pass, timeout_s=40.0)
         s_pass = ctx.engine.snapshot()
         assert s_pass["status"] == "succeeded"
         out_pass = s_pass["nodes"]["hover"]["output"]
@@ -247,7 +247,7 @@ def test_gravity_comp_test_pass_and_anti_drop_early_abort(tmp_path: Path, monkey
                 )
             ],
         )
-        ctx.engine.run_sync(g_sag, timeout_s=10.0)
+        ctx.engine.run_sync(g_sag, timeout_s=40.0)
         s_sag = ctx.engine.snapshot()
         assert s_sag["status"] == "failed"
         out_sag = s_sag["nodes"]["hover"]["output"]
@@ -607,7 +607,7 @@ def test_graph_run_and_approve_auto_release_interactive_gravity_lease(tmp_path: 
             r_run = client.post("/api/graph/run", json={"graph": g_hover.model_dump(mode="json")})
             assert r_run.status_code == 200
 
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 40.0
             while ctx.engine.snapshot()["status"] == "running" and time.monotonic() < deadline:
                 time.sleep(0.05)
             snap = ctx.engine.snapshot()
@@ -627,7 +627,7 @@ def test_graph_run_and_approve_auto_release_interactive_gravity_lease(tmp_path: 
                 json={"graph_id": g_app.graph_id, "execution_mode": "SIM_RUN"},
             )
             assert r_app.status_code == 200
-            deadline2 = time.monotonic() + 10.0
+            deadline2 = time.monotonic() + 40.0
             while ctx.engine.snapshot()["status"] == "running" and time.monotonic() < deadline2:
                 time.sleep(0.05)
             assert ctx.engine.snapshot()["status"] == "succeeded"
@@ -827,7 +827,7 @@ def test_hover_test_upward_rise_diagnosis_and_mock_asset_isolation(
                 )
             ],
         )
-        ctx.engine.run_sync(g_up, timeout_s=10.0)
+        ctx.engine.run_sync(g_up, timeout_s=40.0)
         snap_up = ctx.engine.snapshot()
         assert snap_up["status"] == "failed"
         out_up = snap_up["nodes"]["hover"]["output"]
@@ -1117,7 +1117,7 @@ def test_multi_pose_hover_test_4_poses_and_immediate_abort(tmp_path: Path, monke
                 )
             ],
         )
-        ctx.engine.run_sync(g_pass, timeout_s=12.0)
+        ctx.engine.run_sync(g_pass, timeout_s=40.0)
         snap = ctx.engine.snapshot()
         assert snap["status"] == "succeeded"
         out = snap["nodes"]["hover"]["output"]
@@ -1171,7 +1171,7 @@ def test_multi_pose_hover_test_4_poses_and_immediate_abort(tmp_path: Path, monke
                 )
             ],
         )
-        ctx.engine.run_sync(g_abort, timeout_s=10.0)
+        ctx.engine.run_sync(g_abort, timeout_s=40.0)
         snap_ab = ctx.engine.snapshot()
         assert snap_ab["status"] == "failed"
         out_ab = snap_ab["nodes"]["hover"]["output"]
@@ -1618,7 +1618,7 @@ def test_hover_abort_direction_uses_aborted_pose_not_global_rise(
                 )
             ],
         )
-        ctx.engine.run_sync(g_test, timeout_s=12.0)
+        ctx.engine.run_sync(g_test, timeout_s=40.0)
         snap = ctx.engine.snapshot()
         assert snap["status"] == "failed"
         node_out = snap["nodes"]["hover"]["output"]

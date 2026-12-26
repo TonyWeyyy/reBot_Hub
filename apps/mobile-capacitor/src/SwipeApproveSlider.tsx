@@ -4,21 +4,22 @@ import { Check, ChevronRight } from "lucide-react";
 interface SwipeApproveSliderProps {
   label?: string;
   disabled?: boolean;
-  onConfirm: () => void;
+  onConfirm: () => Promise<void>;
 }
 
-/**
- * Tactile right-swipe safety slider for L2/L3 real robot motion approval on mobile devices.
- * Prevents accidental pocket or single-finger taps.
- */
 export const SwipeApproveSlider: React.FC<SwipeApproveSliderProps> = ({
-  label = "向右滑动以批准真机执行",
+  label = "滑动以执行模拟",
   disabled = false,
   onConfirm,
 }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [ratio, setRatio] = useState(0);
-  const [dragging, setDragging] = useState(false);
+  const drag = useRef<{id: number; start: number; width: number} | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState(false);
+  React.useEffect(() => {
+    if (disabled) { drag.current = null; setRatio(0); }
+  }, [disabled]);
   const [confirmed, setConfirmed] = useState(false);
 
   const updateFromClientX = (clientX: number) => {
@@ -32,21 +33,17 @@ export const SwipeApproveSlider: React.FC<SwipeApproveSliderProps> = ({
     return next;
   };
 
-  const finishDrag = (finalRatio: number) => {
-    setDragging(false);
-    if (finalRatio >= 0.84) {
-      setRatio(1);
+  const finishDrag = async () => {
+    setPending(true);
+    try {
+      await onConfirm();
       setConfirmed(true);
-      if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
-        navigator.vibrate([35, 30, 50]);
-      }
-      onConfirm();
-      window.setTimeout(() => {
-        setConfirmed(false);
-        setRatio(0);
-      }, 1200);
-    } else {
+      navigator.vibrate?.([35, 30, 50]);
+    } catch {
+      setError(true);
       setRatio(0);
+    } finally {
+      setPending(false);
     }
   };
 
@@ -60,27 +57,29 @@ export const SwipeApproveSlider: React.FC<SwipeApproveSliderProps> = ({
       aria-valuemax={100}
       aria-valuenow={Math.round(ratio * 100)}
       onPointerDown={(e) => {
-        if (disabled || confirmed) return;
+        if (disabled || pending || confirmed || drag.current || !e.isPrimary || e.button !== 0) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (e.clientX - rect.left > 52 || rect.width < 110) return;
         e.currentTarget.setPointerCapture(e.pointerId);
-        setDragging(true);
-        updateFromClientX(e.clientX);
+        drag.current = {id: e.pointerId, start: e.clientX, width: rect.width};
+        setError(false);
       }}
       onPointerMove={(e) => {
-        if (!dragging) return;
-        updateFromClientX(e.clientX);
+        if (drag.current?.id === e.pointerId) updateFromClientX(e.clientX);
       }}
       onPointerUp={(e) => {
-        if (!dragging) return;
-        const r = updateFromClientX(e.clientX);
-        finishDrag(r);
+        const d = drag.current;
+        if (!d || d.id !== e.pointerId) return;
+        drag.current = null;
+        if (!disabled && !pending && e.clientX - d.start >= (d.width - 54) * .85 && updateFromClientX(e.clientX) >= .96)
+          void finishDrag();
+        else setRatio(0);
       }}
-      onPointerCancel={() => {
-        setDragging(false);
-        setRatio(0);
-      }}
+      onLostPointerCapture={() => { if (drag.current) { drag.current = null; setRatio(0); } }}
+      onPointerCancel={() => { drag.current = null; setRatio(0); }}
     >
       <div className="rm-swipe-fill" style={{ width: `${Math.max(14, ratio * 100)}%` }} />
-      <span className="rm-swipe-label">{confirmed ? "已批准执行" : label}</span>
+      <span className="rm-swipe-label">{confirmed ? "模拟已启动" : pending ? "等待工作站回执…" : error ? "提交失败，请重新滑动" : label}</span>
       <div
         className="rm-swipe-thumb"
         style={{ left: `calc(4px + ${ratio} * (100% - 54px))` }}

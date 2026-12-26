@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from typing import Any
 
 import cv2
@@ -91,11 +92,21 @@ def detect_scene_objects(
     else:
         classes = []
 
+    handover = params.get("handover_mode")
+    selection = params.get("selection") or {}
+    if handover:
+        label = selection.get("label") if target_query.startswith("#") else target_query
+        if label and label not in classes:
+            classes = [*classes, str(label)] if classes else ["bottle","cup","box","toy","tool","object"]
+            if label not in classes:
+                classes.append(str(label))
     settle_s = max(0.0, min(2.0, float(params.get("settle_s", 0.0) or 0.0)))
     if settle_s > 0.0 and not is_mock_sensors:
         time.sleep(settle_s)
 
-    if bool(params.get("use_depth_fusion", False)) and hasattr(ctx.bridge, "read_camera_fused"):
+    if isinstance(params.get("_capture"),tuple):
+        frame = params["_capture"]
+    elif bool(params.get("use_depth_fusion", False)) and hasattr(ctx.bridge, "read_camera_fused"):
         frame = ctx.bridge.read_camera_fused(cam_id, frames=int(params.get("depth_fusion_frames", 3)))
     else:
         frame = ctx.bridge.read_camera(cam_id)
@@ -314,6 +325,25 @@ def detect_scene_objects(
 
     ctx.belief.update_detections(objects)
     ctx.belief.update_detection_masks(masks_map)
+    if handover:
+        q = target_query.lower()
+        if q.startswith("#"):
+            matches = [o for o in objects if o.label == selection.get("label") and
+                       np.linalg.norm(np.subtract(o.position_base_m, selection["position_base_m"])) < 0.022]
+            if len(matches) == 1 and q != f"#{matches[0].obj_id}":
+                matches = []
+        else:
+            matches = [o for o in objects if q and (q in o.label.lower() or q in o.color_tag.lower())]
+        if len(matches) != 1 or ctx.belief.get_object_by_id_or_label(q) != matches[0]:
+            return PluginResult(ok=False, error="handover_select_target",
+                summary="请在递物卡中点选唯一目标，若编号变化请重新确认。未找到时调整视角重试。",
+                data={"objects":[o.model_dump(mode="json") for o in objects]})
+        if ctx.belief.held_object:
+            return PluginResult(ok=False,error="already_holding",summary="夹爪已有物体，请重新发起递物，禁止重复抓取")
+        if handover == "palm" and ctx.bridge.backend_name == "real" and ctx.execution_mode != ExecutionMode.REAL_DRY_RUN:
+            from rebot_core.field_release import field_ready
+            if not field_ready(ctx.profile,"palm_handover"):
+                return PluginResult(ok=False,error="fixture_required",summary="尚未完成模拟手掌及承托夹具验收，仅可预演，未启动抓取")
     matched = ctx.belief.get_object_by_id_or_label(target_query) if target_query else (objects[0] if objects else None)
     return PluginResult(
         ok=True,
@@ -383,6 +413,9 @@ def update_obstacle_field(
             )
         )
 
+    if isinstance(params.get("_geometry"), tuple):
+        boxes.extend(params["_geometry"][0])
+        spheres.extend(params["_geometry"][1])
     field = ObstacleField(
         frame_id="base_link",
         spheres=spheres,
@@ -391,7 +424,8 @@ def update_obstacle_field(
         seq=ctx.belief.obstacles.seq + 1,
         monotonic_ns=now_ns,
     )
-    ctx.bridge.write_obstacles(field)
+    if ctx.execution_mode != ExecutionMode.REAL_DRY_RUN:
+        ctx.bridge.write_obstacles(field)
     return PluginResult(
         ok=True,
         summary=f"Published ObstacleField ({len(spheres)} spheres, {len(boxes)} boxes) to L0 ShmWorldChannel",
@@ -403,27 +437,27 @@ def _fuse_multiview_objects(raw_groups: list[list[DetectedObject]], *, cluster_r
     """Cluster & deduplicate multi-viewpoint 3D detections in base_link using confidence-weighted fusion."""
     clusters: list[list[DetectedObject]] = []
     for group in raw_groups:
+        assigned = set()
         for obj in group:
             p = np.asarray(obj.position_base_m, dtype=np.float64)
             best_ci = -1
             best_d = float("inf")
             for ci, cl in enumerate(clusters):
+                if ci in assigned or any(x.label.lower() != obj.label.lower() for x in cl):
+                    continue
                 c_pos = np.mean([np.asarray(x.position_base_m, dtype=np.float64) for x in cl], axis=0)
                 d = float(np.linalg.norm(p - c_pos))
                 if d > cluster_radius_m:
                     continue
-                same_lbl = any(
-                    obj.label.lower() == x.label.lower() or obj.color_tag == x.color_tag
-                    for x in cl
-                )
-                eff_d = d if same_lbl else d + 0.025
-                if eff_d < best_d and eff_d <= cluster_radius_m:
-                    best_d = eff_d
+                if d < best_d:
+                    best_d = d
                     best_ci = ci
             if best_ci >= 0:
                 clusters[best_ci].append(obj)
             else:
+                best_ci = len(clusters)
                 clusters.append([obj])
+            assigned.add(best_ci)
 
     fused: list[DetectedObject] = []
     for idx, cl in enumerate(clusters, start=1):
@@ -482,85 +516,107 @@ def panoramic_scan_and_fuse(
                 shadow_q.append([round(float(v), 5) for v in ((1.0 - s) * prev + s * q_vp)])
             prev = q_vp
         ctx.belief.set_shadow_trajectory(shadow_q, [])
-        # Still run a single read-only scan + obstacle field build in dry-run so user sees 3D obstacles immediately
-        det = detect_scene_objects(ctx, {"cam_id": cam_id, "use_depth_fusion": True})
-        obs = update_obstacle_field(ctx, {"exclude_label": ""})
-        return PluginResult(
-            ok=True,
-            summary=(
-                f"全景桌面扫描影子预演完成（{len(viewpoints)} 个视点）· "
-                f"当前检出 {len(ctx.belief.detected_objects)} 个物体，生成 {obs.data.get('sphere_count', 0)} 个 3D 避障球体"
-            ),
-            data={
-                "dry_run": True,
-                "viewpoint_count": len(viewpoints),
-                "viewpoint_reports": [{"name": vp.get("name", ""), "detected": len(ctx.belief.detected_objects)} for vp in viewpoints],
-                "fused_count": len(ctx.belief.detected_objects),
-                "sphere_count": obs.data.get("sphere_count", 0),
-                "box_count": obs.data.get("box_count", 0),
-            },
-            shadow_trajectory=shadow_q,
-        )
+        return PluginResult(ok=True,summary=f"仅预演 {len(viewpoints)} 个视点的路径，未采集点云或更新避障场。",
+            data=dict(dry_run=True,viewpoint_count=len(viewpoints),viewpoint_reports=[],fused_count=0,
+                      sphere_count=0,box_count=0),shadow_trajectory=shadow_q)
 
     from rebot_teleop_plugins.jog_controller import teleop_move_ready
 
+    from .scene_map import SceneMap
+    from rebot_grasp_plugins import ChainedPinocchioIK
+    from rebot_contracts.camera_binding import bound_handeye
+    robot = ctx.profile.primary_robot()
+    if ctx.belief.held_object:
+        return PluginResult(ok=False, summary="请先放下夹持物再扫描", error="holding")
+    if ctx.bridge.backend_name == "real" and (ctx.bridge.mock_sensors or len(viewpoints)<2):
+        return PluginResult(ok=False,summary="真机建模需要真实腕部 RGB-D 和至少两个视点",error="scan_preflight")
+    if not ctx.bridge.mock_sensors:
+        cam = next((c for c in ctx.profile.cameras if c.cam_id == cam_id and c.role=="eye_in_hand"),None)
+        if not cam or robot.calibration_status.handeye_stale or not bound_handeye(ctx.profile,cam):
+            return PluginResult(ok=False,summary="请先完成腕部相机手眼标定",error="unbound_camera")
+        ik = ChainedPinocchioIK(ctx.profile)
+        last = st0.q_act_rad
+        for vp in viewpoints:
+            if not ik.segment_clear(last, vp["q_rad"]):
+                return PluginResult(ok=False,summary="视点间路径碰撞，请重新示教",error="unsafe_path")
+            last = vp["q_rad"]
+    scene = SceneMap(robot, ctx.bridge.mock_sensors)
     raw_groups: list[list[DetectedObject]] = []
     vp_reports: list[dict[str, Any]] = []
     ww = getattr(ctx, "world_watcher", None)
     ww_was_paused = False
-    if ww is not None and hasattr(ww, "pause"):
+    ww_cm: Any = nullcontext()
+    if ww is not None and hasattr(ww, "suspend"):
+        ww_cm = ww.suspend("panoramic_scan_fuse")
+    elif ww is not None and hasattr(ww, "pause"):
         try:
             ww.pause("panoramic_scan_fuse")
             ww_was_paused = True
         except Exception:
             pass
     try:
-        for idx, vp in enumerate(viewpoints, start=1):
-            if ctx.cancel_event.is_set():
-                return PluginResult(ok=False, summary="全景桌面扫描已被中止。", error="cancelled")
-            vp_name = str(vp.get("name") or f"视点{idx}")
-            ctx.log_fn("info", f"[全景扫描] 正在前往 {idx}/{len(viewpoints)}：{vp_name}")
-            mv = teleop_move_ready(
-                ctx,
-                {
-                    "q_target_rad": list(vp["q_rad"]),
-                    "max_speed_rad_s": float(params.get("max_speed_rad_s", 0.35)),
-                    "settle_s": settle_s,
-                },
-            )
-            if not mv.ok:
-                return PluginResult(
-                    ok=False,
-                    summary=f"全景扫描前往「{vp_name}」失败：{mv.summary}",
-                    error=mv.error or "viewpoint_move_failed",
-                    data={"viewpoint_reports": vp_reports},
+        with ww_cm:
+            for idx, vp in enumerate(viewpoints, start=1):
+                if ctx.cancel_event.is_set():
+                    return PluginResult(ok=False, summary="全景桌面扫描已被中止。", error="cancelled")
+                vp_name = str(vp.get("name") or f"视点{idx}")
+                ctx.log_fn("info", f"[全景扫描] 正在前往 {idx}/{len(viewpoints)}：{vp_name}")
+                mv = teleop_move_ready(
+                    ctx,
+                    {
+                        "q_target_rad": list(vp["q_rad"]),
+                        "cbf_enabled": True, "gripper_deg": st0.gripper_deg, "require_arrival": True,
+                        "max_speed_rad_s": float(params.get("max_speed_rad_s", 0.35)),
+                        "settle_s": settle_s,
+                    },
                 )
-            det = detect_scene_objects(ctx, {"cam_id": cam_id, "use_depth_fusion": True})
-            found = list(ctx.belief.detected_objects)
-            raw_groups.append(found)
-            vp_reports.append({"name": vp_name, "detected": len(found)})
-            ctx.log_fn("info", f"[全景扫描] {vp_name} 检出 {len(found)} 个物体")
+                if not mv.ok:
+                    return PluginResult(
+                        ok=False,
+                        summary=f"全景扫描前往「{vp_name}」失败：{mv.summary}",
+                        error=mv.error or "viewpoint_move_failed",
+                        data={"viewpoint_reports": vp_reports},
+                    )
+                frame = ctx.bridge.read_camera_fused(cam_id, frames=3, max_age_s=.2, require_all=True)
+                state = ctx.bridge.read_joint_state()
+                if not ctx.bridge.mock_sensors and (not state or np.max(np.abs(np.subtract(state.q_act_rad,vp["q_rad"])))>.05):
+                    return PluginResult(ok=False,summary=f"视点 {idx} 未到位，未更新地图",error="arrival_failed")
+                scene.add(frame,state)
+                det = detect_scene_objects(ctx, {"cam_id": cam_id, "_capture": frame})
+                if not det.ok:
+                    return det
+                found = list(ctx.belief.detected_objects)
+                raw_groups.append(found)
+                vp_reports.append({"name": vp_name, "detected": len(found)})
+                ctx.log_fn("info", f"[全景扫描] {vp_name} 检出 {len(found)} 个物体")
+            if ctx.cancel_event.is_set():
+                return PluginResult(ok=False, summary="已取消扫描", error="cancelled")
+            scene.fuse()
+            fused = _fuse_multiview_objects(raw_groups, cluster_radius_m=float(params.get("cluster_radius_m", .065)))
+            ctx.belief.update_detections(fused)
+            trk = track_6d_eskf(ctx, {"alpha":.65,"beta":.15})
+            ttl = float(params.get("box_ttl_s",35.))
+            boxes,spheres = scene.geometry(fused,time.monotonic_ns()+int(ttl*1e9))
+            obs = update_obstacle_field(ctx, {"box_ttl_s":ttl, "_geometry":(boxes,spheres)})
+            if bool(params.get("return_to_observe", True)):
+                ret = teleop_move_ready(ctx, {"use_vision_obs_pose": True, "max_speed_rad_s":.35,
+                    "cbf_enabled":True,"gripper_deg":st0.gripper_deg,"require_arrival":True})
+                if not ret.ok:
+                    return ret
+            if ctx.cancel_event.is_set():
+                return PluginResult(ok=False, summary="已取消扫描", error="cancelled")
+            scene.archive(obs.data["obstacle_field"], fused)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return PluginResult(ok=False, summary=str(exc),error="scan_failed",data={"viewpoint_reports":vp_reports})
     finally:
-        if ww_was_paused and ww is not None and hasattr(ww, "resume"):
-            try:
-                ww.resume()
-            except Exception:
-                pass
-
-    fused = _fuse_multiview_objects(raw_groups, cluster_radius_m=float(params.get("cluster_radius_m", 0.065)))
-    ctx.belief.update_detections(fused)
-    trk = track_6d_eskf(ctx, {"alpha": 0.65, "beta": 0.15})
-    obs = update_obstacle_field(ctx, {"exclude_label": "", "box_ttl_s": float(params.get("box_ttl_s", 35.0))})
-
-    # Return gently to saved observation pose or first viewpoint
-    if bool(params.get("return_to_observe", True)):
-        teleop_move_ready(ctx, {"use_vision_obs_pose": True, "max_speed_rad_s": 0.35})
+        if ww_was_paused and hasattr(ww, "resume"):
+            ww.resume()
 
     raw_total = sum(len(g) for g in raw_groups)
     return PluginResult(
         ok=True,
         summary=(
-            f"全景桌面扫描完成：{len(viewpoints)} 视角共检出 {raw_total} 次 → 融合去重 {len(fused)} 个物体，"
+            f"已保存 {min(24000,len(scene.xyz))} 个彩色点，点击「查看建模结果」或打开 3D 数字孪生 → 场景建模 → 最近扫描。全景桌面扫描完成：{len(viewpoints)} 视角共检出 {raw_total} 次 → 融合去重 {len(fused)} 个物体，"
             f"已发布 {obs.data.get('sphere_count', 0)} 个 3D 避障球体 / {obs.data.get('box_count', 0)} 个盒体至 L0 CBF-QP。"
         ),
         data={
@@ -667,7 +723,7 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                 archetype=PluginArchetype.SYNC_TOOL,
                 description="Detect tabletop objects in base_link from Gemini 305/2 RGB-D SHM using YOLOE-26l-seg or HSV fallback with Set-of-Mark IDs.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
-                inputs=["cam_id", "query", "conf_threshold", "iou_threshold", "classes", "settle_s", "use_depth_fusion", "depth_fusion_frames"],
+                inputs=["cam_id", "query", "handover_mode", "selection", "conf_threshold", "iou_threshold", "classes", "settle_s", "use_depth_fusion", "depth_fusion_frames"],
                 outputs=["objects", "target_object", "detector_backend"],
                 risk_tier=RiskTier.L0_READONLY,
             ),
@@ -724,7 +780,7 @@ def register_plugins(registry: PluginRegistry) -> list[str]:
                 archetype=PluginArchetype.STREAMING_NODE,
                 description="Start, stop, configure, or step a continuous 6D ESKF tracking session with live velocity & lead-pose prediction.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
-                inputs=["action", "cam_id", "target_query", "alpha", "beta", "lead_s", "hz", "preplan_grasp"],
+                inputs=["action", "cam_id", "target_query", "alpha", "beta", "lead_s", "hz", "preplan_grasp", "burst_frames"],
                 outputs=["active", "tracks", "locked_track"],
                 risk_tier=RiskTier.L0_READONLY,
             ),

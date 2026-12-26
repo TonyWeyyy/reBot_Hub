@@ -34,6 +34,31 @@ def convert_raw_depth_to_meters(
     return np.ascontiguousarray(depth_m, dtype=np.float32)
 
 
+class CaptureClock:
+    """Estimate capture time in host monotonic ns from camera milliseconds.
+
+    Use the shortest observed transport delay as the origin. Never date an
+    exposure after receipt. Reset the mapping at device restarts.
+    """
+    def __init__(self):
+        self.offset = self.last_device = self.last_capture = None
+
+    def sample(self, device_ms, arrival_ns):
+        if not isinstance(device_ms, (float, int, np.floating, np.integer)) or not np.isfinite(device_ms) or device_ms <= 0:
+            self.__init__()
+            return arrival_ns
+        device_ns = round(float(device_ms) * 1_000_000)
+        offset = arrival_ns - device_ns
+        if self.last_device is None or device_ns <= self.last_device:
+            self.offset = offset
+        else:
+            # Allow slow clock drift without absorbing USB queuing jitter.
+            self.offset = min(offset, self.offset + (device_ns-self.last_device)//1000)
+        self.last_device = device_ns
+        self.last_capture = device_ns + self.offset
+        return self.last_capture
+
+
 class BaseCameraDriver(ABC):
     @abstractmethod
     def open(self) -> None: ...

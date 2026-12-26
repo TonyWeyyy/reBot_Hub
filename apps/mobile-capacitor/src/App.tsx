@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import {
   CONTROL_MODE_NAMES,
+  operatorGuide,
   ReBotClient,
   type ExecutionMode,
   type HandEyeMode,
@@ -94,6 +95,7 @@ export const MobileApp: React.FC = () => {
   const [discovering, setDiscovering] = useState(false);
   const [tab, setTab] = useState<MobileTab>("mirror");
   const [streamKind, setStreamKind] = useState<StreamKind>("rgb");
+  const [streamFailed, setStreamFailed] = useState(false);
   const [execMode, setExecMode] = useState<ExecutionMode>("SIM_RUN");
   const [theme, setTheme] = useState<ThemePreset>(() => {
     const saved = window.localStorage.getItem("rebot.mobile.theme");
@@ -101,6 +103,7 @@ export const MobileApp: React.FC = () => {
   });
 
   const [connected, setConnected] = useState(false);
+  useEffect(() => setStreamFailed(false), [streamKind, connected, tab]);
   const [snapshot, setSnapshot] = useState<HubStateSnapshot | null>(null);
   const [voiceInput, setVoiceInput] = useState("");
   const [listening, setListening] = useState(false);
@@ -112,6 +115,7 @@ export const MobileApp: React.FC = () => {
   const [rttMs, setRttMs] = useState(0);
   const rttMsRef = useRef(0);
   const [companionMsg, setCompanionMsg] = useState("");
+  const [lastSeen, setLastSeen] = useState("");
   const [calibLabel, setCalibLabel] = useState("handeye_pose");
   const [calibMode, setCalibMode] = useState<HandEyeMode>("eye_in_hand");
   const [calibCamId, setCalibCamId] = useState<string>("wrist_rgbd");
@@ -166,6 +170,7 @@ export const MobileApp: React.FC = () => {
     let lastCrit = "";
     const unsub = client.subscribeTelemetry(
       (snap) => {
+        if (snap.backend === "real") setArmed(false);
         const now = performance.now();
         const crit = [
           snap.backend,
@@ -183,9 +188,13 @@ export const MobileApp: React.FC = () => {
           lastCrit = crit;
           lastCommit = now;
           setSnapshot(snap);
+          setLastSeen(new Date().toLocaleTimeString());
         }
       },
-      (ok) => setConnected(ok)
+      (ok) => {
+        setConnected(ok);
+        if (!ok) { setSnapshot(null); setArmed(false); }
+      }
     );
     return unsub;
   }, [client]);
@@ -430,16 +439,28 @@ export const MobileApp: React.FC = () => {
 
   const handleCardAction = async (action: string, card: UICardSchema) => {
     const graphId = card.fields.find((f) => f.name === "graph_id")?.value;
-    if (action === "approve_run" && typeof graphId === "string") {
-      await client.approveGraph(graphId, execMode);
+    if (!connected || !snapshot) throw new Error("连接已失效");
+    if (action === "approve_run_sim" && typeof graphId === "string") {
+      await client.approveGraph(graphId,"REAL_DRY_RUN");
+      setCompanionMsg("已提交预演，请核对路径和状态");
+    } else if (action === "approve_run" && typeof graphId === "string") {
+      await client.approveGraph(graphId, isRealBackend ? (execMode === "REAL_STEP" ? "REAL_STEP" : "REAL_AUTO") : execMode);
       setCompanionMsg(`已批准执行 ${graphId}`);
     } else if (action === "approve_step") {
       await client.graphControl("step");
     } else if (action === "resume_all") {
       await client.graphControl("resume");
     } else if (action === "cancel" || action === "reject") {
-      await client.graphControl("cancel");
-      setCompanionMsg("已取消任务");
+      if (typeof graphId === "string") {
+        await client.rejectGraph(graphId);
+        setCompanionMsg("已拒绝待审批提案");
+      } else if (card.card_type === "TeachPathCard") {
+        await client.cancelTeachApproval(card.card_id);
+        setCompanionMsg("已撤销回放提案");
+      } else {
+        await client.graphControl("cancel");
+        setCompanionMsg("已请求中止任务");
+      }
     }
   };
 
@@ -533,6 +554,9 @@ export const MobileApp: React.FC = () => {
   const estop = Boolean(safety?.estop_latched);
   const enabled = Boolean(safety?.motors_enabled);
   const isRealBackend = snapshot?.backend === "real";
+  useEffect(() => {
+    if (snapshot?.backend) setExecMode(isRealBackend ? "REAL_STEP" : "SIM_RUN");
+  }, [snapshot?.backend, isRealBackend]);
   const modeName = safety ? CONTROL_MODE_NAMES[safety.active_mode] ?? String(safety.active_mode) : "OFFLINE";
   const js = snapshot?.joint_state;
   const tac = snapshot?.tactile;
@@ -547,11 +571,11 @@ export const MobileApp: React.FC = () => {
         .mobileTeleop6D({
           client_id: clientIdRef.current,
           delta_xyz_m: d,
-          execution_mode: execMode,
+          execution_mode: isRealBackend ? "REAL_AUTO" : execMode,
         })
-        .catch(() => {});
+        .catch(e => setCompanionMsg(String(e)));
     },
-    [client, execMode]
+    [client, execMode, isRealBackend]
   );
 
   const handleQrDetected = useCallback(
@@ -577,7 +601,7 @@ export const MobileApp: React.FC = () => {
             <div className="rm-brand-meta rm-mono">
               <span className={`rm-dot ${!connected || estop ? "err" : enabled ? "ok" : "warn"}`} />
               <span>{modeName}</span>
-              <span>· {isRealBackend && (!enabled || !safety?.can_feedback_fresh) ? "—" : (safety?.max_mos_temp_c ?? 25).toFixed(0) + "°C"}</span>
+              <span>· {!connected || safety?.max_mos_temp_c == null || (isRealBackend && (!enabled || !safety?.can_feedback_fresh)) ? "未知" : safety.max_mos_temp_c.toFixed(0) + "°C"}</span>
             </div>
           </div>
         </div>
@@ -587,11 +611,11 @@ export const MobileApp: React.FC = () => {
             className="rm-estop-btn reset"
             onClick={() => {
               vibrate(30);
-              void client.robotCommand("clear_estop");
+              void client.robotCommand("clear_estop").catch(e => setCompanionMsg(String(e)));
             }}
           >
             <RotateCcw size={14} />
-            复位急停
+            {isRealBackend ? "申请复位" : "复位急停"}
           </button>
         ) : (
           <button
@@ -599,7 +623,7 @@ export const MobileApp: React.FC = () => {
             onClick={() => {
               vibrate([80, 40, 120]);
               setArmed(false);
-              void client.robotCommand("estop");
+              void client.robotCommand("estop").catch(() => setCompanionMsg("未收到急停回执，请立即检查现场急停装置"));
             }}
           >
             <OctagonAlert size={14} />
@@ -610,12 +634,25 @@ export const MobileApp: React.FC = () => {
 
       {/* Main Content */}
       <main className="rm-main">
+        {!connected && <div className="rm-notice" role="status">工作站离线 · 数据未知，正在重新连接{lastSeen && " · 最后更新 " + lastSeen}</div>}
+        {connected && isRealBackend && <div className="rm-notice">真机 · 动作需在本机确认
+          {snapshot?.free_teach?.replaying || snapshot?.free_teach?.replay_paused ? <>
+            <button onClick={() => void client.toggleTeachReplayPause("mobile").then(r => setCompanionMsg(
+              r.ok ? "已提交回放控制请求" : "未能切换回放状态")).catch(e => setCompanionMsg(String(e)))}>
+              {snapshot.free_teach.replay_paused ? "申请继续" : "暂停回放"}</button>
+            <button onClick={() => void client.stopTeachReplay("mobile").then(r =>
+              setCompanionMsg(r.ok ? "已请求中止回放" : "回放未运行")).catch(e => setCompanionMsg(String(e)))}>中止回放</button>
+          </> : <>
+            <button onClick={() => void client.graphControl("pause").catch(e => setCompanionMsg(String(e)))}>暂停</button>
+            <button onClick={() => void client.graphControl("cancel").catch(e => setCompanionMsg(String(e)))}>中止</button>
+          </>}
+        </div>}
+        {companionMsg && tab !== "companion" && <div className="rm-notice" role="status">{companionMsg}</div>}
         {(estop || safety?.m6_fault_latched || safety?.right_guard_reason) && (
           <div className="rm-alert-banner">
             <AlertTriangle size={16} style={{ flexShrink: 0 }} />
             <span>
               {safety?.rt_connected === false ? "实时服务通信异常，电机状态未知。请检查现场安全和硬件急停。" :
-                safety?.right_guard_reason ? `右侧边界保护触发: ${safety.right_guard_reason}` :
                 safety?.m6_fault_latched && !estop ? `M6 安全监督锁存: ${safety.m6_reason || "请检查现场与负载"}` :
                 "急停已锁存，请确认机械臂状态及现场安全，排除故障后再手动复位。"}
             </span>
@@ -652,24 +689,32 @@ export const MobileApp: React.FC = () => {
                 </div>
               </div>
               <div className="rm-stage">
-                <img src={`${streamBase}/stream/${streamKind}`} alt={`Live ${streamKind} mirror`} />
+                {!connected || !snapshot || streamFailed ?
+                  <div className="rm-stream-status" role="status">
+                    {streamFailed ? "画面已中断" : "等待工作站连接"}
+                    {connected && streamFailed && <button className="rm-btn" onClick={() => setStreamFailed(false)}>重试</button>}
+                  </div> :
+                  <img src={streamBase + "/stream/" + streamKind} alt="实时镜像" onError={() => setStreamFailed(true)} />}
               </div>
               <div className="rm-stat-row rm-mono">
                 <div className="rm-stat">
                   <span className="rm-stat-k">TCP XYZ (m)</span>
                   <span className="rm-stat-v">
-                    {(js?.tcp_pos_m[0] ?? 0).toFixed(2)}, {(js?.tcp_pos_m[1] ?? 0).toFixed(2)},{" "}
-                    {(js?.tcp_pos_m[2] ?? 0).toFixed(2)}
+                    {js?.tcp_pos_m ? js.tcp_pos_m.map(x => x.toFixed(2)).join(", ") : "未知"}
                   </span>
                 </div>
                 <div className="rm-stat">
                   <span className="rm-stat-k">双指触觉</span>
-                  <span className="rm-stat-v">{(tac?.total_force_adc ?? 0).toFixed(0)} ADC</span>
+                  <span className="rm-stat-v">{tac ? tac.total_force_adc.toFixed(0) + " ADC" : "未知"}</span>
+                  <small>{snapshot?.tactile_guard?.config?.force_tier==="auto"?"无级力控":snapshot?.tactile_guard?.config?.force_tier || "档位未知"}</small>
+                  {snapshot?.tactile_guard?.session_id && <small>AUTO · {snapshot.tactile_guard.phase}
+                    {snapshot.tactile_guard.probe?.buckling_detected && " · 屈曲保护"}
+                    {snapshot.tactile_guard.last_block_reason}</small>}
                 </div>
                 <div className="rm-stat">
                   <span className="rm-stat-k">目标 / 抓姿</span>
                   <span className="rm-stat-v">
-                    {snapshot?.detected_objects?.length ?? 0} / {snapshot?.grasp_candidates?.length ?? 0}
+                    {snapshot?.detected_objects?.length ?? "—"} / {snapshot?.grasp_candidates?.length ?? "—"}
                   </span>
                 </div>
               </div>
@@ -680,7 +725,7 @@ export const MobileApp: React.FC = () => {
               <div className="rm-card-head">
                 <span className="rm-card-title">
                   <Mic size={14} />
-                  手机麦克风语音 · &lt;50ms 安全直通
+                  语音提案与急停
                 </span>
                 <button
                   className="rm-btn"
@@ -701,7 +746,7 @@ export const MobileApp: React.FC = () => {
                   {listening ? <MicOff size={26} /> : <Mic size={26} />}
                 </button>
                 <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {listening ? "正在聆听…（喊「停 / 急停 / 回零」<50ms 直达 L0）" : "轻点麦克风下达语音任务或直通安全词"}
+                  {listening ? "正在聆听，急停直通，真机动作需本机确认" : "轻点麦克风下达语音任务或直通安全词"}
                 </span>
 
                 <div className="rm-voice-input-row">
@@ -722,7 +767,7 @@ export const MobileApp: React.FC = () => {
 
               <div className="rm-chips">
                 <button className="rm-chip danger" onClick={() => void sendVoiceText("立刻急停")}>
-                  急停 (&lt;50ms)
+                  急停
                 </button>
                 <button className="rm-chip" onClick={() => void sendVoiceText("安全归位")}>
                   安全归位
@@ -774,6 +819,8 @@ export const MobileApp: React.FC = () => {
                   <strong style={{ fontSize: 14 }}>{activeCard.title}</strong>
                   <span className="rm-pill warn rm-mono">{activeCard.risk_tier.replace(/_/g, " ")}</span>
                 </div>
+                <div role="status">{operatorGuide(activeCard,snapshot?.handeye_session,snapshot?.skill_workspace?.progress,
+                  snapshot?.tactile_guard?.incident?.first?.reason_code)}</div>
                 {activeCard.summary && <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-2)" }}>{activeCard.summary}</p>}
 
                 {/* Step Chain */}
@@ -805,15 +852,22 @@ export const MobileApp: React.FC = () => {
                     ))}
                 </div>
 
-                {/* Right-Swipe Confirmation Slider */}
-                <SwipeApproveSlider
-                  label="向右滑动批准执行 →"
-                  disabled={estop}
-                  onConfirm={() => void handleCardAction(activeCard.actions[0] || "approve_run", activeCard)}
-                />
+                {activeCard.actions.includes("approve_run_sim") && <button className="rm-btn" disabled={!connected}
+                  onClick={()=>void handleCardAction("approve_run_sim",activeCard).catch(e => setCompanionMsg(String(e)))}>先预演并检查路径</button>}
+                {isRealBackend ? (
+                  <button className="rm-btn" disabled={!connected || estop}
+                    onClick={() => void handleCardAction(activeCard.actions.includes("approve_step") ? "approve_step" :
+                      activeCard.actions.includes("resume_all") ? "resume_all" : "approve_run", activeCard)
+                      .catch(e => setCompanionMsg(String(e)))}>提交本机确认</button>
+                ) : activeCard.actions.some(a=>["approve_run","approve_step","resume_all"].includes(a)) && (
+                  <SwipeApproveSlider key={activeCard.card_id}
+                    label="从左滑至右端执行模拟"
+                    disabled={estop || !connected}
+                    onConfirm={() => handleCardAction(activeCard.actions.find(a=>["approve_run","approve_step","resume_all"].includes(a))!, activeCard)}
+                  />)}
 
                 <div className="rm-seg" style={{ width: "100%", justifyContent: "space-between" }}>
-                  {(["SIM_RUN", "REAL_DRY_RUN", "REAL_STEP", "REAL_AUTO"] as ExecutionMode[]).map((m) => {
+                  {((isRealBackend ? ["REAL_STEP", "REAL_AUTO"] : ["SIM_RUN", "REAL_DRY_RUN"]) as ExecutionMode[]).map((m) => {
                     const locked = isRealBackend && m === "SIM_RUN";
                     return (
                       <button
@@ -833,8 +887,8 @@ export const MobileApp: React.FC = () => {
                   <button className="rm-btn rm-mono" disabled>
                     {isRealBackend ? "REAL" : "SIM"} · {execMode}
                   </button>
-                  <button className="rm-btn rm-btn-danger" onClick={() => void handleCardAction("cancel", activeCard)}>
-                    取消任务
+                  <button className="rm-btn rm-btn-danger" onClick={() => void handleCardAction("cancel", activeCard).catch(e => setCompanionMsg(String(e)))}>
+                    {activeCard.fields.some(f => f.name === "graph_id") ? "拒绝提案" : "中止任务"}
                   </button>
                 </div>
               </>
@@ -860,13 +914,24 @@ export const MobileApp: React.FC = () => {
         )}
 
         {/* TAB 2.5: RL Live Training & 4090 D VRAM Monitor */}
-        {tab === "rl" && <RLMonitorPanel client={client} snapshot={snapshot} onHaptic={vibrate} />}
+        {(tab === "rl" || tab === "companion") && (!connected || !snapshot) && (
+          <section className="rm-card">
+            <strong>{tab === "rl" ? "训练状态未知" : "示教和遥操作暂不可用"}</strong>
+            <span>请检查工作站连接，恢复后将自动更新。</span>
+            <button className="rm-btn" onClick={() => setTab("pair")}>检查配对设置</button>
+          </section>
+        )}
+        {tab === "rl" && connected && snapshot && <RLMonitorPanel client={client} snapshot={snapshot} onHaptic={vibrate} />}
 
         {/* TAB 3: Arm-Side Companion (Deadman + Calib + MCAP/RL Annotation + 6D Teleop) */}
-        {tab === "companion" && (
+        {tab === "companion" && connected && snapshot && (
           <>
-            {/* Armed Deadman & 300ms Disconnect Safety Card */}
-            <section className="rm-card">
+            {isRealBackend ? <section className="rm-card">
+              <div className="rm-card-head"><strong>本机确认</strong><span>手机仅提交提案</span></div>
+              <button className="rm-btn" disabled={!connected}
+                onClick={() => void client.robotCommand("safe_home").catch(e => setCompanionMsg(String(e)))}>
+                <Home size={14}/>申请归位</button>
+            </section> : <section className="rm-card">
               <div className="rm-card-head">
                 <span className="rm-card-title">
                   <ShieldCheck size={14} />
@@ -894,7 +959,7 @@ export const MobileApp: React.FC = () => {
                   安全归位
                 </button>
               </div>
-            </section>
+            </section>}
 
             {/* Stage B1: FREE_TEACH Gravity Drag Teaching & 1:1 Replay */}
             <section className="rm-card">
@@ -915,24 +980,32 @@ export const MobileApp: React.FC = () => {
                     className="rm-btn rm-btn-primary"
                     onClick={async () => {
                       vibrate(25);
-                      await client.startFreeTeach("mobile_kinesthetic_demo", 20);
-                      setCompanionMsg("已开启 L0 零刚度重力拖拽示教，可直接牵引 B601-RS。");
+                      try {
+                        await client.startFreeTeach("mobile_kinesthetic_demo", 20);
+                        setCompanionMsg("已开启 L0 零刚度重力拖拽示教，可直接牵引 B601-RS。");
+                      } catch (err) {
+                        setCompanionMsg(err instanceof Error ? err.message : String(err));
+                      }
                     }}
                   >
                     <Hand size={13} />
-                    开始拖拽示教
+                    {isRealBackend ? "申请拖拽示教" : "开始拖拽示教"}
                   </button>
                 ) : (
                   <button
                     className="rm-btn rm-btn-danger"
                     onClick={async () => {
                       vibrate([30, 30]);
-                      const r = await client.stopFreeTeach();
-                      setCompanionMsg(
-                        r.ok
-                          ? `拖拽示教已保存 (${r.episode?.episode_id}, ${r.episode?.frame_count ?? 0} 帧)`
-                          : "拖拽示教已结束"
-                      );
+                      try {
+                        const r = await client.stopFreeTeach();
+                        setCompanionMsg(
+                          r.ok
+                            ? `拖拽示教已保存 (${r.episode?.episode_id}, ${r.episode?.frame_count ?? 0} 帧)`
+                            : "拖拽示教已结束"
+                        );
+                      } catch (err) {
+                        setCompanionMsg(`保存拖拽示教失败: ${String(err)}`);
+                      }
                     }}
                   >
                     <Square size={12} />
@@ -944,8 +1017,12 @@ export const MobileApp: React.FC = () => {
                     className="rm-btn"
                     onClick={async () => {
                       vibrate(15);
-                      const r = await client.markTeachWaypoint(`wp_${(snapshot.free_teach?.waypoint_count ?? 0) + 1}`);
-                      setCompanionMsg(`已打点关键帧 #${r.waypoint_count}`);
+                      try {
+                        const r = await client.markTeachWaypoint(`wp_${(snapshot.free_teach?.waypoint_count ?? 0) + 1}`);
+                        setCompanionMsg(`已打点关键帧 #${r.waypoint_count}`);
+                      } catch (err) {
+                        setCompanionMsg(`打点失败: ${String(err)}`);
+                      }
                     }}
                   >
                     <Flag size={13} />
@@ -956,19 +1033,23 @@ export const MobileApp: React.FC = () => {
                     className="rm-btn rm-btn-ok"
                     onClick={async () => {
                       vibrate(20);
-                      const r = await client.replayTeachEpisode({
-                        episode_id: snapshot?.free_teach?.last_episode_id || undefined,
-                        execution_mode: execMode,
-                      });
-                      setCompanionMsg(
-                        r.ok
-                          ? `1:1 复现完成 (${r.episode_id}, ${r.waypoints_replayed} 点)`
-                          : "暂无可复现示范"
-                      );
+                      try {
+                        const r = await client.replayTeachEpisode({
+                          episode_id: snapshot?.free_teach?.last_episode_id || undefined,
+                          execution_mode: isRealBackend && execMode !== "REAL_DRY_RUN" ? "REAL_AUTO" : execMode,
+                        });
+                        setCompanionMsg(
+                          r.ok
+                            ? `1:1 复现完成 (${r.episode_id}, ${r.waypoints_replayed} 点)`
+                            : "暂无可复现示范"
+                        );
+                      } catch (err) {
+                        setCompanionMsg(err instanceof Error ? err.message : String(err));
+                      }
                     }}
                   >
                     <Play size={13} />
-                    1:1 轨迹复现
+                    {isRealBackend ? "提交回放提案" : "1:1 轨迹复现"}
                   </button>
                 )}
               </div>
@@ -989,12 +1070,16 @@ export const MobileApp: React.FC = () => {
                 className={`rm-btn ${recording ? "rm-btn-danger" : "rm-btn-primary"}`}
                 onClick={async () => {
                   vibrate(25);
-                  if (recording) {
-                    const r = await client.stopMcap();
-                    setCompanionMsg(`已停止录包: ${r.file_id}`);
-                  } else {
-                    const r = await client.startMcap("mobile_companion");
-                    setCompanionMsg(`开始录包: ${r.file_id}`);
+                  try {
+                    if (recording) {
+                      const r = await client.stopMcap();
+                      setCompanionMsg(`已停止录包: ${r.file_id}`);
+                    } else {
+                      const r = await client.startMcap("mobile_companion");
+                      setCompanionMsg(`开始录包: ${r.file_id}`);
+                    }
+                  } catch (err) {
+                    setCompanionMsg(`录包操作失败: ${String(err)}`);
                   }
                 }}
               >
@@ -1006,8 +1091,12 @@ export const MobileApp: React.FC = () => {
                   className="rm-btn rm-btn-ok"
                   onClick={async () => {
                     vibrate(20);
-                    await client.mobileAnnotate({ outcome: "success", tags: ["mobile_rl"] });
-                    setCompanionMsg("已标记本回合: 成功 (Reward +1)");
+                    try {
+                      await client.mobileAnnotate({ outcome: "success", tags: ["mobile_rl"] });
+                      setCompanionMsg("已标记本回合: 成功 (Reward +1)");
+                    } catch (err) {
+                      setCompanionMsg(`标注失败: ${String(err)}`);
+                    }
                   }}
                 >
                   <ThumbsUp size={13} />
@@ -1017,8 +1106,12 @@ export const MobileApp: React.FC = () => {
                   className="rm-btn rm-btn-danger"
                   onClick={async () => {
                     vibrate(20);
-                    await client.mobileAnnotate({ outcome: "failure", tags: ["mobile_rl"] });
-                    setCompanionMsg("已标记本回合: 失败 (Reward 0)");
+                    try {
+                      await client.mobileAnnotate({ outcome: "failure", tags: ["mobile_rl"] });
+                      setCompanionMsg("已标记本回合: 失败 (Reward 0)");
+                    } catch (err) {
+                      setCompanionMsg(`标注失败: ${String(err)}`);
+                    }
                   }}
                 >
                   <ThumbsDown size={13} />
@@ -1028,8 +1121,12 @@ export const MobileApp: React.FC = () => {
                   className="rm-btn rm-btn-warn"
                   onClick={async () => {
                     vibrate(20);
-                    await client.mobileAnnotate({ outcome: "intervention", tags: ["hil_serl"] });
-                    setCompanionMsg("已记录人工接管干预片段");
+                    try {
+                      await client.mobileAnnotate({ outcome: "intervention", tags: ["hil_serl"] });
+                      setCompanionMsg("已记录人工接管干预片段");
+                    } catch (err) {
+                      setCompanionMsg(`标注失败: ${String(err)}`);
+                    }
                   }}
                 >
                   <Zap size={13} />
@@ -1117,9 +1214,9 @@ export const MobileApp: React.FC = () => {
               </div>
 
               <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
-                6D 相对位姿遥操（TidyBot++ 协议，需先开启上方 300ms 武装）：
+                {isRealBackend ? "6D 位姿提案 · 松手后提交一次微调" : "6D 相对位姿遥操 · 请先开启武装"}
               </div>
-              <Teleop6DPad armed={armed} onDelta={handleTeleopDelta} />
+              <Teleop6DPad proposeOnly={isRealBackend} armed={connected && !estop && (armed || isRealBackend)} onDelta={handleTeleopDelta} />
               <div className="rm-grid-3">
                 {[
                   { label: "X +1cm", d: [0.01, 0, 0] as [number, number, number] },
@@ -1133,14 +1230,14 @@ export const MobileApp: React.FC = () => {
                     key={b.label}
                     className="rm-btn rm-mono"
                     style={{ fontSize: 11.5, padding: "7px 4px" }}
-                    disabled={!armed}
+                    disabled={!connected || estop || (!isRealBackend && !armed)}
                     onClick={async () => {
                       vibrate(15);
                       try {
                         await client.mobileTeleop6D({
                           client_id: clientIdRef.current,
                           delta_xyz_m: b.d,
-                          execution_mode: execMode,
+                          execution_mode: isRealBackend ? "REAL_AUTO" : execMode,
                         });
                         setCompanionMsg(`6D 微调已执行: ${b.label}`);
                       } catch (err) {
@@ -1152,6 +1249,8 @@ export const MobileApp: React.FC = () => {
                   </button>
                 ))}
               </div>
+              {snapshot?.skill_workspace?.progress?.task==="handover" &&
+                <div role="status">{String(snapshot.skill_workspace.progress.message || "")}</div>}
               {companionMsg && (
                 <div className="rm-log-item rm-mono" style={{ fontSize: 11.5 }}>
                   {companionMsg}

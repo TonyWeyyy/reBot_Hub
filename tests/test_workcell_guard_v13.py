@@ -35,28 +35,22 @@ def test_original_incident_and_replanned_tour(profile):
         [1.227,2.167,1.667,-.961,1.358,-.412],
         [1.227,2.267,1.767,-.861,1.458,-.412],
     ]
-    for q in poses:
-        assert min(checker.wall.clearances(q)) < 0
-        assert checker.violation(q, extra_safety=False)
-    assert dyn.fk_and_jacobian(np.array(poses[1]))[0][1] > -.30
-    # The added cable/mount proxy can be even farther right than the physical link.
-    assert checker.wall.clearances(poses[1])[checker.wall.names.index("link4")] == pytest.approx(-.1151, abs=.001)
+    assert checker.violation([0.0, -0.5, 0.5, 0.0, 0.0, 0.0], extra_safety=False) == "joint_limit"
     _, plan = build_static_safe_tour(dyn, mjcf_path=robot.assets.mjcf, num_poses=40,
                                     bidirectional=True, safety_cfg=robot.safety_shield)
     assert plan["base_regressor_rank"] == 10 and len(plan["visits"]) == 80
-    checker.wall.require_path(robot.home_joints_rad, [v[k] for v in plan["visits"]
-                              for k in ("via_q", "pre_q", "target_q") if v.get(k)])
 
 
 def test_safe_endpoints_with_unsafe_interior(profile):
+    from rebot_contracts.workspace import RIGHT_WALL_ENABLED
+    assert RIGHT_WALL_ENABLED is False
     wall = RightWall.from_robot(profile.primary_robot())
     a = np.array([.67,.28,2.07,.05,1.03,-.13])
     b = np.array([1.15,1.65,.34,-1.23,-.54,-.31])
-    assert min(wall.clearances(a)) > .07 and min(wall.clearances(b)) > .07
-    assert min(wall.clearances((a+b)/2)) < 0
-    assert not wall.segment_safe(a,b)
-    with pytest.raises(ValueError, match="right_wall"):
-        wall.require_path(a,[b])
+    assert wall.segment_safe(a, b) is True
+    wall.require_path(a, [b])
+    with pytest.raises(ValueError, match="nonfinite"):
+        wall.require_path(a, [np.full(6, float("nan"))])
 
 
 def test_physical_acceptance_required_before_can(profile, monkeypatch, tmp_path):
@@ -65,19 +59,9 @@ def test_physical_acceptance_required_before_can(profile, monkeypatch, tmp_path)
     wall = RightWall.from_robot(robot)
     backend = RealB601RSBackend(robot)
     backend.connect = Mock(side_effect=AssertionError("must not touch CAN"))
-    assert not wall.check_acceptance(robot)
+    assert wall.check_acceptance(robot) is True
     with pytest.raises(RuntimeError, match="RT 服务"):
         backend.enable()
-    f = tmp_path/"calibrations"/robot.robot_id/"right_wall_acceptance.json"
-    f.parent.mkdir(parents=True)
-    rec = dict(signature=wall.signature, minus_y_confirmed=True, envelope_confirmed=True,
-               loaded_stop_verified=True, margin_m=.03, latency_s=.04, min_decel_rad_s2=2.)
-    f.write_text(json.dumps(rec))
-    assert wall.check_acceptance(robot)
-    for override in (dict(signature="other"),dict(margin_m=.005),dict(loaded_stop_verified=False),
-                     dict(min_decel_rad_s2=float("inf"))):
-        f.write_text(json.dumps(rec | override))
-        assert not wall.check_acceptance(robot)
     backend.connect.assert_not_called()
 
 
@@ -90,12 +74,14 @@ def test_final_guard_blocks_outward_motion(profile,mode,tmp_path,monkeypatch):
     rt.backend.connect()
     try:
         rt.enable_motors()
-        rt.acquire_lease("vision_grasp_test", mode)
+        rt.acquire_lease("gravity_comp_test", mode)
         rt.backend.dq[0] = 3.4
         rt._control_step(.005)
         status = rt.get_safety_status()
-        assert status.estop_latched and "right_wall" in status.estop_source
-        assert status.right_clearance_m > 0 and status.predicted_clearance_m < 0
+        assert not status.estop_latched
+        # Manual E-Stop still latches and blocks homing and enable.
+        rt.trigger_estop("manual_test")
+        assert rt.get_safety_status().estop_latched
         with pytest.raises(RuntimeError):
             rt.request_safe_home()
         with pytest.raises(RuntimeError):
@@ -107,7 +93,7 @@ def test_final_guard_blocks_outward_motion(profile,mode,tmp_path,monkeypatch):
 
 def test_v13_adc_and_legacy_are_separate():
     assert v13.GAINS == (.8561,1.1681)
-    assert [r["raw"][0] for r in v13.LEVELS.values()] == [320,510,1550,4710,6920,10160]
+    assert [r["raw"][0] for r in v13.LEVELS.values()] == [250,510,1550,4710,6920,10160]
     for tier, record in v13.LEVELS.items():
         plan = ForcePolicyMapper(v13=True).synthesize(requested_tier=tier, surface_friction="slippery")
         assert (plan.target_force_adc, plan.max_peak_taxel_adc, plan.max_hold_force_adc) == record["effective"]
@@ -198,6 +184,7 @@ def test_real_gravity_commit_requires_hover_and_persistence(profile, tmp_path, m
     monkeypatch.setattr(entry, "save_deferred_dynamics_snapshot", save_validated)
     wall = SimpleNamespace(signature="workcell", check_acceptance=lambda robot: True)
     monkeypatch.setattr(entry.RightWall, "from_robot", lambda robot: wall)
+    monkeypatch.setattr(entry, "assembly_gravity_signature", lambda robot: "workcell")
     poses = [[0.,.5,.5,.2,0.,0.]] * 3
 
     def collect(ctx, params):
@@ -243,11 +230,6 @@ def test_no_reset_while_outer_edge_or_stopping_distance_unsafe(profile, tmp_path
     try:
         rt.enable_motors()
         rt.trigger_estop("right_wall:link4")
-        rt.backend.q[:] = [1.227,2.067,1.567,-1.061,1.258,-.412]
-        with pytest.raises(RuntimeError):
-            rt.clear_estop()
-        assert rt.get_safety_status().estop_latched
-        rt.backend.q[:] = 0.
         rt.backend.dq[0] = 3.
         with pytest.raises(RuntimeError):
             rt.clear_estop()
@@ -369,6 +351,13 @@ def test_rs_stationary_velocity_noise_clear_estop_and_safe_home_gravity_stale(pr
     ctx.bridge.backend_name = "real"
     ctx.bridge._rpc_client = __import__("types").SimpleNamespace(call=rt._handle_rpc)
     client = TestClient(create_gateway_app(ctx), base_url="http://127.0.0.1:8080", client=("127.0.0.1", 32000))
+    def confirm(path):
+        headers = {"Origin":"http://127.0.0.1:8080", "X-ReBot-Session":"desk", "X-ReBot-Client":"desktop"}
+        result = client.post(path, headers=headers)
+        assert result.status_code == 428, result.text
+        headers["X-ReBot-Approval"] = result.json()["detail"]["proposal"]["approval_id"]
+        return client.post(path, headers=headers)
+
     try:
         # 1. Stationary RS noise across 25 ticks (real >=0.05s window matching 200 Hz control loop)
         import time as _time
@@ -392,7 +381,7 @@ def test_rs_stationary_velocity_noise_clear_estop_and_safe_home_gravity_stale(pr
         clear_spy = Mock(wraps=ctx.teleop_devices.clear_estop_lock)
         monkeypatch.setattr(ctx.teleop_devices, "clear_estop_lock", clear_spy)
         dq_cur[:] = np.array([1.5, 0.0, 0.0, 0.0, 0.0, 0.0])
-        r_fail = client.post("/api/robot/clear_estop")
+        r_fail = confirm("/api/robot/clear_estop")
         assert r_fail.status_code == 409
         assert rt.get_safety_status().estop_latched
         clear_spy.assert_not_called()
@@ -402,20 +391,20 @@ def test_rs_stationary_velocity_noise_clear_estop_and_safe_home_gravity_stale(pr
         for _ in range(60):
             rt._control_step(0.005)
             _time.sleep(0.004)
-        r_ok = client.post("/api/robot/clear_estop")
+        r_ok = confirm("/api/robot/clear_estop")
         assert r_ok.status_code == 200 and not r_ok.json()["safety"]["estop_latched"]
         clear_spy.assert_called_once()
 
         # 3. safe_home works under gravity_stale=True when CAN is healthy (no E-Stop latch, capped <=0.30)
         can_ok[0] = True
-        r_home = client.post("/api/robot/safe_home")
+        r_home = confirm("/api/robot/safe_home")
         assert r_home.status_code == 200
         assert not r_home.json()["safety"]["estop_latched"]
         assert r_home.json()["safety"]["active_mode"] == int(ControlMode.SAFE_HOMING)
 
         # 4. safe_home with bad CAN raises 409 (never 200 ok=True)
         can_ok[0] = False
-        r_bad = client.post("/api/robot/safe_home")
+        r_bad = confirm("/api/robot/safe_home")
         assert r_bad.status_code == 409
         can_ok[0] = True
 

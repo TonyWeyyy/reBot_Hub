@@ -110,9 +110,9 @@
   },
   "recommended_six_levels": {
     "ultra_fragile": {
-      "target_force": 320.0,
-      "max_peak_taxel": 350.0,
-      "max_hold_force": 610.0
+      "target_force": 250.0,
+      "max_peak_taxel": 270.0,
+      "max_hold_force": 480.0
     },
     "fragile": {
       "target_force": 510.0,

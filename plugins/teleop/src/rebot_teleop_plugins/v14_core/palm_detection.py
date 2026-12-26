@@ -35,10 +35,24 @@ import time
 import numpy as np
 import cv2
 
-import mediapipe as mp
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision as mp_vision
 from .servo_timing import compute_roi_box, remap_roi_landmarks
+
+mp = None
+mp_python = None
+mp_vision = None
+
+
+def _ensure_mediapipe():
+    global mp, mp_python, mp_vision
+    if mp is None:
+        import mediapipe as _mp  # noqa: PLC0415
+        from mediapipe.tasks import python as _mp_python  # noqa: PLC0415
+        from mediapipe.tasks.python import vision as _mp_vision  # noqa: PLC0415
+
+        mp = _mp
+        mp_python = _mp_python
+        mp_vision = _mp_vision
+    return mp, mp_python, mp_vision
 
 # ── 配置 ──────────────────────────────────────────────────
 PALM_LANDMARK_ID = 9        # MediaPipe 21 点中的 9 号点（中指根部 MCP），作为掌心代表点
@@ -88,7 +102,7 @@ class PalmDetector:
     CPU XNNPACK ~10ms 降至 GPU ~3~5ms。
     """
 
-    def __init__(self, backend="auto", roi_enable=False, roi_scale=0.68, max_infer_width: int | None = 480):
+    def __init__(self, backend="auto", roi_enable=False, roi_scale=0.68, max_infer_width: int | None = 480, *, single_recipient=False):
         """初始化 MediaPipe HandLandmarker 推理器。
 
         Args:
@@ -103,6 +117,11 @@ class PalmDetector:
         Raises:
             FileNotFoundError: ``config/hand_landmarker.task`` 模型文件不存在时抛出。
         """
+        self.single_recipient = single_recipient
+        self.handedness = None
+        if single_recipient:
+            roi_enable = False
+        _ensure_mediapipe()
         if not os.path.exists(MODEL_PATH):
             raise FileNotFoundError(
                 f"未找到模型文件 {MODEL_PATH}\n"
@@ -164,7 +183,7 @@ class PalmDetector:
             base_options=mp_python.BaseOptions(
                 model_asset_path=MODEL_PATH, delegate=delegate),
             running_mode=mp_vision.RunningMode.VIDEO,
-            num_hands=NUM_HANDS,
+            num_hands=2 if self.single_recipient else NUM_HANDS,
             min_hand_detection_confidence=MIN_DETECTION_CONFIDENCE,
             min_hand_presence_confidence=0.5,
             min_tracking_confidence=MIN_TRACKING_CONFIDENCE)
@@ -227,6 +246,14 @@ class PalmDetector:
         result = self.detector.detect_for_video(
             mp_image, self._next_timestamp_ms())
 
+        if self.single_recipient:
+            self.handedness = None
+            if len(result.hand_landmarks) != 1 or not result.handedness or not result.handedness[0]:
+                return None, None, None
+            side = result.handedness[0][0]
+            if side.score < 0.85:
+                return None, None, None
+            self.handedness = side.category_name
         if not result.hand_landmarks:
             self._roi_box = None
             return None, None, None

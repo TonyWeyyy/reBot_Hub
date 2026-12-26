@@ -326,7 +326,7 @@ class MITGainAutoTuner:
         ramp_s: float = 0.025,
     ) -> tuple[JointSysIDResult, bool, str]:
         """Excite a single joint by <= MAX_STEP_DEG while holding all other 5 joints safely."""
-        amp_rad = math.radians(min(abs(step_deg), MAX_STEP_DEG))
+        amp_rad = math.copysign(math.radians(min(abs(step_deg), MAX_STEP_DEG)), step_deg)
         n_pre = int(round(pre_s / self.dt_s))
         n_ramp = max(1, int(round(ramp_s / self.dt_s)))
         n_hold = int(round(hold_s / self.dt_s))

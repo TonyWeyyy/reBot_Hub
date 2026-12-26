@@ -239,6 +239,13 @@ def build_twin_grasp_rehearsal(
     place_pos_m: list[float] | None = None
     place_err = 0.0
 
+    cfg_store = getattr(ctx, "vision_config_store", None)
+    cfg_snap = cfg_store.snapshot() if cfg_store is not None and hasattr(cfg_store, "snapshot") else {}
+    table_clearance_m = float(
+        req.get("table_clearance_m", cfg_snap.get("table_clearance_m", robot.safety_shield.table_clearance_m))
+    )
+    table_clearance_mm = round(table_clearance_m * 1000.0, 1)
+
     if action_mode == "pick_and_place":
         place_pos_param = req.get("place_pos_m")
         if isinstance(place_pos_param, (list, tuple)) and len(place_pos_param) == 3:
@@ -250,8 +257,13 @@ def build_twin_grasp_rehearsal(
                 px, py, pz = float(dx), float(dy), max(0.04, float(dz) + 0.5 * float(dest_obj.size_3d_m[2]) + 0.015)
             else:
                 px, py, pz = (0.24, -0.15, 0.055)
+        raw_place_off = req.get("place_xyz_offset_m", cfg_snap.get("place_xyz_offset_m", [0.0, 0.0, 0.0]))
+        if isinstance(raw_place_off, (list, tuple)) and len(raw_place_off) == 3:
+            px += max(-0.08, min(0.08, float(raw_place_off[0])))
+            py += max(-0.08, min(0.08, float(raw_place_off[1])))
+            pz += max(-0.08, min(0.08, float(raw_place_off[2])))
         shield_cfg = robot.safety_shield
-        min_place_z = max(0.03, float(shield_cfg.table_z_m) + float(shield_cfg.table_clearance_m) + 0.01)
+        min_place_z = max(0.02, float(shield_cfg.table_z_m) + table_clearance_m + 0.01)
         rim_clearance = float(req.get("rim_clearance_m", 0.10))
         place_z = max(min_place_z, pz)
         pre_place = (px, py, min(0.45, place_z + rim_clearance))
@@ -374,8 +386,8 @@ def build_twin_grasp_rehearsal(
     warnings: list[str] = []
     if min_joint_margin_deg < 3.0:
         warnings.append(f"J{worst_joint_idx} 距安全软限位仅 {min_joint_margin_deg:.1f}°")
-    if min_table_clearance_mm < 10.0:
-        warnings.append(f"TCP 距桌面最低余量 {min_table_clearance_mm:.1f} mm")
+    if min_table_clearance_mm < table_clearance_mm:
+        warnings.append(f"TCP 距桌面最低余量 {min_table_clearance_mm:.1f} mm（低于安全底线 {table_clearance_mm:.0f} mm）")
     if min_obs_clearance_mm is not None and min_obs_clearance_mm < 15.0:
         warnings.append(f"轨迹距周边障碍物最近 {min_obs_clearance_mm:.1f} mm")
     if ik_max_err_mm > 15.0:

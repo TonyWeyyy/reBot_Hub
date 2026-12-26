@@ -13,14 +13,21 @@ from pathlib import Path
 
 from rebot_contracts import (
     ExecutionMode,
+    delete_log_sessions,
+    evaluate_cleanup_plan,
     get_hub_root,
+    get_log_storage_stats,
     init_hub_logging,
     list_log_sessions,
     load_profile,
+    load_retention_policy,
     load_yaml_expanded,
     log_hub_event,
     read_log_tail,
+    run_log_cleanup,
     sanitize_ros_env,
+    save_retention_policy,
+    set_session_pinned,
     shutdown_hub_logging,
 )
 
@@ -390,6 +397,8 @@ def graph_run(
     """Execute a HybridTaskGraph workflow.yaml from the CLI."""
     from rebot_gateway import ReBotGatewayContext
 
+    if backend == "real" and mode != ExecutionMode.REAL_DRY_RUN:
+        raise typer.BadParameter("真机任务请通过工作站本机确认，CLI 仅可预演")
     wf_path = Path(workflow)
     if not wf_path.is_file():
         wf_path = get_hub_root() / "skills" / workflow / "workflow.yaml"
@@ -808,6 +817,330 @@ def logs_path() -> None:
         console.print(str(get_hub_root() / "hub_log"))
         return
     print(str(Path(res["path"]).parent))
+
+
+@logs_app.command("summary")
+def logs_summary(
+    session: str = typer.Option("latest", "--session", "-s"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Display structured session summary statistics."""
+    import json as _json
+    from rebot_contracts.diagnosis_engine import analyze_session
+
+    res = analyze_session(session=session)
+    if as_json:
+        print(_json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        return
+    ov, st, pf = res["overview"], res["stats"], res["performance"]
+    console.print(f"[bold cyan]Session:[/bold cyan] {res['session_id']} ({'legacy v1' if res['is_legacy'] else 'v2'})")
+    console.print(
+        f"Errors={st['error_count']}  Warnings={st['warning_count']}  Incidents={st['incident_count']}  "
+        f"SlowHTTP={st['slow_request_count']}  Ops={st['total_operations']}  "
+        f"Normal428={ov['normal_428_filtered']}  PulseOK={ov['pulse_ok_count']}  PulseFail={ov['pulse_fail_count']}"
+    )
+    console.print(
+        f"RT AvgHz={pf['rt_hz_avg']}  P99Max={pf['rt_p99_max_ms']}ms  Overruns={pf['rt_overruns']}  "
+        f"CPUPeak={pf['cpu_peak_pct']}%  MemPeak={pf['mem_peak_pct']}%"
+    )
+
+
+@logs_app.command("diagnose")
+def logs_diagnose(
+    session: str = typer.Option("latest", "--session", "-s"),
+    refresh: bool = typer.Option(False, "--refresh"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Print automatic Chinese fault diagnosis report (diagnosis.md)."""
+    import json as _json
+    from rebot_contracts.diagnosis_engine import analyze_session, render_diagnosis_markdown, write_session_reports
+    from rebot_contracts import resolve_session_dir
+
+    if refresh:
+        sdir = resolve_session_dir(session)
+        write_session_reports(sdir)
+    res = analyze_session(session=session)
+    if as_json:
+        print(_json.dumps(res, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(render_diagnosis_markdown(res))
+
+
+@logs_app.command("operations")
+def logs_operations(
+    session: str = typer.Option("latest", "--session", "-s"),
+    limit: int = typer.Option(30, "--limit", "-n"),
+    failed_only: bool = typer.Option(False, "--failed-only"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List user/system operations and outcomes."""
+    import json as _json
+    from rebot_contracts.diagnosis_engine import query_operations
+
+    res = query_operations(session=session, limit=limit, failed_only=failed_only)
+    if as_json:
+        print(_json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        return
+    table = Table(title=f"Operations ({res['session_id']})")
+    table.add_column("OP ID", style="cyan")
+    table.add_column("Time")
+    table.add_column("Status")
+    table.add_column("Action")
+    table.add_column("Reason")
+    table.add_column("ms")
+    for op in res["operations"]:
+        table.add_row(
+            str(op.get("op_id") or "-"),
+            str(op.get("iso") or "")[-12:],
+            str(op.get("status") or "-"),
+            str(op.get("action") or "")[:48],
+            str(op.get("reason_code") or "-"),
+            str(op.get("duration_ms") if op.get("duration_ms") is not None else "-"),
+        )
+    console.print(table)
+
+
+@logs_app.command("incidents")
+def logs_incidents(
+    session: str = typer.Option("latest", "--session", "-s"),
+    detail: str = typer.Option("", "--detail"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List captured pre/post-fault incident bundles or inspect a single incident."""
+    import json as _json
+    from rebot_contracts.diagnosis_engine import list_incidents, load_incident_detail
+
+    if detail:
+        res = load_incident_detail(detail, session=session)
+        print(_json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        return
+    items = list_incidents(session=session)
+    if as_json:
+        print(_json.dumps({"ok": True, "incidents": items}, ensure_ascii=False, indent=2, default=str))
+        return
+    if not items:
+        console.print("[green]No incidents captured in this session.[/green]")
+        return
+    table = Table(title=f"Incidents ({session})")
+    table.add_column("Incident ID", style="red")
+    table.add_column("Time")
+    table.add_column("Reason")
+    table.add_column("Triggers")
+    table.add_column("Samples")
+    table.add_column("Incomplete")
+    for it in items:
+        table.add_row(
+            str(it.get("incident_id", "")),
+            str(it.get("first_trigger_iso", "")),
+            str(it.get("primary_reason", "")),
+            str(it.get("coalesced_count", 1)),
+            str(it.get("total_samples", 0)),
+            "YES" if it.get("incomplete") else "NO",
+        )
+    console.print(table)
+
+
+@logs_app.command("trace")
+def logs_trace(
+    trace_id: str = typer.Option(..., "--id", help="trace_id, op_id (e.g. OP-0001), or run_id"),
+    session: str = typer.Option("latest", "--session", "-s"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Trace an operation across gateway, approvals, task graph, plugins, RT & incidents."""
+    import json as _json
+    from rebot_contracts.diagnosis_engine import trace_operation
+
+    res = trace_operation(trace_id, session=session)
+    if as_json:
+        print(_json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        return
+    console.print(f"[bold cyan]Trace {trace_id}[/bold cyan] (session={res['session_id']}, ops={len(res['operations'])}, events={len(res['events'])}, incidents={len(res['incidents'])})")
+    for ev in res["events"]:
+        console.print(f"  {ev.get('iso','')} | {ev.get('level','')} | {ev.get('subsystem','')} | [{ev.get('event','')}] {ev.get('summary','')}")
+
+
+@logs_app.command("export")
+def logs_export(
+    session: str = typer.Option("latest", "--session", "-s"),
+    output: str = typer.Option("", "--output", "-o"),
+    include_mcap: bool = typer.Option(False, "--include-mcap"),
+) -> None:
+    """Export a sanitized .zip diagnostic bundle."""
+    from rebot_contracts.diagnosis_engine import export_sanitized_bundle
+
+    out_p = export_sanitized_bundle(
+        session=session,
+        output_path=output or None,
+        include_mcap=include_mcap,
+    )
+    console.print(f"[green]Sanitized diagnostic bundle created:[/green] {out_p} ({out_p.stat().st_size} bytes)")
+
+
+@logs_app.command("policy")
+def logs_policy(
+    enable: bool | None = typer.Option(None, "--enable/--disable", help="Enable or disable automatic periodic cleanup"),
+    days: int | None = typer.Option(None, "--days", help="Retention days (0 = unlimited)"),
+    keep: int | None = typer.Option(None, "--keep", help="Max sessions to keep (0 = unlimited)"),
+    max_mb: int | None = typer.Option(None, "--max-mb", help="Max total hub_log size in MB (0 = unlimited)"),
+    interval_min: int | None = typer.Option(None, "--interval-min", help="Background sweep interval in minutes (5-1440)"),
+    include_legacy: bool | None = typer.Option(None, "--include-legacy/--no-include-legacy", help="Include legacy YYYYMMDD_HHMMSS_* sessions"),
+    clean_safety_events: bool | None = typer.Option(None, "--clean-safety-events/--no-clean-safety-events", help="Also prune expired files in assets/safety_events/"),
+    active_cap_pct: int | None = typer.Option(None, "--active-cap-pct", help="Active session rotated-shard cap ratio in percent (20-95)"),
+    reset: bool = typer.Option(False, "--reset", help="Reset policy to built-in defaults"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """View or update persistent runtime log retention & scheduled cleanup policy."""
+    import json as _json
+
+    patch: dict[str, object] = {}
+    if enable is not None:
+        patch["enabled"] = enable
+    if days is not None:
+        patch["max_age_days"] = days
+    if keep is not None:
+        patch["keep_sessions"] = keep
+    if max_mb is not None:
+        patch["max_total_mb"] = max_mb
+    if interval_min is not None:
+        patch["check_interval_minutes"] = interval_min
+    if include_legacy is not None:
+        patch["include_legacy_timestamped"] = include_legacy
+    if clean_safety_events is not None:
+        patch["clean_safety_events"] = clean_safety_events
+    if active_cap_pct is not None:
+        patch["active_session_cap_ratio"] = max(20, min(95, active_cap_pct)) / 100.0
+
+    policy = save_retention_policy(patch, reset=reset) if (patch or reset) else load_retention_policy()
+    storage = get_log_storage_stats()
+    plan = evaluate_cleanup_plan(policy=policy)
+    if as_json:
+        print(_json.dumps({"ok": True, "policy": policy, "storage": storage, "preview": plan}, ensure_ascii=False, indent=2, default=str))
+        return
+
+    table = Table(title="Runtime Log Retention Policy")
+    table.add_column("Setting", style="cyan")
+    table.add_column("Value")
+    table.add_row("enabled", str(policy["enabled"]))
+    table.add_row("max_age_days", f"{policy['max_age_days']} (0=unlimited)")
+    table.add_row("keep_sessions", f"{policy['keep_sessions']} (0=unlimited)")
+    table.add_row("max_total_mb", f"{policy['max_total_mb']} MB (0=unlimited)")
+    table.add_row("check_interval_minutes", f"{policy['check_interval_minutes']} min")
+    table.add_row("active_session_cap_ratio", f"{round(policy['active_session_cap_ratio'] * 100)}%")
+    table.add_row("include_legacy_timestamped", str(policy["include_legacy_timestamped"]))
+    table.add_row("clean_safety_events", str(policy["clean_safety_events"]))
+    table.add_row("current_usage", f"{round(storage['total_bytes'] / (1024 * 1024), 2)} MB ({storage['session_count']} sessions)")
+    table.add_row(
+        "pending_cleanup_preview",
+        f"sessions={len(plan['sessions_to_delete'])} shards={len(plan['active_shards_to_delete'])} safety={len(plan['safety_files_to_delete'])} freed={round(plan['total_freed_bytes'] / (1024 * 1024), 2)} MB",
+    )
+    console.print(table)
+
+
+@logs_app.command("clean")
+def logs_clean(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview items to delete without modifying disk"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+    days: int | None = typer.Option(None, "--days", help="Override retention days for this run"),
+    keep: int | None = typer.Option(None, "--keep", help="Override max sessions for this run"),
+    max_mb: int | None = typer.Option(None, "--max-mb", help="Override max total MB for this run"),
+    include_legacy: bool | None = typer.Option(None, "--include-legacy/--no-include-legacy"),
+    clean_safety_events: bool | None = typer.Option(None, "--clean-safety-events/--no-clean-safety-events"),
+    session: list[str] = typer.Option([], "--session", "-s", help="Explicit session ID(s) to delete"),
+    all_closed: bool = typer.Option(False, "--all-closed", help="Delete all closed & unpinned sessions"),
+    pin: str = typer.Option("", "--pin", help="Pin/protect a session ID from cleanup"),
+    unpin: str = typer.Option("", "--unpin", help="Unpin a session ID"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Clean expired/excess hub_log sessions, delete selected sessions, or pin/unpin sessions."""
+    import json as _json
+
+    if pin or unpin:
+        sid = pin or unpin
+        res = set_session_pinned(sid, bool(pin))
+        if as_json:
+            print(_json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            console.print(f"[green]Session {res['session_id']} pinned={res['pinned']}[/green]")
+        return
+
+    if session or all_closed:
+        if dry_run:
+            items = list_log_sessions(limit=500)
+            target_set = set(session)
+            would_del = []
+            would_skip = []
+            for it in items:
+                if not all_closed and it["session_id"] not in target_set:
+                    continue
+                if it.get("deletable"):
+                    would_del.append({"session_id": it["session_id"], "size_bytes": it.get("size_bytes", 0)})
+                elif not all_closed or it.get("kind") != "manual_archive":
+                    would_skip.append({"session_id": it["session_id"], "reason": "protected/active/pinned"})
+            out = {"ok": True, "dry_run": True, "sessions_to_delete": would_del, "skipped": would_skip}
+            if as_json:
+                print(_json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                freed_mb = round(sum(x["size_bytes"] for x in would_del) / (1024 * 1024), 2)
+                console.print(f"[cyan]Dry-run:[/cyan] would delete {len(would_del)} session(s) ({freed_mb} MB), skip {len(would_skip)}.")
+            return
+        if not yes and not typer.confirm("Delete selected closed log sessions? (active/pinned/manual archives stay protected)"):
+            raise typer.Abort()
+        res = delete_log_sessions(session or None, delete_all_closed=all_closed)
+        if as_json:
+            print(_json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            console.print(
+                f"[green]Deleted {len(res['deleted'])} session(s)[/green], skipped={len(res['skipped'])}, "
+                f"freed={round(res['freed_bytes'] / (1024 * 1024), 2)} MB"
+            )
+        return
+
+    override: dict[str, object] = {}
+    if days is not None:
+        override["max_age_days"] = days
+    if keep is not None:
+        override["keep_sessions"] = keep
+    if max_mb is not None:
+        override["max_total_mb"] = max_mb
+    if include_legacy is not None:
+        override["include_legacy_timestamped"] = include_legacy
+    if clean_safety_events is not None:
+        override["clean_safety_events"] = clean_safety_events
+
+    plan = evaluate_cleanup_plan(policy=override or None)
+    n_sess = len(plan["sessions_to_delete"])
+    n_sh = len(plan["active_shards_to_delete"])
+    n_se = len(plan["safety_files_to_delete"])
+    freed_mb = round(plan["total_freed_bytes"] / (1024 * 1024), 2)
+
+    if dry_run:
+        if as_json:
+            print(_json.dumps(plan, ensure_ascii=False, indent=2, default=str))
+        else:
+            console.print(f"[cyan]Dry-run preview:[/cyan] sessions={n_sess}, active_shards={n_sh}, safety_files={n_se}, freed={freed_mb} MB")
+            for item in plan["sessions_to_delete"][:30]:
+                console.print(f"  - {item['session_id']} ({item['reason']}, {round(item['size_bytes'] / 1024, 1)} KB)")
+        return
+
+    if n_sess == 0 and n_sh == 0 and n_se == 0:
+        if as_json:
+            print(_json.dumps({"ok": True, "dry_run": False, "removed_sessions": [], "removed_shards": [], "removed_safety_files": [], "freed_bytes": 0}, ensure_ascii=False))
+        else:
+            console.print("[green]All logs already match retention policy; nothing to clean.[/green]")
+        return
+
+    if not yes and not typer.confirm(f"Clean {n_sess} session(s), {n_sh} shard(s), {n_se} safety file(s) (~{freed_mb} MB)?"):
+        raise typer.Abort()
+
+    res = run_log_cleanup(policy=override or None, dry_run=False, trigger="cli")
+    if as_json:
+        print(_json.dumps(res, ensure_ascii=False, indent=2, default=str))
+    else:
+        console.print(
+            f"[green]Cleanup complete:[/green] sessions={len(res['removed_sessions'])}, "
+            f"shards={len(res['removed_shards'])}, safety_files={len(res['removed_safety_files'])}, "
+            f"freed={round(res['freed_bytes'] / (1024 * 1024), 2)} MB"
+        )
 
 
 if __name__ == "__main__":

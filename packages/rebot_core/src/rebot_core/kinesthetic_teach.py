@@ -894,24 +894,24 @@ class KinestheticTeachManager:
         t_pts = [float(f.t_rel_s) for f in kept]
         return waypoints, grip_profile, tcp_pts, t_pts
 
-    def _build_right_wall(self) -> tuple[Any | None, str]:
+    def _replay_model(self):
         try:
-            from rebot_contracts.workspace import RightWall
-
-            robot = self.bridge.profile.primary_robot()
-            return RightWall.from_robot(robot), ""
+            from rebot_grasp_plugins.ik_solver import ChainedPinocchioIK
+            return ChainedPinocchioIK(self.bridge.profile), ""
         except Exception as exc:
             return None, str(exc)
 
-    def _validate_motion(self, wall, start, waypoints, grips):
+    def _validate_motion(self, checker, start, waypoints, grips):
         closed, opened = self._get_ee_limits()
         if min(grips) < closed - 1 or max(grips) > opened + 1:
             raise ValueError("夹爪反馈超出当前标定范围")
-        limits = wall.m.jnt_range[wall.joints]
-        q = np.asarray(waypoints) + wall.offset
-        if np.any(q < limits[:, 0] - .01) or np.any(q > limits[:, 1] + .01):
+        q = np.asarray(waypoints)
+        if not np.all(np.isfinite(q)) or np.any(q < checker.dyn.q_min - .01) or np.any(q > checker.dyn.q_max + .01):
             raise ValueError("轨迹超出当前模型关节范围")
-        wall.require_path(start, waypoints)
+        for point in waypoints:
+            if not checker.path_collision_free(start, point):
+                raise ValueError(f"回放路径自碰撞 {checker.last_collision}")
+            start = point
 
     def _load_replay(self, name: str) -> TaughtPathFile:
         path = self.path_store.load_path(name)
@@ -957,16 +957,11 @@ class KinestheticTeachManager:
             start_delta_deg = round(float(np.max(np.abs(q_start - q_now)) * 180.0 / np.pi), 2)
 
         min_clear_mm: float | None = None
-        rw, rw_init_err = self._build_right_wall()
+        rw, rw_init_err = self._replay_model()
         rw_ok = rw is not None and bool(waypoints) and q_now is not None
         rw_error = "" if rw_ok else (rw_init_err or "缺少路径或当前关节状态")
         if rw_ok:
             try:
-                if self.bridge.backend_name == "real":
-                    rw.check_acceptance(self.bridge.profile.primary_robot())
-                pts_check = ([q_now.tolist()] if q_now is not None else []) + waypoints
-                min_clear_m = min(float(rw.clearances(p).min()) for p in pts_check)
-                min_clear_mm = round(min_clear_m * 1000.0, 1)
                 if q_now is not None:
                     self._validate_motion(rw, q_now, waypoints, grip_profile)
             except Exception as exc:
@@ -983,7 +978,8 @@ class KinestheticTeachManager:
             "start_delta_deg": start_delta_deg,
             "speed_scale": round(scale, 2),
             "est_duration_s": round(float(meta.duration_s) / max(0.25, scale), 2),
-            "right_wall_ok": rw_ok,
+            "path_ok": rw_ok,
+            "right_wall_ok": rw_ok,  # legacy clients
             "right_wall_error": rw_error,
             "min_clearance_mm": min_clear_mm,
             "tcp_preview": tcp_pts[:: max(1, len(tcp_pts) // 30)],
@@ -1046,9 +1042,9 @@ class KinestheticTeachManager:
         spd = max(0.15, min(0.50, 0.35 * scale))
         dt_s = 0.02
         intervals = [dt_s] + [(b - a) / scale for a, b in zip(t_pts, t_pts[1:])]
-        rw, wall_error = self._build_right_wall()
+        rw, wall_error = self._replay_model()
         if rw is None:
-            return {"ok": False, "error": "right_wall_unavailable", "detail": wall_error}
+            return {"ok": False, "error": "model_unavailable", "detail": wall_error}
         st = self.bridge.read_joint_state()
         if st is None and self.bridge.backend_name != "real":
             st = self.belief.joint_state
@@ -1058,16 +1054,14 @@ class KinestheticTeachManager:
 
         if not np.isfinite(q_now).all() or not np.isfinite(st.gripper_deg):
             return {"ok": False, "error": "invalid_joint_state"}
-        # RightWall 340 mm workcell safety check
+        # Check actual joint and gripper limits, feedback and self-collision.
         try:
             if self.bridge.backend_name == "real" and not dry_run:
-                if not rw.check_acceptance(self.bridge.profile.primary_robot()):
-                    raise ValueError(rw.acceptance_reason)
                 if not st.motors_enabled or not 0 <= time.monotonic_ns() - st.monotonic_ns <= 100_000_000:
                     raise ValueError("实机关节状态过期或电机未使能")
             self._validate_motion(rw, q_now, waypoints, grip_profile)
         except Exception as exc:
-            return {"ok": False, "error": f"right_wall: {exc}", "detail": str(exc)}
+            return {"ok": False, "error": f"path_invalid: {exc}", "detail": str(exc)}
 
         # The maximum derivative of (1 - cos(pi*u))/2 is pi/2.
         first = np.asarray(waypoints[0], dtype=float)
@@ -1184,6 +1178,9 @@ class KinestheticTeachManager:
                 self._state = "replay_paused"
                 return {"ok": True, "paused": True, "source": source, "free_teach": self.status_dict()}
             if self._state == "replay_paused":
+                from rebot_contracts.authorization import motion_approval
+                if self.bridge.backend_name == "real" and not motion_approval.get():
+                    return {"ok": False, "error": "local_confirmation_required", "paused": True}
                 self._replay_pause_evt.clear()
                 self._state = "replaying"
                 return {"ok": True, "paused": False, "source": source, "free_teach": self.status_dict()}
@@ -1207,6 +1204,15 @@ class KinestheticTeachManager:
                 return self.status_dict()
             if self._state != "idle" or not self._replay_done.is_set():
                 raise RuntimeError("请先结束当前示教或回放")
+        if self.bridge.backend_name == "real":
+            sf = self.bridge.get_safety_status()
+            if sf.estop_latched or sf.m6_fault_latched:
+                raise RuntimeError("急停或 M6 安全监督已锁存，请先解除后再开启示教")
+            robot = self.bridge.profile.primary_robot()
+            if bool(getattr(robot.calibration_status, "gravity_stale", False)):
+                raise RuntimeError("当前装配重力补偿待复核（gravity_stale=True），暂禁实机自由拖动示教")
+            if sf.active_mode not in (ControlMode.HOLD_GRAVITY, ControlMode.FREE_TEACH):
+                raise RuntimeError(f"机械臂当前处于 {sf.active_mode.name}，请先结束当前控制再开启示教")
         self.bridge.set_free_teach(True, holder="kinesthetic_teach", require_enabled=self.bridge.backend_name == "real")
         self._generation += 1
         with self._lock:

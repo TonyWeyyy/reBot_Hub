@@ -534,7 +534,12 @@ class TeleopHardwareRunner:
                 if gripper_deg is not None
                 else (self._gripper_target_deg if self._gripper_target_deg is not None else st.gripper_deg)
             )
-            g_cmd = float(np.clip(g_raw, 5.2, 285.2))
+            ee_cfg = self.bridge.profile.primary_robot().end_effector
+            grip_lo = min(float(ee_cfg.closed_deg), float(ee_cfg.open_deg))
+            grip_hi = max(float(ee_cfg.closed_deg), float(ee_cfg.open_deg))
+            g_cmd = float(np.clip(g_raw, grip_lo, grip_hi))
+            prev_g = float(self._gripper_target_deg if self._gripper_target_deg is not None else st.gripper_deg)
+            is_closing = g_cmd < prev_g - 0.5
             self._gripper_target_deg = g_cmd
 
             self.bridge.send_rt_command(
@@ -545,6 +550,7 @@ class TeleopHardwareRunner:
                     q_des_rad=self._q_target.tolist(),
                     gripper_deg=g_cmd,
                     max_speed_rad_s=float(max_speed_rad_s),
+                    tactile_guard_enabled=bool(is_closing and ee_cfg.tactile_sensor),
                     armed=True,
                 )
             )
@@ -655,7 +661,12 @@ class TeleopHardwareRunner:
                         leader_q = np.asarray([float(parts[i]) for i in range(6)], dtype=np.float64)
                         st = self.bridge.read_joint_state()
                         if st is not None:
-                            delta_q = (leader_q - np.asarray(st.q_act_rad, dtype=np.float64)).tolist()
+                            ref_q = (
+                                self._q_target
+                                if self._q_target is not None
+                                else np.asarray(st.q_act_rad, dtype=np.float64)
+                            )
+                            delta_q = (leader_q - ref_q).tolist()
                             grip = float(parts[6]) if len(parts) >= 7 else None
                             if not self._ensure_lease_and_send(dev, delta_q, dt_s=0.05, gripper_deg=grip, max_speed_rad_s=0.6):
                                 break
@@ -756,12 +767,13 @@ class TeleopHardwareRunner:
                     else:
                         e_eff = e_cam * ((e_norm - deadzone_m) / e_norm)
 
-                    # Hysteresis pinch -> gripper control
+                    # Hysteresis pinch -> gripper control using profile calibrated limits
                     if det.pinch_ratio is not None:
+                        _ee_p = self.bridge.profile.primary_robot().end_effector
                         if det.pinch_ratio < 0.28:
-                            grip_cmd = 5.2
+                            grip_cmd = float(_ee_p.closed_deg)
                         elif det.pinch_ratio > 0.55:
-                            grip_cmd = 285.2
+                            grip_cmd = float(_ee_p.open_deg)
 
                     p_palm_base = np.zeros(3, dtype=np.float64)
                     if dyn is not None:
@@ -799,15 +811,20 @@ class TeleopHardwareRunner:
                             q_cand = np.clip(q_eval + dq_step, q_lo_eff, q_hi_eff)
                             dq_step = q_cand - q_eval
 
-                            # Workspace pre-guard so L0 SafeTeleopController never hits RETURN_HOME
+                            # Workspace pre-guard (including Y bounds from profile) so L0 SafeTeleopController stays safe
+                            _ws_sh = self.bridge.profile.primary_robot().safety_shield
                             tcp_next = tcp_pos + (J6[:3, :] @ dq_step)
                             r_cur = math.hypot(float(tcp_pos[0]), float(tcp_pos[1]))
                             r_next = math.hypot(float(tcp_next[0]), float(tcp_next[1]))
+                            y_lo = float(_ws_sh.workspace_min_m[1])
+                            y_hi = float(_ws_sh.workspace_max_m[1])
                             if (
                                 (r_next > 0.39 and r_next > r_cur)
                                 or (float(tcp_next[2]) < 0.085 and float(tcp_next[2]) < float(tcp_pos[2]))
                                 or (float(tcp_next[2]) > 0.56 and float(tcp_next[2]) > float(tcp_pos[2]))
                                 or (float(tcp_next[0]) < 0.10 and float(tcp_next[0]) < float(tcp_pos[0]))
+                                or (float(tcp_next[1]) < y_lo and float(tcp_next[1]) < float(tcp_pos[1]))
+                                or (float(tcp_next[1]) > y_hi and float(tcp_next[1]) > float(tcp_pos[1]))
                             ):
                                 dq_step[:] = 0.0
                         else:

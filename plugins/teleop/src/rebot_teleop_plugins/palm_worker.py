@@ -65,11 +65,7 @@ _SPEED_SCALES: dict[str, float] = {
     "high": 0.75,
     "full": 1.0,
 }
-_GRIPPER_SPEED_RATES: dict[str, float] = {
-    "slow": 90.0,
-    "medium": 180.0,
-    "fast": 280.0,
-}
+from rebot_contracts.control_parameters import PALM_SPEEDS as _GRIPPER_SPEED_RATES
 _WIN_NAME = "ReBot v14 Palm Follow [60FPS Native]"
 
 _stdout_lock = threading.Lock()
@@ -244,10 +240,10 @@ class _ShmWorkerBackend:
             q_des_rad=[float(x) for x in q_des[:6]],
             dq_des_rad_s=[float(x) for x in dq_des[:6]],
             gripper_deg=float(np.clip(gripper_deg, self.gripper_closed_deg, self.gripper_open_deg)),
-            gripper_max_rate_deg_s=float(getattr(self, "gripper_max_rate_deg_s", 180.0)),
+            gripper_max_rate_deg_s=float(getattr(self, "gripper_max_rate_deg_s", 300.0)),
             max_speed_rad_s=float(self.max_joint_speed_cap),
             tactile_guard_enabled=True,
-            tactile_force_tier="L4_standard",
+            tactile_force_tier=getattr(self, "force_tier", "L4_standard"),
             armed=True,
             heartbeat_seq=self._hb_seq,
             monotonic_ns=time.monotonic_ns(),
@@ -501,8 +497,8 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
                     shared["enable_gripper"] = bool(msg.get("enable_gripper", True))
             elif cmd == "set_gripper_speed":
                 glvl = str(msg.get("level") or "")
-                rate = float(msg.get("rate_deg_s", _GRIPPER_SPEED_RATES.get(glvl, 180.0)))
-                rate = float(np.clip(rate, 30.0, 280.0))
+                rate = float(msg.get("rate_deg_s", _GRIPPER_SPEED_RATES.get(glvl, 300.0)))
+                rate = float(np.clip(rate, 30.0, 450.0))
                 with state_lock:
                     if glvl in _GRIPPER_SPEED_RATES:
                         shared["gripper_speed_level"] = glvl
@@ -564,6 +560,8 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
             tcp_frame=str(startup.get("tcp_frame") or "link6"),
         )
 
+        backend.force_tier = startup.get("force_tier", "L4_standard")
+        backend.gripper_max_rate_deg_s = gripper_max_rate_deg_s
         T_tcp_cam = np.asarray(startup["T_tcp_camera"], dtype=np.float64).reshape(4, 4)
         pipeline = ServoV14Pipeline(cfg=cfg, backend=backend, T_tcp_camera=T_tcp_cam)
         q_anchor = backend.sync_q_cmd_from_act()
@@ -588,6 +586,7 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
         )
         tracker = PalmTracker()
         depth_guard = DepthProtectionChain(cfg.depth, target_distance_m=distance_m)
+        pinch_active = False
         gripper_mapper = PinchGripperMapper(
             closed_deg=float(startup["gripper_closed_deg"]),
             open_deg=float(startup["gripper_open_deg"]),
@@ -900,10 +899,16 @@ def run_worker(startup: dict[str, Any], *, camera_factory: Any = None, detector_
             pinch_p2: tuple[int, int] | None = None
             pinch_px_val: float | None = None
             pinch_ratio_val: float | None = None
+            pinch_live = bool(backend is not None and cur_enable_gripper and cur_following and landmarks is not None and src == "det")
+            if backend is not None and (pinch_live != pinch_active or (pinch_live and not gripper_mapper.frozen_by_motion and cur_js > gripper_mapper.move_speed_threshold)):
+                actual = backend.get_gripper_deg()
+                backend.set_gripper_deg(actual)
+                gripper_mapper.seed(actual)
+            pinch_active = pinch_live
             if landmarks is not None:
                 pinch_ratio_val, pinch_px_val, pinch_p1, pinch_p2 = pinch_ratio_and_px(landmarks, color_bgr.shape)
                 with state_lock:
-                    gripper_mapper.max_rate_deg_s = float(shared.get("gripper_max_rate_deg_s", 180.0))
+                    gripper_mapper.max_rate_deg_s = float(shared.get("gripper_max_rate_deg_s", 300.0))
                 if cur_enable_gripper and cur_following and src == "det":
                     was_frozen = bool(gripper_mapper.frozen_by_motion)
                     if was_frozen and cur_js <= gripper_mapper.move_speed_threshold:

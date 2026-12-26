@@ -1,8 +1,17 @@
 # ReBot Hub 当前阶段状态与架构总览
 
-> 快照日期：2026-12-23 · **v2.0 发布**（基于 Phase 6 基线 `e11228a`，默认工作站装配模型：`6ef3290d0bf0`）
+> 快照日期：2026-12-26 · **v3.0 正式版（`3.0.0`）**（默认工作站装配模型：`6ef3290d0bf0`；历史记录见 [CHANGELOG.md](../CHANGELOG.md)、[V21.md](V21.md)、[V211.md](V211.md)、[V212.md](V212.md)）
 
-## 0. v2.0 十项全面修复与升级摘要
+## 0. v3.0 核心升级摘要
+
+1. **双指触觉力控体系升级（L1–L6 + 无级 AUTO）**：统一系统设置、五联监控与视觉抓取力控偏好；引入 `stepless.py` / `stepless_guard.py` / `tactile_primitives.py`，支持渐进式 6 步触觉标定向导（1–3 必做解锁热重载，4–6 可选可跳过），强化单指偏载、滑移、过压与失联保护；开放视觉抓取通用与杯体独立 XYZ 补偿参数。详见 [`docs/STEPLESS_TACTILE.md`](STEPLESS_TACTILE.md)。
+2. **按需视觉生命周期与动态 6D 避障抓放**：新增 `vision_lifecycle.py` 实现检测模型按需加载/释放（默认打开软件不常驻后台检测）；引入 `rebot_core/dynamic_cbf/` 与 `skills/dynamic_6d_cbf_pick_place`，支持无模型 ICP+ESKF 与 FoundationPose 双方案、`LOCKED`/`PREDICTING` 同帧 HUD 及动态 CBF 避障抓放。
+3. **网关运动授权与工作站安全加固**：新增 `authorization.py` / `intent.py` / `motion.py` / `telemetry.py`，真机受保护请求采用 HTTP 428 本机审批确认卡、一次性消费与连续控制心跳；普通任务移除固定右墙边界副作用，保留重力标定路径安全规划与独立急停看门狗。详见 [`docs/WORKSTATION_UPGRADE_20261226.md`](WORKSTATION_UPGRADE_20261226.md)。
+4. **现代 Studio 工作站与任务图一致性**：升级整体界面视觉层级、主题质感与动态效果，优化力控选择器与 MCAP 录像管理（支持删除），补齐 `ErrorBoundary`、`TaskCamera`、`TrackingStatus`、`WorkstationReview`；完成技能库积木衔接契约校验（`graph_contracts.py`）与混合任务图运行隔离。
+5. **运行日志、故障诊断与定时清理（v2）**：新增 `diagnosis_engine.py`、`diagnostics.py`、`incidents.py` 与前端 `RuntimeLogCenter.tsx`，支持故障前后事故快照、跨进程链路追踪（`trace_id` / `op_id` / `run_id`）、中文诊断报告与脱敏包导出；支持持久化定时留存清理策略（默认 14 天 / 30 会话 / 2 GB / 30 分钟巡检），保护活跃会话、置顶会话、手动归档与 MCAP/标定资产，并提供 `rebot logs policy` / `rebot logs clean` CLI 与 Web「存储与清理」面板。
+6. **夹爪标定与手掌追踪对齐**：修复高开度段夹爪行程限制（工作站当前实测 `open_deg: 310.0`、`closed_deg: 0.0`），对齐手掌追踪开合速度，消除闭合慢于开启问题。
+
+## 0.1 v2.0 十项全面修复与升级摘要（历史里程碑）
 
 1. **TCP 定点多姿态环绕 (`tcp_pivot_multi_pose`)**：新增拖动引导锚点→锁定预检→原地启动 3 步向导（`/api/control/tcp_pivot/{enter_drag,lock_anchor}`、`TcpPivotWizardCard`），默认 `soft_fingertip` 与 `move_to_home=false`。
 2. **动态目标 6D 位姿追踪 (`track_moving_target_6d`)**：新增 12-DoF `SE3ESKF`（`rebot_core/se3_eskf.py`）与 `FoundationPoseClient`（`:5055` 托管启停 + Mesh 扫描），在 `/stream/rgb` 与 `/stream/cam/{cam_id}` 恢复完整 6D HUD（2D 框、3D 青色 OBB、5.5 cm RGB XYZ 轴、品红前瞻箭头、障碍物框、224×126 Turbo 深度 PiP、双行 HUD），支持拖动对准流程。
@@ -29,7 +38,7 @@ flowchart TB
     end
 
     subgraph Gateway["网关与编排层 (L2/L3)"]
-        GW["rebot_gateway (FastAPI, 212 条路由)"]
+        GW["rebot_gateway (FastAPI, 312 条路由)"]
         Agent["rebot_agent (ReAct / 工具注册 / 审批卡片)"]
         Core["rebot_core (TaskGraph / PluginRegistry / Teach / CanonicalStore)"]
         Voice["rebot_voice (双源语音 / E-Stop 直通)"]
@@ -96,7 +105,7 @@ flowchart TB
 ### 2.4 交互式拖动示教录制与已命名路径回放
 
 - **存储与全局快捷键**：新增 `packages/rebot_core/src/rebot_core/teach_path_store.py`（固定目录 `${REBOT_ASSETS_ROOT}/teach_paths/`、原子写入、`revision` 校验、重命名/删除）与 `teach_keyboard.py`（Linux `evdev` 监听，支持 `Space` / `G` / `Enter` 与 300 ms 跨源防抖）；`configs/hub.yaml` 新增 `teach:` 配置段。
-- **核心流程升级**：`kinesthetic_teach.py` 支持 `HOLD_GRAVITY` 待命、`FREE_TEACH` 零刚度拖动、暂停时按 `G` 补录约 0.6 s 夹爪动作段、`Enter` 锁臂命名保存并同步 Canonical 数据；回放支持右墙 340 mm 预检、事件保留重采样、余弦引线、影子预演及 `Space` / `Esc` 控制。
+- **核心流程升级**：`kinesthetic_teach.py` 支持 `HOLD_GRAVITY` 待命、`FREE_TEACH` 零刚度拖动、暂停时按 `G` 补录约 0.6 s 夹爪动作段、`Enter` 锁臂命名保存并同步 Canonical 数据；回放支持关节与自碰撞预检、事件保留重采样、余弦引线、影子预演及 `Space` / `Esc` 控制。
 - **插件、技能与 Agent**：新增 `plugins/teleop/src/rebot_teleop_plugins/teach_controller.py`（注册 `teach.drag_session` / `teach.replay_path`），新增技能 `skills/kinesthetic_drag_teach` 与 `skills/teach_path_replay`，`rebot_agent` 新增 4 个工具与审批卡片，并新增 `check_graph_right_wall_block`。
 - **前端与文档**：`SkillsLibraryView.tsx`、`ServerDrivenCard.tsx`、`App.tsx`、`protocol-sdk` 接入内嵌示教控制台、已录制路径卡片与一次性审批卡片；新增 `docs/TEACH_PATHS.md` 与 `tests/test_kinesthetic_teach_workflow.py`。
 
@@ -132,7 +141,7 @@ flowchart TB
 | `rebot_sensor_daemon` | Orbbec Gemini 2 / Gemini 305、RealSense D435i / D405 与双指 SEN0705 RS485 采集守护进程 |
 | `rebot_core` | 插件注册表、Hybrid TaskGraph、运行时桥接、拖动示教管理器/键盘监听/路径存储、Canonical 数据存储 |
 | `rebot_urdf_studio` | v9 参数化 URDF/MJCF 装配编译、腕部支架库与惯量合成、Pinocchio/MuJoCo 一致性校验、档案同步 |
-| `rebot_gateway` | FastAPI 网关（212 条路由）、STL 网格服务、视频渲染、局域网发现与鉴权中间件 |
+| `rebot_gateway` | FastAPI 网关（312 条路由）、STL 网格服务、视频渲染、局域网发现与鉴权中间件 |
 | `rebot_agent` | ReAct 引擎、工具注册表、示教/回放审批卡片与右墙门控编排 |
 | `rebot_voice` | 双源语音链路（Yahboom CI1302 离线串口 + 麦克风/ASR）与 `<50 ms` 急停直通 |
 | `rebot_mlops` | Canonical 数据集管理与 LeRobot `v2.1 / v3.0 / vNext` 版本解耦导出 |
@@ -146,12 +155,12 @@ flowchart TB
 - `plugins/perception`：3D 目标检测与开放词表 VLM 深度反投影
 - `plugins/teleop`：V15 双向数字孪生、V14 手掌视觉追踪（含独立 `palm_worker` 与原生 Orbbec 驱动）、点动与拖动示教控制器
 
-### 具身技能（`skills/`，25 个）
+### 具身技能（`skills/`，26 个）
 
 | 类别 | 数量 | 技能名（风险等级） |
 | --- | ---: | --- |
 | 标定运维 | 6 | `auto_gravity_friction_calib` (L3), `auto_handeye_calibration` (L3), `auto_tactile_zero_calib` (L1), `calibrate_and_autotune` (L3), `gravity_comp_test` (L3), `preflight_safety_check` (L1) |
-| 抓取搬运 | 5 | `compliant_precision_place` (L3), `fragile_gentle_pick_place` (L3), `open_vocab_pick_and_place` (L2), `pick_and_place_tactile` (L2), `tabletop_bin_sorting` (L2) |
+| 抓取搬运 | 6 | `dynamic_6d_cbf_pick_place` (L3), `compliant_precision_place` (L3), `fragile_gentle_pick_place` (L3), `open_vocab_pick_and_place` (L2), `pick_and_place_tactile` (L2), `tabletop_bin_sorting` (L2) |
 | 力控作业 | 4 | `collision_safe_inspection_sweep` (L2), `compliant_wipe_surface` (L3), `safe_handover_to_human` (L2), `tcp_pivot_multi_pose` (L2) |
 | 安全动作 | 3 | `gripper_cycle_check` (L2), `ready_observe_pose` (L2), `safe_home_parking` (L2) |
 | 感知巡检 | 2 | `scene_scan_and_obstacle_map` (L1), `track_moving_target_6d` (L0) |
@@ -164,13 +173,13 @@ flowchart TB
 - **Workers（`workers/`，7 个）**：`lerobot_v2`、`lerobot_v3`、`lerobot_vnext`、`groot`、`foundationpose`、`vllm`、`rl_sim`
 - **硬件档案（`configs/profiles/`，4 个）**：`b601_rs_workstation.yaml`（默认工作站）、`b601_rs_gemini2_rigid_tactile.yaml`、`b601_rs_gemini2_soft_tactile.yaml`、`b601_rs_gemini305_soft_tactile.yaml`
 - **前端工程（`apps/`）**：`web`（17 个核心功能组件）、`desktop-tauri`、`mobile-capacitor` 及共享包 `protocol-sdk`、`ui-kit`、`graph-editor`
-- **测试套件（`tests/`）**：39 个 `test_*.py` 测试模块及 `tests/fixtures/`
+- **测试套件（`tests/`）**：72 个 `test_*.py` 测试模块及 `tests/fixtures/`
 
 ## 4. 资产与待办真机验收边界
 
 ### 资产与 Git 管理说明
 
-- 已通过 `.gitignore` 排除：`.envs/`、`hub_log/`、`Log/`、`mobileclip2_b.ts`（符号链接至外部资产）、本地硬件与标定备份 `/backups/pre_mount_v1/`、运行产物与缓存。
+- 已通过 `.gitignore` 排除：`.envs/`、`hub_log/`、`Log/`、`mobileclip2_b.ts`（符号链接至外部资产）、本地硬件与标定备份 `/backups/`、运行产物与缓存。
 - `docs/B601-RS-wrist-models.zip`（约 24 MB）为 `scripts/export_wrist_models.py` 生成的 24 套相对路径离线模型包，`docs/wrist_mounts.md` 直接引用该文件；当前保留在仓库中以便离线查阅，后续推送远端前可按需迁移至 Git LFS 或 Release 附件。
 
 ### 仍待真机监督验收的事项
@@ -179,7 +188,7 @@ flowchart TB
 2. **右侧 340 mm 边界与重力标定路径现场验收**：需在电机页完成 `minus_y_confirmed`、`envelope_confirmed`、`loaded_stop_verified` 及实测延迟/减速度录入，再于「引导标定中心」逐段完成现场验收后方可开放真机自动辨识。
 3. **V13.1 触觉牛顿标定曲线**：当前双指 L1–L6 阈值为 ADC 计数，仍待标准力计六步向导标定与牛顿换算曲线。
 4. **V14 60 FPS 实机连续采集验收**：需在独立占用环境使用 `scripts/verify_palm_camera.py` 验证绑定 Gemini 2 稳定采集满 60 秒且两路均达到 55 FPS。
-5. **拖动示教与路径回放真机核验**：需在受监督条件下验证 `evdev` 热键、保位/零刚度切换、暂停补录夹爪段及真机右墙预检回放。
+5. **拖动示教与路径回放真机核验**：需在受监督条件下验证 `evdev` 热键、保位/零刚度切换、暂停补录夹爪段及真机净空核对与回放。
 
 ## 5. 常用验证命令
 

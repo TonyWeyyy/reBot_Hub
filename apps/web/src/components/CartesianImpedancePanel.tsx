@@ -179,6 +179,17 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
   const [localCfg, setLocalCfg] = useState<CartesianImpedanceConfig>(cfg);
   const [coupledAxes, setCoupledAxes] = useState<boolean>(true);
   const lastTxRef = useRef<number>(0);
+  const pendingTimerRef = useRef<number | null>(null);
+  const pendingPatchRef = useRef<Parameters<ReBotClient["updateCartesianImpedance"]>[0] | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!imp?.config) return;
@@ -211,9 +222,29 @@ export const CartesianImpedancePanel: React.FC<CartesianImpedancePanelProps> = (
 
   const sendUpdateThrottled = (patch: Parameters<ReBotClient["updateCartesianImpedance"]>[0]) => {
     const now = performance.now();
-    if (now - lastTxRef.current < 50) return;
-    lastTxRef.current = now;
-    void client.updateCartesianImpedance(patch).catch(() => undefined);
+    const elapsed = now - lastTxRef.current;
+    if (elapsed >= 50) {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+      pendingPatchRef.current = null;
+      lastTxRef.current = now;
+      void client.updateCartesianImpedance(patch).catch(() => undefined);
+      return;
+    }
+    pendingPatchRef.current = { ...(pendingPatchRef.current ?? {}), ...patch };
+    if (pendingTimerRef.current === null) {
+      pendingTimerRef.current = window.setTimeout(() => {
+        pendingTimerRef.current = null;
+        const p = pendingPatchRef.current;
+        pendingPatchRef.current = null;
+        if (p) {
+          lastTxRef.current = performance.now();
+          void client.updateCartesianImpedance(p).catch(() => undefined);
+        }
+      }, 50 - elapsed);
+    }
   };
 
   if (!imp?.active && !imp?.guard_message) {

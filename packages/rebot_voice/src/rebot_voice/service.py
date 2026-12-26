@@ -124,7 +124,12 @@ class ReBotVoiceService:
         self.transcriber.unload()
 
     def _handle_async_utterance(self, utt: VoiceUtterance) -> None:
-        self.process_utterance(utt)
+        default_mode = (
+            ExecutionMode.REAL_DRY_RUN
+            if getattr(self.bridge, "backend_name", "") == "real"
+            else ExecutionMode.SIM_RUN
+        )
+        self.process_utterance(utt, execution_mode=default_mode)
 
     def process_text_or_audio(
         self,
@@ -181,11 +186,24 @@ class ReBotVoiceService:
 
         # 1. Tier-0 <50 ms Safety Direct Bypass (ALWAYS active, even if voice chat disabled!)
         safety_hit = self.interceptor.match(utt.text, utt.hardware_cmd_id)
+        if safety_hit and safety_hit.action not in (VoiceSafetyAction.ESTOP, VoiceSafetyAction.PAUSE):
+            if not self.enabled or execution_mode == ExecutionMode.REAL_DRY_RUN:
+                return VoiceProcessResult(ok=False, source=utt.source, transcript=utt.text,
+                    bypassed_llm=True, reply="静音或预演中，未执行语音动作。")
+            if self.bridge.backend_name == "real":
+                utt = utt.model_copy(update={"text": {
+                    VoiceSafetyAction.SAFE_HOME: "安全归位", VoiceSafetyAction.RESUME: "继续执行",
+                    VoiceSafetyAction.DISABLE: "失能电机"}[safety_hit.action]})
+                safety_hit = None
         if safety_hit is not None:
-            reply, spoken = self._execute_safety_action(safety_hit.action, utt.source)
+            try:
+                reply, spoken = self._execute_safety_action(safety_hit.action, utt.source)
+                ok = True
+            except Exception as exc:
+                ok, reply, spoken = False, f"控制请求失败：{exc}", "控制请求失败，请核对设备状态。"
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             res = VoiceProcessResult(
-                ok=True,
+                ok=ok,
                 source=utt.source,
                 transcript=safety_hit.normalized_text,
                 intercepted_safety=True,
@@ -249,7 +267,23 @@ class ReBotVoiceService:
 
         # 1.5 Direct deterministic hardware plugin mapping (e.g. Yahboom CI1302 0x2B 夹紧 / 0x2C 松开 / 0x27..2A 点动)
         direct_plugin = utt.metadata.get("plugin")
+        if direct_plugin and (self.bridge.backend_name == "real" or execution_mode == ExecutionMode.REAL_DRY_RUN):
+            return VoiceProcessResult(ok=False, source=utt.source, transcript=transcript,
+                bypassed_llm=True, reply="直控未执行，请通过工作站提案。")
         if direct_plugin and self.registry is not None and self.belief is not None and self.profile is not None:
+            sf_now = getattr(self.belief, "safety", None)
+            if sf_now is not None and (sf_now.estop_latched or sf_now.m6_fault_latched or sf_now.bus_released):
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                res = VoiceProcessResult(
+                    ok=False,
+                    source=utt.source,
+                    transcript=transcript,
+                    bypassed_llm=True,
+                    latency_ms=latency_ms,
+                    reply="安全急停、M6 保护或总线已释放，已拒绝执行 Yahboom 离线直控指令。",
+                )
+                self._record(res, is_safety=False)
+                return res
             pctx = PluginExecutionContext(
                 bridge=self.bridge,
                 belief=self.belief,
@@ -262,7 +296,7 @@ class ReBotVoiceService:
             label = str(utt.metadata.get("label") or transcript)
             reply = f"【Yahboom 离线语音直控】{label} -> {pres.summary}"
             res = VoiceProcessResult(
-                ok=pres.ok,
+                ok=bool(pres.ok),
                 source=utt.source,
                 transcript=transcript,
                 intercepted_safety=False,
@@ -270,14 +304,14 @@ class ReBotVoiceService:
                 bypassed_llm=True,
                 latency_ms=latency_ms,
                 reply=reply,
-                tts_spoken=self.tts.speak(f"已执行{label}"),
+                tts_spoken=self.tts.speak(f"已执行{label}" if pres.ok else f"{label}执行失败"),
             )
             self._record(res, is_safety=False)
             return res
 
         # 2. Normal utterance -> route to ReBotAgentOrchestrator (Reflex -> Habit -> LLM)
         if hasattr(self.agent, "handle_chat"):
-            turn = self.agent.handle_chat(transcript, execution_mode=execution_mode)
+            turn = self.agent.handle_chat(transcript, execution_mode=execution_mode, source=f"voice:{utt.source.value}")
         else:
             turn = self.agent.handle_message(transcript, execution_mode=execution_mode)
         turn_dict = turn.to_dict() if hasattr(turn, "to_dict") else turn.model_dump(mode="json")
@@ -313,24 +347,28 @@ class ReBotVoiceService:
     def _execute_safety_action(self, action: VoiceSafetyAction, source: VoiceSource) -> tuple[str, str]:
         src_tag = f"voice:{source.value}"
         if action == VoiceSafetyAction.ESTOP:
-            self.bridge.trigger_estop(source=src_tag)
+            status = self.bridge.trigger_estop(source=src_tag)
             self.engine.cancel()
             if self._on_estop is not None:
                 try:
                     self._on_estop()
                 except Exception:
                     pass
+            if getattr(status, "rt_connected", True) is False or getattr(status, "estop_latched", True) is False:
+                raise RuntimeError("未收到实时控制器的急停锁存回执，请核对现场急停装置")
             return (
-                "【语音直通急停】已绕过 LLM 直达 L0 安全核，切入高阻尼重力补偿保位锁存（HOLD_GRAVITY，绝不坠臂）。",
-                "已触发语音急停，进入重力保位。",
+                "已收到语音急停锁存回执，请核对现场设备状态。",
+                "已触发语音急停。",
             )
         if action == VoiceSafetyAction.SAFE_HOME:
             self.engine.cancel()
-            self.bridge.safe_home()
+            status = self.bridge.safe_home()
+            if getattr(status, "estop_latched", False):
+                raise RuntimeError("归位触发保护")
             return ("【语音直通归位】已指令机械臂按安全限速平滑返回停靠位。", "正在安全归位。")
         if action == VoiceSafetyAction.PAUSE:
             self.engine.pause()
-            return ("【语音直通暂停】已暂停当前任务图执行。", "任务已暂停。")
+            return ("【语音直通暂停】已请求暂停，请核对任务状态。", "已请求暂停。")
         if action == VoiceSafetyAction.RESUME:
             self.engine.resume()
             return ("【语音直通恢复】已继续当前任务图执行。", "任务继续执行。")

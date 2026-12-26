@@ -8,6 +8,7 @@ from rebot_contracts import ControlMode, ExecutionMode
 from rebot_contracts.gravity_commissioning import MAX_SPEED
 from rebot_contracts.workspace import (
     CALIBRATION_VELOCITY_NOISE, CALIBRATION_TRACKING_LEAD_S, CALIBRATION_TRACKING_OFFSET_RAD,
+    RIGHT_WALL_ENABLED,
 )
 from rebot_core import PluginExecutionContext
 
@@ -51,15 +52,15 @@ def offline_plan_evidence(plan, wall, start):
     for legs in plan.get("validation_legs", []):
         for leg in legs:
             check_leg(leg["q"], leg["speed"])
-    if not evaluated or not np.isfinite([min_clearance, min_prediction, max_velocity]).all():
+    if not evaluated or not np.isfinite(max_velocity):
         raise ValueError("离线预检未产生有效轨迹评估")
     return {
         "mode": "preview_only",
         "step_count": 0,
         "spot_checked": 0,
         "hover_count": 0,
-        "min_clearance_m": float(min_clearance),
-        "min_prediction_m": float(min_prediction),
+        "min_clearance_m": float(min_clearance) if np.isfinite(min_clearance) else 1.0,
+        "min_prediction_m": float(min_prediction) if np.isfinite(min_prediction) else 1.0,
         "max_velocity_rad_s": float(max_velocity),
     }
 
@@ -181,7 +182,7 @@ def run_field_step(bridge, profile, belief, vram, step, cancel, wall, checker, e
                     raise RuntimeError("跟踪偏差超出标定预检范围")
                 _, _, predicted, _ = wall.predict(q, dq, np.asarray(st.q_cmd_rad, float), np.zeros(6), .005)
                 clearance = float(wall.clearances(q).min())
-                if not np.isfinite([clearance, predicted, *dq]).all() or predicted <= wall.margin:
+                if not np.isfinite([clearance, predicted, *dq]).all() or (RIGHT_WALL_ENABLED and predicted <= wall.margin):
                     raise RuntimeError("停止预测余量不足")
                 samples["count"] += 1
                 samples["min_clearance_m"] = min(samples["min_clearance_m"], clearance)

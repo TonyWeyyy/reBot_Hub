@@ -146,7 +146,7 @@ def test_evdev_discovery_failure_is_reported(monkeypatch: pytest.MonkeyPatch) ->
         listener.stop()
 
 
-def test_teach_rejects_other_controller_and_missing_wall(
+def test_teach_rejects_other_controller_and_missing_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rt, bridge, _belief, _mlops, teach = _make_mock_teach(tmp_path)
@@ -161,9 +161,9 @@ def test_teach_rejects_other_controller_and_missing_wall(
             meta=TaughtPathMeta(name="测试", filename="测试.json"),
             frames=[TaughtPathFrame(t_rel_s=0.0, q_act_rad=[0.0] * 6)],
         ))
-        monkeypatch.setattr(teach, "_build_right_wall", lambda: (None, "model unavailable"))
+        monkeypatch.setattr(teach, "_replay_model", lambda: (None, "model unavailable"))
         assert not teach.inspect_replay_plan("测试")["right_wall_ok"]
-        assert teach.replay_named_path("测试")["error"] == "right_wall_unavailable"
+        assert teach.replay_named_path("测试")["error"] == "model_unavailable"
     finally:
         teach.on_estop()
         rt.stop()
@@ -513,22 +513,22 @@ def test_mujoco_teach_and_replay_pause_watchdog(tmp_path: Path) -> None:
         rt.stop()
 
 
-def test_real_wall_geometry_rejects_unsafe_path_before_stream(tmp_path: Path, monkeypatch) -> None:
+def test_teach_rejects_invalid_joint_before_stream(tmp_path: Path, monkeypatch) -> None:
     rt, bridge, _, _, teach = _make_mock_teach(tmp_path)
     try:
         rt.enable_motors()
         teach.path_store.save_path(TaughtPathFile(
             meta=TaughtPathMeta(name="越界", filename="越界.json"),
-            frames=[TaughtPathFrame(t_rel_s=0, q_act_rad=[1.57, 1.0, 0.5, 0., 0., 0.])],
+            frames=[TaughtPathFrame(t_rel_s=0, q_act_rad=[4.0, 1.0, 0.5, 0., 0., 0.], gripper_deg=100)],
         ))
         def unexpected_stream(*args, **kwargs):
             pytest.fail("unsafe path reached the command stream")
         monkeypatch.setattr(bridge, "stream_joint_trajectory", unexpected_stream)
         preview = teach.inspect_replay_plan("越界")
-        assert not preview["right_wall_ok"] and preview["min_clearance_mm"] < 0
+        assert not preview["right_wall_ok"] and "关节" in preview["right_wall_error"]
         for mode in (ExecutionMode.REAL_DRY_RUN, ExecutionMode.SIM_RUN):
             result = teach.replay_named_path("越界", execution_mode=mode)
-            assert not result["ok"] and "right_wall" in result["error"]
+            assert not result["ok"] and "path_invalid" in result["error"]
         assert not rt.get_safety_status().active_lease.lease_id
     finally:
         teach.shutdown()

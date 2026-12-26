@@ -36,7 +36,7 @@ def detect(message: str, opts: dict[str, Any]) -> str:
         message,
     ):
         return "operate"
-    if re.search("重力补偿有问题|下坠|下垂|故障排查|什么原因|报错|诊断原因", message):
+    if re.search("重力补偿有问题|下坠|下垂|故障排查|什么原因|报错|诊断原因|为什么失败|为什么没抓住|抓空|突然停止|为什么停|控制超时|几次.*超时|重复.*问题|跟踪卡顿|模型慢还是相机慢|对比.*参数|修改参数前后", message):
         return "diagnose"
     if re.search("查论文|研究一下|调研|联网查|搜索资料|https://", message):
         if re.search("完成接入|并实现|并开发", message):
@@ -234,8 +234,23 @@ class Assistant:
             if mode == "diagnose":
                 fallback += "\n\n当前标定状态 " + str(hardware["calibration"])
 
-        # Offline shortcut: always return verifiable local facts/docs.
+        # Offline shortcut: always return verifiable local facts/docs (and live rule-based log diagnosis!).
         if not cloud and not router.has_live_llm():
+            if allow_local and mode == "diagnose":
+                try:
+                    from rebot_contracts.diagnosis_engine import answer_diagnostic_question
+                    log_root = getattr(self.orch, "hub_log_dir", None)
+                    dq = answer_diagnostic_question(message, log_root=log_root)
+                    if dq.get("ok") and dq.get("answer"):
+                        extra["tool_calls"].append({"tool": "analyze_runtime_logs", "summary": f"离线规则诊断 ({dq.get('intent', 'summary')})", "ok": True})
+                        extra["sources"].append("hub_log/latest")
+                        return finish(
+                            f"{dq['answer']}\n\n（只读离线规则诊断，未自动调整参数或触发真机动作）",
+                            backend="local_diagnostics",
+                            reason="offline",
+                        )
+                except Exception:
+                    pass
             if allow_local:
                 hits = self.knowledge.search(message + " " + hint, 4)
                 extra["sources"].extend(f"{h['source']}:{h['line']}" for h in hits)

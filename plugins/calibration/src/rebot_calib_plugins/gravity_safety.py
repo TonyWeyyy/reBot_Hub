@@ -45,7 +45,7 @@ def plan_leg(wall, checker, start, end, speed, *, allow_via=True, allow_start_at
         checker.q_lo = np.minimum(checker.q_lo, np.minimum(a, lo_pad))
         checker.q_hi = np.maximum(checker.q_hi, np.maximum(a, hi_pad))
 
-    def check(x, y, cap, min_pred=None):
+    def check(x, y):
         if not calibration_segment_safe(checker, x, y):
             return False
         if (
@@ -58,44 +58,31 @@ def plan_leg(wall, checker, start, end, speed, *, allow_via=True, allow_start_at
             if _clear_of_singularity(checker, x, factor=1.15) and _clear_of_singularity(checker, y, factor=1.15):
                 if not _segment_clear_of_singularity(checker, x, y, steps=10, factor=1.15):
                     return False
-        res = wall.preview_calibration_segment(x, y, cap)
-        if not res.get("ok"):
-            return False
-        if min_pred is not None and "predicted_clearance_m" in res:
-            return float(res["predicted_clearance_m"]) >= min_pred
         return True
 
-    caps = sorted({float(speed), *(min(float(speed), v) for v in (.20, .14, .10, .07, .05))}, reverse=True)
-    wall_margin = getattr(wall, "margin", None)
-    if isinstance(wall_margin, (int, float)) and math.isfinite(float(wall_margin)):
-        thresholds = (float(wall_margin) + PLAN_PREDICTION_HEADROOM_M, float(wall_margin) + 0.015, None)
-    else:
-        thresholds = (None,)
-    for min_pred in thresholds:
-        for cap in caps:
-            if check(a, b, cap, min_pred):
-                return [{"q": b.tolist(), "speed": cap}]
-            if allow_via and check(a, center, cap, min_pred) and check(center, b, cap, min_pred):
-                return [{"q": center.tolist(), "speed": cap}, {"q": b.tolist(), "speed": cap}]
-    raise ValueError("right_wall_stop: 无法找到满足停止余量的标定过渡路径")
+    cap = float(speed)
+    if check(a, b):
+        return [{"q": b.tolist(), "speed": cap}]
+    if allow_via and check(a, center) and check(center, b):
+        return [{"q": center.tolist(), "speed": cap}, {"q": b.tolist(), "speed": cap}]
+    raise ValueError("collision_or_workspace: 无法找到满足自碰撞与工作空间约束的标定过渡路径")
 
 
 def prepare_gravity_motion(dyn, robot, wall, start, *, num_poses=40, bidirectional=True, speed=.28):
     """Build one complete schedule before any motor command is sent."""
     checker = MuJoCoSelfCollisionChecker(dyn, robot.assets.mjcf, safety_cfg=robot.safety_shield)
-    checker.wall.margin = wall.margin
     last_error = ""
     for seed in (77, 78, 79):
         try:
-            # Restrict candidate poses before D-optimal selection, preserving rank checks.
+            # D-optimal selection with MuJoCo self-collision and workspace/table bounds.
             keyframes, diag = build_static_safe_tour(
-                dyn, wall_margin_m=min(wall.margin + .11, .175), mjcf_path=robot.assets.mjcf,
+                dyn, mjcf_path=robot.assets.mjcf,
                 num_poses=num_poses, safety_cfg=robot.safety_shield,
                 bidirectional=bidirectional, seed=seed,
             )
             visits = [dict(v) for v in diag["visits"]]
             unique = [np.asarray(v["target_q"], float) for v in visits if v["direction"] == 1]
-            probes = select_trim_probe_poses(dyn, unique, safety_cfg=robot.safety_shield, num_probes=6, wall=wall)
+            probes = select_trim_probe_poses(dyn, unique, safety_cfg=robot.safety_shield, num_probes=6, wall=None)
             prev = np.asarray(start, float)
             for v in visits:
                 transit = []

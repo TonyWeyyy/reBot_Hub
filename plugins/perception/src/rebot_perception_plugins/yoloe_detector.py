@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +59,8 @@ class YoloeSceneDetector:
         self._device: str = "cpu"
         self._active_classes: tuple[str, ...] = ()
         self._load_error: str = ""
+        self._loaded_at_mono: float = 0.0
+        self._last_used_mono: float = 0.0
 
     def _ensure_mobileclip_visible(self) -> None:
         if not self.mobileclip_path.is_file():
@@ -92,23 +97,18 @@ class YoloeSceneDetector:
                     self._device = "cpu"
                 self._model = model
                 self._active_classes = ()
+                now_m = time.monotonic()
+                self._loaded_at_mono = now_m
+                self._last_used_mono = now_m
 
             if norm_classes != self._active_classes:
                 cls_list = list(norm_classes)
-                prev_cwd = os.getcwd()
-                try:
-                    if self.mobileclip_path.is_file():
-                        os.chdir(str(self.mobileclip_path.parent))
-                    if hasattr(self._model, "get_text_pe"):
-                        tpe = self._model.get_text_pe(cls_list)
-                        self._model.set_classes(cls_list, tpe)
-                    elif hasattr(self._model, "set_classes"):
-                        self._model.set_classes(cls_list)
-                finally:
-                    try:
-                        os.chdir(prev_cwd)
-                    except Exception:
-                        pass
+                self._ensure_mobileclip_visible()
+                if hasattr(self._model, "get_text_pe"):
+                    tpe = self._model.get_text_pe(cls_list)
+                    self._model.set_classes(cls_list, tpe)
+                elif hasattr(self._model, "set_classes"):
+                    self._model.set_classes(cls_list)
                 self._active_classes = norm_classes
 
     def predict(
@@ -123,6 +123,7 @@ class YoloeSceneDetector:
         """Run open-vocabulary YOLOE instance segmentation on an RGB or BGR uint8 image."""
         with self._lock:
             self._ensure_loaded(classes)
+            self._last_used_mono = time.monotonic()
             bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR) if input_is_rgb else image
             h, w = bgr.shape[:2]
             results = self._model.predict(
@@ -132,6 +133,7 @@ class YoloeSceneDetector:
                 conf=float(max(0.01, min(0.99, conf_threshold))),
                 iou=float(max(0.05, min(0.99, iou_threshold))),
             )
+            self._last_used_mono = time.monotonic()
 
         out: list[dict[str, Any]] = []
         if not results:
@@ -190,6 +192,49 @@ class YoloeSceneDetector:
         out.sort(key=lambda item: float(item["confidence"]), reverse=True)
         return out
 
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._model is not None
+
+    def idle_seconds(self) -> float | None:
+        with self._lock:
+            if self._model is None:
+                return None
+            ref = self._last_used_mono or self._loaded_at_mono
+            return max(0.0, time.monotonic() - ref) if ref > 0.0 else 0.0
+
+    def unload(self) -> bool:
+        with self._lock:
+            if self._model is None:
+                return False
+            self._model = None
+            self._active_classes = ()
+            self._last_used_mono = 0.0
+            self._loaded_at_mono = 0.0
+        gc.collect()
+        if "torch" in sys.modules:
+            try:
+                tmod = sys.modules["torch"]
+                if hasattr(tmod, "cuda") and tmod.cuda.is_available():
+                    tmod.cuda.empty_cache()
+            except Exception:
+                pass
+        return True
+
+    def status_dict(self) -> dict[str, Any]:
+        with self._lock:
+            loaded = self._model is not None
+            idle = None
+            if loaded:
+                ref = self._last_used_mono or self._loaded_at_mono
+                idle = max(0.0, time.monotonic() - ref) if ref > 0.0 else 0.0
+            return {
+                "loaded": loaded,
+                "device": self._device if loaded else "",
+                "idle_s": round(idle, 1) if idle is not None else None,
+                "classes_count": len(self._active_classes),
+            }
+
 
 import math  # noqa: E402
 
@@ -203,3 +248,19 @@ def get_yoloe_detector() -> YoloeSceneDetector:
         if _DETECTOR_SINGLETON is None:
             _DETECTOR_SINGLETON = YoloeSceneDetector()
         return _DETECTOR_SINGLETON
+
+
+def unload_yoloe_detector() -> bool:
+    with _SINGLETON_LOCK:
+        det = _DETECTOR_SINGLETON
+    if det is None:
+        return False
+    return det.unload()
+
+
+def yoloe_detector_status() -> dict[str, Any]:
+    with _SINGLETON_LOCK:
+        det = _DETECTOR_SINGLETON
+    if det is None:
+        return {"loaded": False, "device": "", "idle_s": None, "classes_count": 0}
+    return det.status_dict()

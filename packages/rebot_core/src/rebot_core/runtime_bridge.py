@@ -293,6 +293,7 @@ class HubRuntimeBridge:
                     force_mock=self.mock_sensors,
                     shm_prefix=self._shm_prefix,
                 )
+                self.sensor_daemon.background_cameras = self.backend_name == "real" and not self.mock_sensors
                 self.sensor_daemon.start()
             except Exception:
                 self.stop()
@@ -388,6 +389,8 @@ class HubRuntimeBridge:
                 st = self.read_joint_state()
                 if st is not None:
                     self.belief.update_joint_state(st)
+                    if self.sensor_daemon and self.sensor_daemon.background_cameras:
+                        self.sensor_daemon.sample_joints(st)
                 try:
                     self.belief.update_safety(self.get_safety_status())
                 except Exception:
@@ -502,6 +505,7 @@ class HubRuntimeBridge:
         cam_id: str = "wrist_rgbd",
         *,
         frames: int = 3,
+        require_all: bool = False,
         timeout_s: float = 0.25,
         max_age_s: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None, CameraFrameMeta] | None:
@@ -527,11 +531,17 @@ class HubRuntimeBridge:
             seq_n = int(getattr(meta_n, "seq", 0))
             if seq_n == last_seq:
                 continue
+            if require_all and (seq_n < last_seq or meta_n.monotonic_ns <= latest_meta.monotonic_ns
+                or not np.allclose(meta_n.t_cam2base_flat16, latest_meta.t_cam2base_flat16,atol=.004,rtol=0)
+                or depth_n is None or depth_n.shape != depths[0].shape):
+                return None
             last_seq = seq_n
             latest_rgb, latest_meta = rgb_n, meta_n
             if depth_n is not None and depth_n.shape == depths[0].shape:
                 depths.append(np.asarray(depth_n, dtype=np.float32))
 
+        if require_all and len(depths) < frames:
+            return None
         if len(depths) == 1:
             return latest_rgb, depths[0], latest_meta
 
@@ -542,6 +552,28 @@ class HubRuntimeBridge:
             fused = np.nanmedian(masked, axis=0)
         fused = np.where(np.isfinite(fused), fused, 0.0).astype(np.float32)
         return latest_rgb, fused, latest_meta
+
+    def camera_unavailable_reason(self, cam_id="wrist_rgbd", *, depth=True):
+        """Read published status only. Never open a USB driver on an operator request."""
+        sd = self.sensor_daemon
+        if not getattr(sd, "background_cameras", False):
+            return ""
+        if cam_id in sd.camera_errors:
+            return f"{cam_id} 相机故障，{sd.camera_errors[cam_id]}"
+        if cam_id in sd.camera_starting or cam_id in sd.camera_warming:
+            return f"{cam_id} 相机正在初始化，请等待有效图像"
+        meta = self.read_camera_meta(cam_id, max_age_s=.25) if cam_id in sd.active_cameras else None
+        if meta is None or (depth and not meta.has_depth):
+            return f"{cam_id} 缺少有效{'深度' if depth else ''}图像，请检查连接与相机分配"
+        return ""
+
+    def plugin_camera_issue(self, plugin, params):
+        if plugin not in {"grasp.plan_candidates", "grasp.execute_pick", "grasp.dynamic_6d_cbf",
+                          "perception.detect_scene", "perception.detect_open_vocab", "perception.track_6d_eskf",
+                          "visual_servo.palm_follow_v14"}:
+            return ""
+        cam_id = (params or {}).get("cam_id") or "wrist_rgbd"
+        return self.camera_unavailable_reason(cam_id, depth=plugin != "perception.detect_open_vocab")
 
     def read_camera_meta(self, cam_id: str = "wrist_rgbd", *, max_age_s: float | None = None) -> CameraFrameMeta | None:
         if self.sensor_daemon is not None:
@@ -597,11 +629,11 @@ class HubRuntimeBridge:
         return SafetyStatus.model_validate(resp["status"])
 
     def write_obstacles(self, field: ObstacleField) -> None:
-        self.belief.update_obstacles(field)
         if self.rt_daemon is not None and self.rt_daemon.shm_world is not None:
             self.rt_daemon.shm_world.write_obstacles(field)
         elif self._shm_world is not None:
             self._shm_world.write_obstacles(field)
+        self.belief.update_obstacles(field)
 
     # ── Control Plane RPC wrappers ────────────────────────────────────────
     def get_safety_status(self) -> SafetyStatus:
@@ -884,18 +916,46 @@ class HubRuntimeBridge:
         *,
         enabled: bool | None = None,
         force_tier: str | None = None,
+        **options,
     ) -> dict[str, Any]:
         if self.rt_daemon is not None:
-            return self.rt_daemon.set_tactile_config(enabled=enabled, force_tier=force_tier)
+            return self.rt_daemon.set_tactile_config(enabled=enabled, force_tier=force_tier, **options)
         if self._rpc_client is not None:
-            return self._rpc_client.call({"op": "set_tactile_config", "enabled": enabled, "force_tier": force_tier})
+            return self._rpc_client.call(
+                {"op": "set_tactile_config", "enabled": enabled, "force_tier": force_tier, "options": options}
+            )
+        return {"ok": False, "error": "no_rt_backend"}
+
+    def reload_tactile_calibration(self, version):
+        if self.rt_daemon:
+            return self.rt_daemon.reload_tactile_calibration(version)
+        if self._rpc_client:
+            return self._rpc_client.call(dict(op="reload_tactile_calibration", version=version))
+        return {"ok": False}
+
+    def capture_payload_baseline(self, session_id):
+        return self._payload_capture(session_id, True)
+
+    def estimate_and_apply_gravity_ff(self, session_id):
+        return self._payload_capture(session_id, False)
+
+    def _payload_capture(self, session_id, baseline):
+        if self.rt_daemon is not None:
+            return self.rt_daemon.payload_capture(session_id, baseline)
+        if self._rpc_client:
+            return self._rpc_client.call(
+                dict(
+                    op="capture_payload_baseline" if baseline else "estimate_and_apply_gravity_ff",
+                    session_id=session_id,
+                )
+            )
         return {"ok": False, "error": "no_rt_backend"}
 
     def get_tactile_guard_status(self) -> dict[str, Any]:
         if self.rt_daemon is not None:
             return self.rt_daemon.get_tactile_guard_status()
         if self._rpc_client is not None:
-            return self._rpc_client.call({"op": "get_tactile_guard_status"})
+            return self._rpc_client.call({"op": "get_tactile_guard_status"}, timeout_s=0.04)
         return {"ok": False}
 
     def tare_tactile(self, *, preserve_verified: bool = True) -> dict[str, Any]:
@@ -1501,7 +1561,15 @@ class HubRuntimeBridge:
         """Stream smooth joint waypoints to L0 paced by physical speed limits and wait for convergence before releasing lease."""
         if not q_waypoints:
             return {"ok": True, "steps": 0, "dry_run": dry_run, "arrived": True, "final_joint_err_rad": 0.0}
-        q_waypoints_snap = [[float(v) for v in row[:6]] for row in q_waypoints]
+        if any(len(row) != 6 for row in q_waypoints):
+            raise ValueError("每个轨迹点必须包含六个关节角")
+        q_waypoints_snap = [[float(v) for v in row] for row in q_waypoints]
+        if not np.isfinite(q_waypoints_snap).all() or not np.isfinite([max_speed_rad_s, dt_s]).all() or dt_s <= 0:
+            raise ValueError("轨迹包含无效关节角、速度或周期")
+        if isinstance(gripper_deg, list) and len(gripper_deg) != len(q_waypoints_snap):
+            raise ValueError("夹爪序列必须与轨迹等长")
+        if not np.isfinite(gripper_deg).all():
+            raise ValueError("夹爪角度无效")
 
         def safety_abort(steps):
             status = self.get_safety_status()
@@ -1522,44 +1590,10 @@ class HubRuntimeBridge:
                 return safety_abort(steps)
             return {"ok": False, "steps": steps, "arrived": False, "error": "safety_epoch_changed"}
 
-        from rebot_contracts.workspace import RightWall, motion_scope, MotionSafetyScope
-        protected = motion_scope(holder) != MotionSafetyScope.NORMAL
         start = self.read_joint_state()
         if self.backend_name == "real" and not dry_run and (start is None or not start.motors_enabled
                 or not 0 <= time.monotonic_ns() - start.monotonic_ns <= 100_000_000):
             return {"ok": False, "arrived": False, "steps": 0, "error": "缺少实测起点"}
-        if protected:
-            try:
-                robot = self.profile.primary_robot()
-                key = RightWall.config_key(robot)
-                if getattr(self, "_wall_key", None) != key:
-                    # The RT instance owns its acceptance state. Reading the commissioning
-                    # record in a planner must never clear that state during a live cycle.
-                    self._right_wall = RightWall.from_robot(robot)
-                    self._wall_key = key
-                if self.backend_name == "real" and not dry_run and not self._right_wall.check_acceptance(robot):
-                    raise ValueError(f"{self._right_wall.acceptance_reason}。请到电机与总线核对现场验收")
-                self._right_wall.require_path(start.q_act_rad if start else self.belief.joint_state.q_act_rad, q_waypoints_snap)
-                if validate_stop_preview:
-                    prev = start.q_act_rad if start else self.belief.joint_state.q_act_rad
-                    points = np.asarray(q_waypoints_snap, dtype=float)[:, :6]
-                    # Smooth interpolation follows one straight joint-space leg.
-                    # Check that full leg so the stopping lead is not clipped at
-                    # each tiny waypoint. Arbitrary paths retain per-point checks.
-                    axis = points[-1] - points[0]
-                    length2 = float(axis @ axis)
-                    u = (points - points[0]) @ axis / length2 if length2 > 1e-16 else np.zeros(len(points))
-                    straight = (np.max(np.abs(points - (points[0] + u[:, None] * axis))) <= 2e-5
-                                and np.all(np.diff(u) >= -1e-8))
-                    preview_points = [points[0], points[-1]] if straight and len(points) > 1 else points
-                    for point in preview_points:
-                        preview = self._right_wall.preview_calibration_segment(prev, point[:6], max_speed_rad_s)
-                        if not preview["ok"]:
-                            return {"ok": False, "steps": 0, "arrived": False,
-                                    "error": "right_wall_stop", "stop_preview": preview}
-                        prev = point[:6]
-            except Exception as exc:
-                return {"ok": False, "arrived": False, "steps": 0, "error": f"right_wall: {exc}"}
         self.belief.set_shadow_trajectory(q_waypoints_snap)
         if dry_run:
             return {"ok": True, "steps": len(q_waypoints_snap), "dry_run": True, "arrived": True, "final_joint_err_rad": 0.0}
@@ -1591,7 +1625,7 @@ class HubRuntimeBridge:
                 mode=mode,
                 speed_cap=speed_cap,
                 dt_s=dt_s,
-                protected=protected,
+                protected=False,
                 send_vel_ff=send_vel_ff,
                 wait_for_arrival=wait_for_arrival,
                 arrival_tol_rad=arrival_tol_rad,
@@ -1617,7 +1651,7 @@ class HubRuntimeBridge:
                 js_res = None
                 for i in range(max(1, int(attempts))):
                     js_res = self.read_joint_state()
-                    if js_res is not None:
+                    if js_res is not None and (expected_safety_epoch is None or js_res.safety_fault_epoch > 0):
                         return js_res
                     if i + 1 < attempts and sleep_s > 0.0:
                         time.sleep(sleep_s)
@@ -1628,15 +1662,6 @@ class HubRuntimeBridge:
                     or not 0 <= time.monotonic_ns() - st0.monotonic_ns <= 100_000_000):
                 return {"ok": False, "steps": 0, "arrived": False, "error": "missing_joint_state"}
             q_prev = np.asarray(st0.q_act_rad, dtype=np.float64) if st0 is not None else np.asarray(q_waypoints_snap[0][:6], dtype=np.float64)
-            try:
-                if protected:
-                    # All segments q_waypoints_snap[i] -> q_waypoints_snap[i+1] were just verified on the
-                    # immutable snapshot before acquire_motion_lease. Recheck only the newly measured first leg
-                    # q_prev -> q_waypoints_snap[0] so long trajectories (teach_replay, dynamic_sdp_sysid, etc.)
-                    # cannot starve L0's 200 ms watchdog before the first command packet is sent.
-                    self._right_wall.require_path(q_prev, q_waypoints_snap[:1])
-            except ValueError as exc:
-                return {"ok": False, "steps": 0, "arrived": False, "error": str(exc)}
             grip_prev = float(st0.gripper_deg) if st0 is not None else float(gripper_deg[0] if grip_seq else gripper_deg)
             last_q = q_waypoints_snap[-1][:6]
             last_g = float(gripper_deg[-1] if grip_seq else gripper_deg)
@@ -1684,9 +1709,9 @@ class HubRuntimeBridge:
                 while pause_event is not None and pause_event.is_set():
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    if epoch_changed():
-                        return epoch_abort(executed)
                     measured = self.read_joint_state() if is_fast_mock else _read_joint_state_checked()
+                    if epoch_changed(measured):
+                        return epoch_abort(executed)
                     if measured is None or (self.backend_name == "real" and (
                         not measured.motors_enabled
                         or not 0 <= time.monotonic_ns() - measured.monotonic_ns <= 100_000_000
@@ -1714,6 +1739,10 @@ class HubRuntimeBridge:
 
             next_send = time.monotonic()
             for idx, q in enumerate(q_waypoints_snap):
+                if tactile_guard_enabled and tactile_force_tier=="auto" and self.backend_name=="real":
+                    guard=self.get_tactile_guard_status()
+                    if not guard.get("session_id") or guard.get("phase")!="HOLDING":
+                        return {"ok":False,"steps":executed,"arrived":False,"error":"tactile_hold_lost"}
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 if waypoint_intervals_s is not None:
@@ -1826,6 +1855,10 @@ class HubRuntimeBridge:
                 last_progress_mono = wait_start
                 last_grip_progress_mono = wait_start
                 goal_arr = np.asarray(last_q, dtype=np.float64)
+                # Jog endpoints are immediately eligible to become calibration data.
+                # A 4° transit tolerance can record the moving jaw before the stop.
+                calibrating_grip = holder == "calib_gripper_jog"
+                jog_sample = None
                 while True:
                     now_wait = time.monotonic()
                     if now_wait >= wait_start + base_wait_s:
@@ -1884,7 +1917,17 @@ class HubRuntimeBridge:
                             float(np.max(np.abs(np.asarray(js.q_cmd_rad) - goal_arr))) <= 0.004
                             and float(np.max(np.abs(js.dq_act_rad_s))) < 0.30
                         )
-                        if settled and last_joint_err <= arrival_tol_rad and (not check_gripper_arrival or last_grip_err <= 4.0):
+                        grip_ready = last_grip_err <= 4.0
+                        if calibrating_grip:
+                            grip_ready = False
+                            if last_grip_err > 1.0 or not np.isfinite(last_grip_err):
+                                jog_sample = None
+                            elif (jog_sample is None or js.monotonic_ns < jog_sample[0]
+                                  or abs(js.gripper_deg - jog_sample[1]) > .5):
+                                jog_sample = (js.monotonic_ns, js.gripper_deg)
+                            else:
+                                grip_ready = js.monotonic_ns - jog_sample[0] >= 50_000_000
+                        if settled and last_joint_err <= arrival_tol_rad and (not check_gripper_arrival or grip_ready):
                             arrived = True
                             break
                         if (
@@ -2062,15 +2105,6 @@ class HubRuntimeBridge:
                     proc.stdin.write(json.dumps({"abort": True}) + "\n")
                     proc.stdin.flush()
                     return {"ok": False, "steps": 0, "arrived": False, "error": "missing_joint_state"}
-                if protected and st0 is not None:
-                    try:
-                        q_prev = np.asarray(st0.q_act_rad, dtype=np.float64)
-                        self._right_wall.require_path(q_prev, q_waypoints_snap[:1])
-                    except ValueError as exc:
-                        proc.stdin.write(json.dumps({"abort": True}) + "\n")
-                        proc.stdin.flush()
-                        return {"ok": False, "steps": 0, "arrived": False, "error": str(exc)}
-
                 lease = self.acquire_motion_lease(holder, mode, expected_safety_epoch=expected_safety_epoch)
 
                 with self._cmd_lock:

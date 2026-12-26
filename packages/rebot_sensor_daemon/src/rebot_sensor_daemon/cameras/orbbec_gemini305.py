@@ -18,7 +18,7 @@ import numpy as np
 from rebot_contracts import CameraConfig
 
 from ..camera_discovery import resolve_orbbec_model, scan_usb_cameras
-from .base import BaseCameraDriver, CapturedFrame, convert_raw_depth_to_meters
+from .base import BaseCameraDriver, CaptureClock, CapturedFrame, convert_raw_depth_to_meters
 
 try:
     from pyorbbecsdk import (
@@ -125,6 +125,7 @@ class Gemini305CameraDriver(BaseCameraDriver):
         self.cy = float(cfg.height) * 0.5
         self.depth_scale_m = 0.001
         self.palm_fast = False
+        self.clock = CaptureClock()
         self._last_color_id = self._last_depth_id = None
         self.depth_new = False
         self._hw_info: dict[str, Any] = {}
@@ -209,6 +210,7 @@ class Gemini305CameraDriver(BaseCameraDriver):
             if dev is None:
                 raise RuntimeError(f"Configured Orbbec serial unavailable: {self.cfg.serial}")
         self._pipeline = Pipeline(dev) if dev is not None else Pipeline()
+        self.clock = CaptureClock()
         self._last_color_id = self._last_depth_id = None
         ob_cfg = Config()
         c_list = self._pipeline.get_stream_profile_list(OBSensorType.COLOR_SENSOR)
@@ -301,6 +303,7 @@ class Gemini305CameraDriver(BaseCameraDriver):
                     break
                 if nxt.get_color_frame() is not None and (not self.palm_fast or nxt.get_depth_frame() is not None):
                     frames = nxt
+        arrival_ns = time.monotonic_ns()
         if self._align_filter is not None:
             try:
                 aligned = self._align_filter.process(frames)
@@ -309,7 +312,6 @@ class Gemini305CameraDriver(BaseCameraDriver):
                 frames = aligned.as_frame_set()
             except Exception:
                 return None
-        cap_ns = time.monotonic_ns()
         c_frame = frames.get_color_frame()
         d_frame = frames.get_depth_frame()
         if c_frame is None:
@@ -317,6 +319,7 @@ class Gemini305CameraDriver(BaseCameraDriver):
         color_id = (c_frame.get_index(), c_frame.get_timestamp())
         if color_id == self._last_color_id:
             return None
+        cap_ns = self.clock.sample(color_id[1], arrival_ns)
         self._last_color_id = color_id
         self.depth_new = False
         if d_frame is not None:

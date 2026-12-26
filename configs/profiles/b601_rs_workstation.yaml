@@ -25,7 +25,10 @@ robots:
   control_hz: 200.0
   gmo_osc_hz: 500.0
   cbf_hz: 100.0
-  tactile_hz: 50.0
+  tactile_enhanced_limits: false
+  tactile_gravity_ff: false
+  tactile_dynamic_auto: false
+  tactile_hz: 100.0
   urdf_variant: tactile_gripper_v13
   assets:
     urdf: /home/tony/wey/rebot_assets/robot_assets/compiled/b601_rs_6ef3290d0bf0/robot_assembled.urdf
@@ -51,42 +54,42 @@ robots:
     motor_id: 1
     model: rs-06
     kp: 72.0
-    kd: 4.787
+    kd: 4.768
     torque_soft_nm: 18.0
     torque_hard_nm: 36.0
   - name: joint2
     motor_id: 2
     model: rs-06
     kp: 216.0
-    kd: 9.323
+    kd: 9.811
     torque_soft_nm: 28.0
     torque_hard_nm: 36.0
   - name: joint3
     motor_id: 3
     model: rs-06
     kp: 216.0
-    kd: 12.275
+    kd: 12.755
     torque_soft_nm: 28.0
     torque_hard_nm: 36.0
   - name: joint4
     motor_id: 4
     model: rs-00
     kp: 50.0
-    kd: 3.297
+    kd: 3.682
     torque_soft_nm: 10.0
     torque_hard_nm: 14.0
   - name: joint5
     motor_id: 5
     model: rs-00
     kp: 50.0
-    kd: 2.196
+    kd: 2.457
     torque_soft_nm: 10.0
     torque_hard_nm: 14.0
   - name: joint6
     motor_id: 6
     model: rs-00
     kp: 50.0
-    kd: 1.852
+    kd: 1.003
     torque_soft_nm: 10.0
     torque_hard_nm: 14.0
   - name: gripper
@@ -118,17 +121,17 @@ robots:
     gravity_ff_enable: true
     gravity_ff_scale:
     - 0.0
-    - 1.0
-    - 0.9944
-    - 1.018
-    - 1.0282
+    - 0.9161
+    - 0.9447
+    - 0.9589
+    - 0.9346
     - 0.0
     gravity_ff_bias_nm:
     - 0.0
     - 0.0
     - 0.0
-    - 0.0279
-    - 0.0513
+    - 0.0
+    - 0.0409
     - 0.0
     gravity_ff_max_nm:
     - 0.0
@@ -143,44 +146,12 @@ robots:
     - -0.0007086526479022243
     - 0.07708628707690485
     gravity_payload_delta_inertial:
-    - 0.0
-    - 0.0
-    - 0.0
-    - 0.0
-    gravity_static_delta:
-    - 0.0
-    - 0.0
-    - 0.0
-    - -0.0
-    - 0.0
-    - -0.02049
-    - 0.057774
-    - 0.0
-    - 0.004836
-    - 0.054837
-    - -0.007794
-    - -0.0
-    - 0.017905
-    - 0.020985
-    - -0.005119
-    - 0.0
-    - 0.019977
-    - -0.004384
-    - 0.004931
-    - -0.005119
-    - 0.019571
-    - -0.002368
-    - 0.000515
-    - -0.004384
-    - 0.019026
-    - -0.002368
-    - 0.004384
-    - 0.000515
-    - 0.019026
-    - -0.002368
-    - -0.004384
-    - -0.000515
-    gravity_static_delta_hash: 6ef3290d0bf0
+    - 0.34455
+    - 0.00085
+    - 0.00181
+    - -0.00222
+    gravity_static_delta: []
+    gravity_static_delta_hash: ''
     gravity_model_mode: legacy
     gravity_static_base_cols: []
     gravity_static_base_params: []
@@ -281,19 +252,19 @@ robots:
     gain_sched_r_min_m: 0.18
     gain_sched_r_max_m: 0.36
     gain_sched_kd_near:
-    - 4.764
-    - 9.936
-    - 12.8
-    - 3.776
-    - 2.508
-    - 1.202
+    - 4.768
+    - 9.811
+    - 12.755
+    - 3.682
+    - 2.457
+    - 1.003
     gain_sched_kd_far:
-    - 4.917
-    - 9.936
-    - 12.8
-    - 3.776
-    - 2.508
-    - 1.237
+    - 4.901
+    - 9.811
+    - 12.755
+    - 3.682
+    - 2.457
+    - 1.111
     gain_sched_slew_per_s: 10.0
     supervisor_enable: true
     track_err_limit_deg: 12.0
@@ -329,7 +300,7 @@ robots:
   end_effector:
     type: parallel_gripper_tactile
     joint_name: joint7
-    open_deg: 273.7
+    open_deg: 310.0
     closed_deg: 0.0
     tactile_sensor: sen0705_dual_4x8
     tactile_port: /dev/tactile_left
@@ -354,19 +325,19 @@ robots:
       - 50.0
       - 50.0
       kd_near:
-      - 4.764
-      - 9.936
-      - 12.8
-      - 3.776
-      - 2.508
-      - 1.202
+      - 4.768
+      - 9.811
+      - 12.755
+      - 3.682
+      - 2.457
+      - 1.003
       kd_far:
-      - 4.917
-      - 9.936
-      - 12.8
-      - 3.776
-      - 2.508
-      - 1.237
+      - 4.901
+      - 9.811
+      - 12.755
+      - 3.682
+      - 2.457
+      - 1.111
       created_at_utc: '2026-12-22T11:57:32Z'
       metrics:
         max_overshoot_pct: 4.45
@@ -374,12 +345,12 @@ robots:
         max_steady_err_deg: 0.174
   calibration_status:
     gravity_stale: false
-    gravity_verified_digest: feb0eabd13d059a0a144f8b9f4dbf03829351b9c4dbe3162daf29ebfba26a99e
+    gravity_verified_digest: 043dea068d6ad68709379955beea0b1379a82d2b5890d84181d5382ca3ebe64a
     handeye_stale: false
     tactile_stale: false
     mit_gains_stale: false
     gripper_stale: false
-    last_updated_utc: '2026-12-22T15:40:20Z'
+    last_updated_utc: '2026-12-25T09:36:15Z'
 cameras:
 - cam_id: wrist_rgbd
   mount_slot: wrist

@@ -21,3 +21,7 @@ risk_tier: L2_REAL_MOTION
 ## v2.0 更新说明
 
 修复 `SortingCard` 字段错配，补齐 `tray/plate/container/basket`；集成 VLM Set-of-Mark（本地 `Qwen3-VL` 一键启停 + 规则兜底）、`force_tier=auto` 刚度探测动态柔顺重路由、`2×N` 槽位网格排布与 ROI 排除。
+
+## 逐件核对力度
+
+每件物品单独建立抓取会话。分拣规则与视觉易碎提示决定安全上限，AUTO 探测决定实际力度。执行后查看该项的 `tactile_guard` 记录。若出现持物故障，先确认物体位置和夹爪状态，再继续队列。

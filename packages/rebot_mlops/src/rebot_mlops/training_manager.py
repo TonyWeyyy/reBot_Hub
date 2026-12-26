@@ -68,6 +68,8 @@ class MLOpsManager:
         episode_ids: list[str] | None = None,
         demogen_factor: int = 1,
         dataset_name: str = "",
+        gripper_closed_deg: float = 0.0,
+        gripper_open_deg: float = 300.0,
     ) -> LeRobotExportReport:
         eps = episode_ids or [e.episode_id for e in self.store.list_episodes()]
         if not eps:
@@ -83,7 +85,14 @@ class MLOpsManager:
         adapter = self.adapters.get(version)
         tag = dataset_name.strip() or f"b601_{version.replace('.', '_')}_{int(time.time())}"
         out_dir = self.exports_root / tag
-        rep = adapter.export(self.store, expanded_ids, out_dir, tactile_mode=tactile_mode)
+        rep = adapter.export(
+            self.store,
+            expanded_ids,
+            out_dir,
+            tactile_mode=tactile_mode,
+            gripper_closed_deg=gripper_closed_deg,
+            gripper_open_deg=gripper_open_deg,
+        )
         with self._lock:
             self._exports.insert(0, rep)
             self._exports = self._exports[:20]

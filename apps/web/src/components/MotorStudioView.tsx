@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RightWallAcceptance } from "./RightWallAcceptance";
 import { createPortal } from "react-dom";
 import {
   Activity,
@@ -42,10 +41,9 @@ interface MotorStudioViewProps {
   safety?: SafetyStatus;
   real?: boolean;
   client: ReBotClient;
-  onOpenCalibration?: () => void;
 }
 
-export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety, real, onOpenCalibration }) => {
+export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety, real }) => {
   const [status, setStatus] = useState<MotorStudioStatus | null>(null);
   const [catalog, setCatalog] = useState<MotorStudioCatalog | null>(null);
   const [viewMode, setViewMode] = useState<"arm" | "general">("arm");
@@ -418,39 +416,11 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
 
   return (
     <div className="rb-stack">
-      {safety && <section className="rb-card" style={{ padding: 14 }}>
-        <div className="rb-row" style={{flexWrap: "wrap", gap: 14}}>
-          <strong>右侧 340 mm · {safety.motion_safety_scope === "visual_grasp" ? "视觉抓取" : safety.motion_safety_scope === "dynamics_calibration" ? "动力学标定" : "普通模式未启用"}</strong>
-          <span className="rb-mono">最右外缘 {safety.right_clearance_m == null ? "—" :
-              Math.ceil(340 - 1000*safety.right_clearance_m) + " mm"}</span>
-          <span>最近部件 {safety.limiting_link || "—"}</span>
-          <span className={safety.right_clearance_m != null && safety.right_clearance_m <= 0 ? "rb-mono rb-text-danger" : "rb-mono"}>
-            剩余 {safety.right_clearance_m == null ? "—" : Math.floor(1000*safety.right_clearance_m) + " mm"}
-          </span>
-          <span>预计停止余量 {safety.predicted_clearance_m == null ? "—" :
-              Math.floor(1000*safety.predicted_clearance_m) + " mm"}</span>
-          <span className={safety.right_guard_reason ? "rb-text-danger" : "rb-muted"}>
-            {safety.right_guard_reason || (safety.right_wall_verified ?
-              (safety.motion_safety_scope === "normal" ? "专项保护未启用" : "监测中") : "专项边界待验收")}</span>
-          {real && <span>重力参数 · {safety.gravity_stale ? "待验证" : "已验证"}</span>}
-        </div>
-        {real && <RightWallAcceptance key={safety.right_wall_signature} client={client} safety={safety} onOpenCalibration={onOpenCalibration} />}
-        {safety.right_guard_details && Object.keys(safety.right_guard_details).length > 0 &&
-          <details style={{marginTop: 8, fontSize: 12}}>
-            <summary>最近保护触发详情</summary>
-            <pre style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{JSON.stringify(safety.right_guard_details, null, 2)}</pre>
-          </details>}
-        <details open={Boolean(safety.right_guard_reason)} style={{ marginTop: 8, fontSize: 12 }}>
-          <summary>装配标识与越界恢复</summary>
-          {safety.right_wall_signature && <code style={{overflowWrap:"anywhere"}}>{safety.right_wall_signature}</code>}
-          <p>底座中心朝工作台前方，右侧为 −Y。触及边界后禁止自动归位。由现场人员隔离危险、可靠支撑机械臂，
-            确认失能后向内恢复。复核所有部件和停止余量，确认安全后再人工解锁。更换装配后需重新验收。</p>
-        </details>
-      </section>}
       {/* Header */}
       <div className="rb-page-head">
         <div>
           <h2 className="rb-page-title">电机总线诊断与标定（MotorBridge）</h2>
+          {real && safety && <span className="rb-muted">重力参数 · {safety.gravity_stale ? "待验证" : "已验证"}</span>}
           <p className="rb-page-sub">
             原生集成 motorbridge {status?.sdk_version || "0.5.5"} · 支持 CAN 总线扫描、7 关节一键自检、安全标零（Zero + Save）、CAN ID 修改与全量寄存器读写
           </p>
@@ -677,7 +647,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
               <button
                 type="button"
                 className="rb-mini-btn"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                 onClick={() => setConfirmOp({ kind: "write_defaults" })}
               >
                 写入默认参数
@@ -1262,13 +1232,18 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                 />
                 同步写 Flash
               </label>
-              <button type="button" className="rb-btn" disabled={Boolean(busy)} onClick={() => void handleReadParam()}>
+              <button
+                type="button"
+                className="rb-btn"
+                disabled={Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
+                onClick={() => void handleReadParam()}
+              >
                 读取参数
               </button>
               <button
                 type="button"
                 className="rb-btn rb-btn-warn"
-                disabled={!advancedUnlocked || Boolean(busy)}
+                disabled={!advancedUnlocked || Boolean(busy) || Boolean(status?.bus_locked_by_rt) || Boolean(setup && (setup.busy || setup.locked))}
                 onClick={() => void handleWriteParam()}
               >
                 写入参数
@@ -1382,7 +1357,7 @@ export const MotorStudioView: React.FC<MotorStudioViewProps> = ({ client, safety
                   <div
                     key={`${entry.ts}_${idx}`}
                     className={
-                      entry.level === "error"
+                      entry.level === "error" || entry.level === "err"
                         ? "rb-text-danger"
                         : entry.level === "warn"
                         ? "rb-text-warn"

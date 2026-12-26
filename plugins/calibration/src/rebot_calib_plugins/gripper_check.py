@@ -39,10 +39,16 @@ def run_gripper_tactile_self_check(
     tac_samples_l: list[float] = []
     tac_samples_r: list[float] = []
     tac_online = False
+    seqs = set()
+    changes = 0
+    tf = None
     for _ in range(5):
         tf = ctx.bridge.read_tactile()
         if tf is not None and getattr(tf, "sensor_ok", False):
             tac_online = True
+            if hasattr(tf,"seq") and tf.seq not in seqs:
+                changes += int(getattr(tf,"raw_changed",True))
+                seqs.add(tf.seq)
             tac_samples_l.append(float(tf.left_force_adc))
             tac_samples_r.append(float(tf.right_force_adc))
         if not is_mock:
@@ -52,6 +58,11 @@ def run_gripper_tactile_self_check(
     right_noise = float(np.std(tac_samples_r)) if tac_samples_r else 0.0
     max_idle_force = max(max(tac_samples_l, default=0.0), max(tac_samples_r, default=0.0))
 
+    rates = getattr(getattr(ctx.bridge,"sensor_daemon",None),"tactile_rates",{})
+    status = ctx.bridge.get_tactile_guard_status() if hasattr(ctx.bridge,"get_tactile_guard_status") else {}
+    from rebot_contracts import v13
+    ready = bool(len(seqs)>=3 and v13.ready(tf) and status.get("ok") and status.get("calibration_version")==v13.VERSION
+                 and rates.get("pair_hz",0)>=35 and max_idle_force<40 and not status.get("session_id"))
     stages: list[dict[str, Any]] = []
     false_preload = False
     stalled = False
@@ -149,6 +160,8 @@ def run_gripper_tactile_self_check(
             "stages": stages,
             "tactile_check": {
                 "sensor_ok": tac_online,
+                "stepless_ready":ready,"sampling":rates,"unique_polls":len(seqs),"changed":changes,
+                "vibration_rms_adc":float(np.std(np.diff(np.add(tac_samples_l,tac_samples_r)))) if len(seqs)>1 else None,
                 "left_noise_adc": round(left_noise, 2),
                 "right_noise_adc": round(right_noise, 2),
                 "false_preload": false_preload,

@@ -105,11 +105,11 @@ def _make_offline_stack(tmp_path: Path):
     }
 
 
-def test_all_25_playbooks_and_agent_launch(tmp_path: Path):
+def test_all_26_playbooks_and_agent_launch(tmp_path: Path):
     st = _make_offline_stack(tmp_path)
     try:
         skills = st["skill_loader"].list_skills()
-        assert len(skills) >= 25
+        assert len(skills) >= 26
         for sk in skills:
             assert sk.name in SKILL_PLAYBOOKS, f"Missing playbook for {sk.name}"
             resp = st["agent"].handle_chat(f"[skill:{sk.name}]", execution_mode=ExecutionMode.REAL_DRY_RUN)
@@ -290,8 +290,10 @@ def test_dual_layer_macro_expand_validate_and_right_wall_guard(tmp_path: Path):
             update={"rt_connected": True, "right_wall_verified": False, "right_wall_reason": "test unverified"}
         )
         try:
-            with pytest.raises(ValueError, match="right_wall"):
-                st["engine"].check_wall_preflight(macro_graph, ExecutionMode.REAL_AUTO)
+            st["engine"].check_wall_preflight(macro_graph, ExecutionMode.REAL_AUTO)
+            protected = macro_graph.model_copy(update={"nodes":[TaskNodeSpec(
+                id="cal",kind="skill",skill_name="auto_gravity_friction_calib",plugin="auto_gravity_friction_calib")]})
+            st["engine"].check_wall_preflight(protected, ExecutionMode.REAL_AUTO)
         finally:
             st["bridge"].backend_name = orig_backend
             st["bridge"].get_safety_status = orig_get_safety

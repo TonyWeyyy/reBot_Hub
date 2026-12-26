@@ -48,6 +48,19 @@ interface SkillsLibraryViewProps {
   onConfirm?: (options: ConfirmDialogOptions) => Promise<boolean>;
 }
 
+function useSkillList(key: string) {
+  const [items, setItems] = useState<string[]>(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key) || "[]");
+      return Array.isArray(parsed) ? parsed.filter(v => typeof v === "string") : [];
+    } catch { return []; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(key, JSON.stringify(items)); } catch { /* Session-only storage */ }
+  }, [items, key]);
+  return [items, setItems] as const;
+}
+
 const CATEGORIES = [
   "全部",
   "拖动示教",
@@ -140,6 +153,9 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
   }) => {
     const [activeCat, setActiveCat] = useState<string>("全部");
     const [query, setQuery] = useState<string>("");
+    const [favorites, setFavorites] = useSkillList("rebot.skills.favorites");
+    const [recent, setRecent] = useSkillList("rebot.skills.recent");
+    const [list, setList] = useState<"全部技能" | "我的收藏" | "最近使用">("全部技能");
     const [runningSkill, setRunningSkill] = useState<string>("");
     const [toast, setToast] = useState<{ tone: "info" | "ok" | "warn" | "danger"; text: string } | null>(null);
 
@@ -326,7 +342,7 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
             if (!plan.ok || !plan.right_wall_ok || !plan.revision) {
               setToast({
                 tone: "danger",
-                text: plan.detail || plan.right_wall_error || "路径右墙安全预检未通过，已拦截回放。",
+                text: plan.detail || plan.right_wall_error || "路径安全预检未通过，已拦截回放。",
               });
               return;
             }
@@ -335,7 +351,7 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                 title: `真机回放示教路径：${meta.name}`,
                 badge: `48V REAL · ${targetMode} · ${speedScale}x`,
                 tone: "danger",
-                description: `起点偏差 ${plan.start_delta_deg ?? 0}°，右墙预检通过（最小余量 ${plan.min_clearance_mm ?? "-"} mm）。将以 ${speedScale}x 倍速回放。`,
+                description: `起点偏差 ${plan.start_delta_deg ?? 0}°，请确认实体墙面及全臂路径净空。将以 ${speedScale}x 倍速回放。`,
                 checklist: [
                   "确认机械臂工作区 0.6 m 内无人员或障碍物",
                   "运行中可按 Space 暂停/继续，Esc 中止，F12 硬件急停",
@@ -405,7 +421,7 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                 path_name: meta.name,
                 speed_scale: speedScale,
               },
-              next: "",
+              next: null,
               breakpoint: false,
               streaming_nodes: [],
             },
@@ -427,7 +443,9 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
 
     const filtered = useMemo(() => {
       const q = query.trim().toLowerCase();
-      return skills.filter((s) => {
+      const values = skills.filter((s) => {
+        if (list === "我的收藏" && !favorites.includes(s.name)) return false;
+        if (list === "最近使用" && !recent.includes(s.name)) return false;
         if (activeCat !== "全部" && (s.category || "通用") !== activeCat) return false;
         if (!q) return true;
         return (
@@ -437,7 +455,8 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
           s.triggers.some((t) => t.toLowerCase().includes(q))
         );
       });
-    }, [skills, activeCat, query]);
+      return list === "最近使用" ? values.sort((a, b) => recent.indexOf(a.name) - recent.indexOf(b.name)) : values;
+    }, [skills, activeCat, query, list, favorites, recent]);
 
     const filteredPaths = useMemo(() => {
       const q = query.trim().toLowerCase();
@@ -487,6 +506,10 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                 {isTeachActive ? "示教进行中" : showTeachConsole ? "收起示教台" : "拖动示教台"}
               </button>
             )}
+            <div className="rb-station-actions" role="group" aria-label="筛选技能">
+              {(["全部技能", "我的收藏", "最近使用"] as const).map(item =>
+                <button key={item} aria-pressed={item === list} onClick={() => setList(item)}>{item}</button>)}
+            </div>
             <div className="rb-skill-search-wrap">
               <Search size={13} className="rb-muted" />
               <input
@@ -809,7 +832,12 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                     {CAT_ICON[sk.category || ""] ?? <Zap size={12} />}
                     <span>{sk.category || "通用"}</span>
                   </span>
-                  <span className={`rb-pill rb-mono ${risk.cls}`} style={{ fontSize: 10 }}>
+                  <button className="rb-favorite" aria-pressed={favorites.includes(sk.name)}
+                    aria-label={(favorites.includes(sk.name) ? "取消收藏 " : "收藏 ") + sk.title}
+                    onClick={() => setFavorites(prev => prev.includes(sk.name) ? prev.filter(id => id !== sk.name) : [sk.name, ...prev])}>
+                    {favorites.includes(sk.name) ? "★" : "☆"}
+                  </button>
+                  <span className={"rb-pill rb-mono " + risk.cls} style={{ fontSize: 12 }}>
                     {risk.label}
                   </span>
                 </div>
@@ -864,7 +892,7 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                     <Bot size={12} />
                     Agent 引导
                   </button>
-                  {onAddBlockToGraph && (
+                  {onAddBlockToGraph && sk.composable !== false && (
                     <button
                       type="button"
                       className="rb-btn"
@@ -956,6 +984,7 @@ export const SkillsLibraryView: React.FC<SkillsLibraryViewProps> = React.memo(
                       setToast(null);
                       try {
                         await onRunSkill(sk);
+                        setRecent(prev => [sk.name, ...prev.filter(id => id !== sk.name)].slice(0, 12));
                         setToast({
                           tone: "ok",
                           text:

@@ -100,7 +100,7 @@ class MultiDeviceTeleopManager:
                 device_id=TeleopDeviceType.MOBILE_6D_POSE,
                 label="手机 6D 位姿遥操 (Mobile Companion)",
                 transport="LAN WebSocket ≤ 300ms",
-                notes="熄屏或断流 >300 ms 立即触发 L0 急停",
+                notes="熄屏或断流 >600 ms 立即触发 L0 急停",
             ),
         }
 
@@ -207,7 +207,7 @@ class MultiDeviceTeleopManager:
                 "armed": True,
                 "alignment_err_deg": round(align_err_deg, 2),
                 "device": dev.to_dict(),
-                "summary": f"已武装 {dev.label} (对齐误差 {align_err_deg:.1f}° ≤ 8.0°, J2/J3 ≤ 1.2 rad/s, 250ms 看门狗)",
+                "summary": f"已武装 {dev.label} (对齐误差 {align_err_deg:.1f}° ≤ 8.0°, J2/J3 ≤ 1.2 rad/s, {int(self.WATCHDOG_TIMEOUT_MS)}ms 看门狗)",
             }
 
     def sanitize_step(
@@ -391,7 +391,7 @@ def register_multi_device_plugins(registry: PluginRegistry) -> list[str]:
                 version="0.1.0",
                 domain="teleop",
                 archetype=PluginArchetype.CONTROL_MODE,
-                description="Stream one armed v15 teleop frame with 250ms watchdog and J2/J3 <= 1.2 rad/s speed clamp.",
+                description="Stream one armed v15 teleop frame with 600ms watchdog and J2/J3 <= 1.2 rad/s speed clamp.",
                 runtime=PluginRuntimeSpec(mode="in_process", env="hub", vram_mb=0),
                 inputs=["device_id", "delta_q_rad", "gripper_deg", "dt_s"],
                 outputs=["safe_delta_q_rad", "q_goal_rad"],

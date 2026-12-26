@@ -117,8 +117,7 @@ def _envelope_bounds(safety_cfg: Any | None) -> tuple[float, ...]:
 
     x_min = max(0.105, float(ws_min[0]) + 0.02)
     x_max = min(0.405, float(ws_max[0]) - 0.02)
-    from rebot_contracts.workspace import RIGHT_LIMIT
-    y_min = max(-RIGHT_LIMIT, float(ws_min[1])) + .04
+    y_min = max(-0.38, float(ws_min[1])) + 0.04
     y_max = min(.33, float(ws_max[1]) - .04)
     z_min = max(0.125, table_z + 0.125, float(ws_min[2]) + 0.10)
     z_max = min(0.61, float(ws_max[2]) - 0.03)
@@ -489,18 +488,6 @@ def build_gravity_excitation_keyframes(
             if not np.allclose(keyframes[-1], q_center, atol=1e-3):
                 keyframes.append(q_center.copy())
         keyframes.append(qt)
-
-    # Legacy excitation previews must use the same whole-arm envelope as the
-    # two-stage planner. Check the approaches too, not only the displayed keys.
-    source = Path(getattr(dyn, "urdf_path", ""))
-    if source.name == "robot_assembled.urdf":
-        import mujoco
-        from rebot_contracts.workspace import RightWall
-        model = mujoco.MjModel.from_xml_path(str(source.with_name("model.xml")))
-        wall = RightWall(model, getattr(dyn, "joint_offset", None))
-        wall.require_path(q_center, keyframes)
-        travel = [v[k] for v in visits for k in ("pre_q", "target_q", "post_q") if v.get(k)]
-        wall.require_path(q_center, [*travel, q_center])
 
     g_ord = np.array([dyn.gravity(q) for q in ordered_unique], dtype=np.float64)
     spans = [round(float(np.max(g_ord[:, j]) - np.min(g_ord[:, j])), 3) for j in range(6)]

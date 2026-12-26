@@ -61,6 +61,7 @@ class TactileGraspGuard:
         if initial_tier not in FORCE_TIER_SPECS:
             raise ValueError(f"Unknown force tier: {initial_tier}")
         self.v13_enabled = self.require_verified = False
+        self.session = None
         self.last_seq = -1
         self.last_frame_ns = 0
         self.active_tier = initial_tier
@@ -90,9 +91,14 @@ class TactileGraspGuard:
         self._hold_escalations: int = 0
         self._relief_steps: int = 0
         self._touch_brake_emitted: bool = False
+        self._touch_deg: float | None = None
+        self._peak_limited: bool = False
+        self._torque_limited: bool = False
         self._last_tighten_mono: float = 0.0
+        self._hold_ref_force: float = 0.0
 
     def reset_v13_contact_state(self) -> None:
+        self.session = None
         self._settled_ticks = 0
         self._asym_ticks = 0
         self._last_block_reason = ""
@@ -108,7 +114,11 @@ class TactileGraspGuard:
         self._hold_escalations = 0
         self._relief_steps = 0
         self._touch_brake_emitted = False
+        self._touch_deg = None
+        self._peak_limited = False
+        self._torque_limited = False
         self._last_tighten_mono = 0.0
+        self._hold_ref_force = 0.0
 
     def set_auto_mode(self, enabled: bool) -> None:
         flag = bool(enabled)
@@ -296,16 +306,28 @@ class TactileGraspGuard:
                 )
 
             # ── 4-Stage Closed-Loop V13.1 Controller (ported from rebot_tactile/controller.py) ──
-            touch_adc = 80.0
-            peak_touch_adc = 65.0
+            level_touch = float(level["touch"])
+            touch_adc = min(80.0, level_touch)
+            peak_touch_adc = min(65.0, level_touch)
             any_contact = f_max >= touch_adc or peak >= peak_touch_adc
             both_contact = f_min >= touch_adc
 
-            # Bidirectional anti-crush micro-relief at ALL stages (never E-STOP)
-            if peak >= 0.96 * eff_peak_cap or force >= 0.96 * hold_cap:
+            # Bounded bidirectional anti-crush micro-relief ONLY on genuine overshoot,
+            # capped at touch_deg + 1.0 deg so relief can never ratchet off the object.
+            genuine_overshoot = (
+                peak >= 1.12 * eff_peak_cap
+                or force >= max(1.25 * eff_target, 1.05 * hold_cap)
+                or peak >= eff_peak_cap
+                or force >= hold_cap
+            )
+            if genuine_overshoot:
                 self._last_block_reason = "pressure_limit"
+                if self._relief_steps >= 5:
+                    return TactileGuardDecision(current_gripper_deg, self.active_tier, self.phase == "HOLDING", True, False, "pressure_limit")
                 self._relief_steps += 1
-                relief_deg = min(self.open_deg, current_gripper_deg + 1.2)
+                relief_deg = min(self.open_deg, current_gripper_deg + 0.4)
+                if self._touch_deg is not None:
+                    relief_deg = min(relief_deg, self._touch_deg + 1.0)
                 return TactileGuardDecision(relief_deg, self.active_tier, self.phase == "HOLDING", True, False, "anti_crush_relief")
 
             # Stage 4: HOLDING — only place where slip detection runs (with bounded micro-tightening)
@@ -313,18 +335,23 @@ class TactileGraspGuard:
                 if self.phase != "HOLDING":
                     self.phase = "HOLDING"
                     self._hold_slip_monitor.lock_reference(tactile)
-                if force < 40.0:
+                    self._hold_ref_force = force
+                elif force > self._hold_ref_force:
+                    self._hold_ref_force = force
+                if force < 35.0:
                     self._object_dropped = True
                     self._last_block_reason = "object_dropped"
                     return TactileGuardDecision(current_gripper_deg, self.active_tier, False, False, False, "object_dropped")
                 self._object_dropped = False
                 slip_now = self._hold_slip_monitor.update(tactile)
-                if slip_now and allow_slip_escalate and self._hold_escalations < 3:
+                force_sag = self._hold_ref_force >= 120.0 and force < 0.72 * self._hold_ref_force
+                if (slip_now or force_sag) and allow_slip_escalate and self._hold_escalations < 4:
                     now_m = time.monotonic()
                     if (now_m - self._last_tighten_mono) >= 0.12 and peak < 0.85 * eff_peak_cap and force < 0.85 * hold_cap:
                         self._hold_escalations += 1
                         self._last_tighten_mono = now_m
-                        nxt = max(self.closed_deg, current_gripper_deg - 1.5)
+                        step_t = 1.5 if slip_now else 1.0
+                        nxt = max(self.closed_deg, current_gripper_deg - step_t)
                         self._hold_slip_monitor.lock_reference(tactile)
                         return TactileGuardDecision(nxt, self.active_tier, True, False, True, "slip_tighten")
                 self._last_block_reason = ""
@@ -336,6 +363,7 @@ class TactileGraspGuard:
                     self.phase = "FORCE_REGULATE" if both_contact else "TOUCH_ALIGN"
                     self._asym_ticks = 0 if both_contact else 1
                     self._asym_travel_deg = 0.0
+                    self._touch_deg = float(current_gripper_deg)
                     self._auto_samples.append((float(current_gripper_deg), force))
                     self._touch_brake_emitted = True
                     self._last_block_reason = ""
@@ -372,8 +400,14 @@ class TactileGraspGuard:
                         peak_override=eff_peak_cap,
                         touch_adc=touch_adc,
                     )
-                    if reached_ecc or f_max >= cent_cap or peak >= 0.80 * eff_peak_cap or self._asym_travel_deg >= 75.0:
-                        if f_max >= 120.0 or peak >= 0.70 * eff_peak_cap:
+                    if (
+                        reached_ecc
+                        or force >= 1.25 * eff_target
+                        or peak >= 1.15 * eff_peak_cap
+                        or f_max >= cent_cap
+                        or self._asym_travel_deg >= 22.0
+                    ):
+                        if f_max >= max(100.0, touch_adc) or peak >= 0.70 * eff_peak_cap:
                             self._eccentric_warning = True
                             self.phase = "FORCE_REGULATE"
                             self._last_block_reason = ""
@@ -385,7 +419,7 @@ class TactileGraspGuard:
                                 False,
                                 "eccentric_to_regulate",
                             )
-                    step_c = 0.85
+                    step_c = 0.75
                     self._asym_travel_deg += step_c
                     self._settled_ticks = 0
                     self._last_block_reason = ""
@@ -406,13 +440,16 @@ class TactileGraspGuard:
                 peak_override=eff_peak_cap,
                 touch_adc=touch_adc,
             )
-            if reached or (self._eccentric_warning and f_max >= 120.0 and self._asym_travel_deg >= 75.0):
+            if reached or (self._eccentric_warning and f_max >= 100.0 and self._asym_travel_deg >= 22.0):
                 self._eccentric_warning = self._eccentric_warning or ecc_warn
+                if reach_kind in ("peak_limited", "eccentric_peak_limited"):
+                    self._peak_limited = True
                 self._settled_ticks += 1
                 self._last_block_reason = ""
                 if self._settled_ticks >= 3:
                     self.phase = "HOLDING"
                     self._hold_slip_monitor.lock_reference(tactile)
+                    self._hold_ref_force = force
                 reason_out = (
                     "holding_eccentric_contact"
                     if self._eccentric_warning

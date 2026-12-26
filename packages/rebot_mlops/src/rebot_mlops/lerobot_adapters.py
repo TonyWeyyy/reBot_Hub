@@ -35,9 +35,19 @@ class LeRobotExportReport(BaseModel):
     created_ts: float
 
 
-def _build_obs_and_action(frame: CanonicalEpisodeFrame, tactile_mode: TactileExportMode) -> dict[str, Any]:
-    state = list(frame.q_act_rad) + [frame.gripper_deg / 300.0]
-    action = list(frame.q_cmd_rad) + [frame.gripper_deg / 300.0]
+def _build_obs_and_action(
+    frame: CanonicalEpisodeFrame,
+    tactile_mode: TactileExportMode,
+    *,
+    gripper_closed_deg: float = 0.0,
+    gripper_open_deg: float = 300.0,
+) -> dict[str, Any]:
+    span = float(gripper_open_deg) - float(gripper_closed_deg)
+    if abs(span) < 1e-6:
+        span = 300.0
+    grip_norm = max(0.0, min(1.0, (float(frame.gripper_deg) - float(gripper_closed_deg)) / span))
+    state = list(frame.q_act_rad) + [grip_norm]
+    action = list(frame.q_cmd_rad) + [grip_norm]
     row: dict[str, Any] = {
         "timestamp": frame.t_rel_s,
         "observation.state": [round(float(v), 5) for v in state],
@@ -62,6 +72,25 @@ def _compute_stats(rows: list[dict[str, Any]], key: str) -> dict[str, list[float
     }
 
 
+def _probe_video_shape(video_path: str | Path | None) -> list[int]:
+    if not video_path:
+        return [180, 240, 3]
+    try:
+        import cv2  # noqa: PLC0415
+
+        cap = cv2.VideoCapture(str(video_path))
+        if cap.isOpened():
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            cap.release()
+            if w > 0 and h > 0:
+                return [h, w, 3]
+        cap.release()
+    except Exception:
+        pass
+    return [180, 240, 3]
+
+
 class BaseLeRobotVersionAdapter(ABC):
     version: str
     worker_env: str
@@ -74,6 +103,8 @@ class BaseLeRobotVersionAdapter(ABC):
         output_dir: Path,
         *,
         tactile_mode: TactileExportMode = TactileExportMode.SUMMARY_VECTOR,
+        gripper_closed_deg: float = 0.0,
+        gripper_open_deg: float = 300.0,
     ) -> LeRobotExportReport:
         """Export version-frozen Canonical Episodes into target LeRobot directory structure."""
 
@@ -91,6 +122,8 @@ class LeRobotV21Adapter(BaseLeRobotVersionAdapter):
         output_dir: Path,
         *,
         tactile_mode: TactileExportMode = TactileExportMode.SUMMARY_VECTOR,
+        gripper_closed_deg: float = 0.0,
+        gripper_open_deg: float = 300.0,
     ) -> LeRobotExportReport:
         out = Path(output_dir)
         meta_dir = out / "meta"
@@ -103,6 +136,7 @@ class LeRobotV21Adapter(BaseLeRobotVersionAdapter):
         tasks_seen: dict[str, int] = {}
         fps = 20.0
         video_count = 0
+        video_shape = [180, 240, 3]
         vid_out_dir = out / "videos" / "chunk-000" / "observation.images.wrist_rgbd"
 
         for ep_idx, eid in enumerate(episode_ids):
@@ -116,10 +150,14 @@ class LeRobotV21Adapter(BaseLeRobotVersionAdapter):
                 vid_out_dir.mkdir(parents=True, exist_ok=True)
                 ext = Path(meta.video_path).suffix or ".mp4"
                 shutil.copy2(meta.video_path, vid_out_dir / f"episode_{ep_idx:06d}{ext}")
+                if video_count == 0:
+                    video_shape = _probe_video_shape(meta.video_path)
                 video_count += 1
             ep_rows = []
             for f_idx, fr in enumerate(frames):
-                row = _build_obs_and_action(fr, tactile_mode)
+                row = _build_obs_and_action(
+                    fr, tactile_mode, gripper_closed_deg=gripper_closed_deg, gripper_open_deg=gripper_open_deg
+                )
                 row["episode_index"] = ep_idx
                 row["frame_index"] = f_idx
                 row["task_index"] = task_id
@@ -170,7 +208,7 @@ class LeRobotV21Adapter(BaseLeRobotVersionAdapter):
                     {
                         "observation.images.wrist_rgbd": {
                             "dtype": "video",
-                            "shape": [180, 240, 3],
+                            "shape": video_shape,
                             "names": ["height", "width", "channel"],
                         }
                     }
@@ -218,6 +256,8 @@ class LeRobotV30Adapter(BaseLeRobotVersionAdapter):
         output_dir: Path,
         *,
         tactile_mode: TactileExportMode = TactileExportMode.SUMMARY_VECTOR,
+        gripper_closed_deg: float = 0.0,
+        gripper_open_deg: float = 300.0,
     ) -> LeRobotExportReport:
         out = Path(output_dir)
         meta_dir = out / "meta"
@@ -232,6 +272,7 @@ class LeRobotV30Adapter(BaseLeRobotVersionAdapter):
         fps = 20.0
         global_idx = 0
         video_count = 0
+        video_shape = [180, 240, 3]
         vid_out_dir = out / "videos" / "observation.images.wrist_rgbd" / "chunk-000"
 
         for ep_idx, eid in enumerate(episode_ids):
@@ -245,10 +286,14 @@ class LeRobotV30Adapter(BaseLeRobotVersionAdapter):
                 vid_out_dir.mkdir(parents=True, exist_ok=True)
                 ext = Path(meta.video_path).suffix or ".mp4"
                 shutil.copy2(meta.video_path, vid_out_dir / f"file-{ep_idx:03d}{ext}")
+                if video_count == 0:
+                    video_shape = _probe_video_shape(meta.video_path)
                 video_count += 1
             start_idx = global_idx
             for f_idx, fr in enumerate(frames):
-                row = _build_obs_and_action(fr, tactile_mode)
+                row = _build_obs_and_action(
+                    fr, tactile_mode, gripper_closed_deg=gripper_closed_deg, gripper_open_deg=gripper_open_deg
+                )
                 row["index"] = global_idx
                 row["episode_index"] = ep_idx
                 row["frame_index"] = f_idx
@@ -287,7 +332,11 @@ class LeRobotV30Adapter(BaseLeRobotVersionAdapter):
             "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.jsonl",
             "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
             "features": {
-                k: ({"dtype": "video", "shape": [180, 240, 3]} if k == "observation.images.wrist_rgbd" else {"dtype": "float32"})
+                k: (
+                    {"dtype": "video", "shape": video_shape}
+                    if k == "observation.images.wrist_rgbd"
+                    else {"dtype": "float32", "shape": [64 if tactile_mode == TactileExportMode.FULL_MATRIX else 5] if k == "observation.tactile" else [7]}
+                )
                 for k in feature_keys
             },
         }

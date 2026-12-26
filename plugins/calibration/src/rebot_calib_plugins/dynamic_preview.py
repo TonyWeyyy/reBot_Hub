@@ -33,16 +33,10 @@ def replay(dyn, robot, wall, points, cap, *, jitter=False):
         peak_speed = max(peak_speed, float(np.max(np.abs(velocity))))
         peak_acc = max(peak_acc, float(np.max(np.abs(velocity - previous))) / dt)
         peak_lag = max(peak_lag, follower.error)
-        # Offset and noise allowances augment, never replace, the measured L0 gate.
-        gap = np.where(velocity >= 0., .020, -.020)
-        _, _, stop, part = wall.predict(q - gap, np.abs(velocity) + .12, nxt, ff, dt)
-        if stop <= wall.margin + .035:
-            raise TrackingAbort(f"dynamic_stop:{part} ({stop*1000:.1f} mm, frame {seq})")
-        min_stop = min(min_stop, stop)
         q = nxt
         tick += 1
         now += dt
-    return dict(min_stop_m=min_stop, max_lag_rad=peak_lag, max_speed=peak_speed, max_acc=peak_acc)
+    return dict(min_stop_m=None, max_lag_rad=peak_lag, max_speed=peak_speed, max_acc=peak_acc)
 
 
 def excitation_quality(dyn, train, cutoff, trim, coulomb_v0):

@@ -130,6 +130,8 @@ def detect_aruco_marker_pose(
     *,
     marker_size_m: float = 0.05,
     dict_name: str = "DICT_4X4_50",
+    intrinsics: dict | None = None,
+    marker_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Detect the most prominent ArUco calibration marker in RGB (+ optional metric depth refinement)."""
     if not hasattr(cv2, "aruco"):
@@ -152,11 +154,15 @@ def detect_aruco_marker_pose(
     best_i = 0
     best_area = -1.0
     for i, c in enumerate(corners):
+        if marker_id is not None and int(ids[i][0]) != marker_id:
+            continue
         area = float(cv2.contourArea(c.reshape(4, 2).astype(np.float32)))
         if area > best_area:
             best_area = area
             best_i = i
 
+    if best_area <= 0:
+        return None
     img_pts = corners[best_i].reshape(4, 2).astype(np.float64)
     marker_id = int(ids[best_i][0])
     half = float(marker_size_m) * 0.5
@@ -178,6 +184,9 @@ def detect_aruco_marker_pose(
         dtype=np.float64,
     )
     dist = np.zeros((4, 1), dtype=np.float64)
+    if intrinsics:
+        K = np.array(intrinsics["camera_matrix"], dtype=np.float64)
+        dist = np.array(intrinsics["dist_coeffs"], dtype=np.float64)
     pnp_flag = getattr(cv2, "SOLVEPNP_IPPE_SQUARE", cv2.SOLVEPNP_ITERATIVE)
     ok, rvec, tvec = cv2.solvePnP(obj_pts, img_pts, K, dist, flags=pnp_flag)
     if not ok:
@@ -239,6 +248,7 @@ def detect_aruco_marker_pose(
         "sharpness": round(sharpness, 1),
         "area_ratio": round(area_ratio, 5),
         "reproj_err_px": round(reproj_err_px, 2),
+        "intrinsics": intrinsics,
         "rvec": [float(v) for v in rvec.reshape(3).tolist()],
         "tvec": [float(v) for v in t.reshape(3).tolist()],
     }
@@ -298,6 +308,9 @@ def draw_aruco_calibration_overlay(
                 dtype=np.float64,
             )
             dist = np.zeros((4, 1), dtype=np.float64)
+            if det.get("intrinsics"):
+                K = np.asarray(det["intrinsics"]["camera_matrix"])
+                dist = np.asarray(det["intrinsics"]["dist_coeffs"])
             rvec = np.asarray(det["rvec"], dtype=np.float64).reshape(3, 1)
             tvec = np.asarray(det["tvec"], dtype=np.float64).reshape(3, 1)
             axis_len = max(0.025, float(det.get("marker_size_m") or marker_size_m) * 0.85)
@@ -636,7 +649,7 @@ def _update_shared_registry(
 
     full_reg = {
         "schema_version": 2,
-        "updated_utc": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+        "updated_utc": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"),
         "shared_root": str(handeye_root),
         "by_mode": by_mode,
         "by_serial": by_serial,
@@ -732,7 +745,7 @@ def _build_base_payload(
     aruco_dict: str = "DICT_4X4_50",
     intrinsics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     transform_key = "t_cam2base_4x4" if mode == "eye_to_hand" else "t_cam2tcp_4x4"
     T_clean = np.asarray(T_4x4, dtype=np.float64).reshape(4, 4)
     payload: dict[str, Any] = {
@@ -1108,6 +1121,24 @@ def solve_handeye_eth_axxb(
         data_source=data_source,
     )
     ok = bool(evaluation.passed and rmse < 0.020)
+    validation = None
+    rejection = ""
+    if intrinsics and data_source == "real_aruco_3d":
+        if len(samples) < 6:
+            raise ValueError("眼在手外至少需要 6 组有效样本，其中最后一组用于独立验证")
+        # Keep the validation estimator independent of method ranking on the full data.
+        r, t = cv2.calibrateHandEye(R_b2g_list[:-1], t_b2g_list[:-1], R_t2c_list[:-1], t_t2c_list[:-1],
+                                    method=cv2.CALIB_HAND_EYE_PARK)
+        fit = _make_se3(r, t)
+        poses = [a @ fit @ b for a, b in zip(T_b2g_list, T_t2c_list)]
+        val_mm = 1000 * float(np.linalg.norm(poses[-1][:3,3] - np.mean([p[:3,3] for p in poses[:-1]], 0)))
+        val_deg = _rot_angle_deg(poses[-1][:3,:3], _average_rotations_svd([p[:3,:3] for p in poses[:-1]]))
+        validation = dict(position_mm=val_mm, rotation_deg=val_deg)
+        axes = [cv2.Rodrigues(r0 @ R_g2b_list[0].T)[0].flatten() for r0 in R_g2b_list]
+        if (not np.isfinite(fit).all() or np.linalg.svd(axes, compute_uv=False)[1] < .15
+                or not (val_mm <= 15 and val_deg <= 5) or evaluation.grade not in ("GOOD", "EXCELLENT")):
+            rejection = f"独立验证 {val_mm:.1f} mm / {val_deg:.2f}°，全组 {rmse*1000:.1f} mm / {rot_rmse_deg:.2f}°。请检查板是否松动、实测边长和内参，补采多轴倾斜视角。"
+            ok = False
 
     payload = _build_base_payload(
         cam_id=cam_id,
@@ -1127,15 +1158,22 @@ def solve_handeye_eth_axxb(
         aruco_dict=aruco_dict,
         intrinsics=intrinsics,
     )
+    if validation:
+        payload["validation"] = validation
+    if rejection:
+        payload.update(grade="FAIL",rejection=rejection,calibrated=False)
+        payload["evaluation"].update(grade="FAIL",passed=False)
     snap, saved_to_shared, protected, shared_path, reg_path = _persist_handeye_result(
         payload=payload,
         mode="eye_to_hand",
         cam_id=cam_id,
         save_dir=save_dir,
         data_source=data_source,
-        grade=evaluation.grade,
-        force_save=force_save,
+        grade="FAIL" if rejection else evaluation.grade,
+        force_save=force_save and data_source!="real_aruco_3d",
     )
+    if rejection:
+        raise ValueError(f"{rejection} 已保存失败快照 {snap.name}")
 
     return HandEyeResult(
         t_cam2tcp_4x4=np.eye(4, dtype=np.float64),

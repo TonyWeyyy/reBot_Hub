@@ -1,4 +1,6 @@
+import { operatorGuide } from "@rebot/protocol-sdk";
 import React, { useRef, useState } from "react";
+import { VisualGraspAdvancedPanel } from "./VisualGraspAdvancedPanel";
 import {
   AlertTriangle,
   ArrowRight,
@@ -30,7 +32,12 @@ import type {
   VisionGraspSpeed,
 } from "@rebot/protocol-sdk";
 
+import {TaskCamera} from "./TaskCamera";
+import type {ReBotClient} from "@rebot/protocol-sdk";
+
 export interface CardLiveTelemetry {
+  client?:ReBotClient;
+  tcp?:number[];
   gripperDeg?: number;
   jointsDeg?: number[];
   totalForceAdc?: number;
@@ -44,6 +51,9 @@ export interface CardLiveTelemetry {
   visionGraspSession?: VisionGraspSessionState;
   detectedObjects?: DetectedObject[];
   tactileOnline?: boolean;
+  tactileLeftAdc?: number;
+  tactileRightAdc?: number;
+  tactileIncident?: string;
   skillWorkspace?: Record<string, unknown>;
   sortingSession?: Record<string, unknown>;
   eskfTracking?: Record<string, unknown>;
@@ -51,8 +61,6 @@ export interface CardLiveTelemetry {
   tactileCalibSession?: Record<string, unknown>;
   gripperCheckSession?: Record<string, unknown>;
   tauExtNormNm?: number;
-  rightWallVerified?: boolean;
-  rightWallReason?: string;
 }
 
 export interface CardInlineStatus {
@@ -77,12 +85,16 @@ export interface VisionGraspConfigPatch {
   trigger_redetect?: boolean;
   workspace_max_radius_m?: number;
   grasp_xyz_offset_m?: [number, number, number];
+  cup_grasp_xyz_offset_m?: [number, number, number];
+  cup_radial_bias_m?: number;
   place_xyz_offset_m?: [number, number, number];
   grasp_depth_bias_m?: number;
   table_clearance_m?: number;
   force_tier?: string;
   cbf_enabled?: boolean;
   confirm_rehearsal?: boolean;
+  reset_advanced?: boolean;
+  reset_cup_params?: boolean;
 }
 
 interface ServerDrivenCardProps {
@@ -123,14 +135,13 @@ const RISK_STYLE: Record<string, string> = {
 
 const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" | "danger" }> = {
   approve_run: { label: "批准执行", kind: "primary" },
-  approve_run_real: { label: "启动真机跟随", kind: "primary" },
+  approve_run_real: { label: "真机执行", kind: "primary" },
   approve_run_sim: { label: "3D 孪生预演", kind: "ghost" },
   switch_palm_real: { label: "切至真机跟随", kind: "primary" },
   approve_step: { label: "放行当前步", kind: "primary" },
   resume_all: { label: "全部继续", kind: "primary" },
   edit_in_graph: { label: "在任务图编辑", kind: "ghost" },
   open_calibration: { label: "前往标定中心", kind: "primary" },
-  open_wall_acceptance: { label: "前往右侧边界现场验收", kind: "primary" },
   home_enter_free_teach: { label: "进入自由拖动", kind: "ghost" },
   home_save_current: { label: "保存当前为 HOME", kind: "primary" },
   home_exit_free_teach: { label: "退出自由拖动", kind: "ghost" },
@@ -143,7 +154,9 @@ const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" |
   gripper_confirm_current: { label: "沿用当前行程并确认", kind: "ghost" },
   gripper_test_close: { label: "测试闭合", kind: "ghost" },
   gripper_test_open: { label: "测试张开", kind: "ghost" },
-  handeye_start_auto: { label: "一键自动多视角标定", kind: "primary" },
+  handeye_record_anchor: { label: "记录初始位置", kind: "primary" },
+  handeye_preview: { label: "3D 预演", kind: "primary" },
+  handeye_start_auto: { label: "批准自动多视角标定", kind: "primary" },
   handeye_enter_free_teach: { label: "开启重力补偿自由拖动", kind: "primary" },
   handeye_capture_sample: { label: "采集当前样本 (Space)", kind: "primary" },
   handeye_solve: { label: "求解并评判标定", kind: "primary" },
@@ -184,6 +197,7 @@ const ACTION_LABELS: Record<string, { label: string; kind: "primary" | "ghost" |
   safe_home_now: { label: "L0 安全归零 HOME", kind: "ghost" },
   handover_confirm_release: { label: "已接住 · 松爪", kind: "primary" },
   ws_teach_cancel: { label: "取消拖动并锁紧", kind: "danger" },
+  pano_view_model: { label: "查看建模结果", kind: "ghost" },
   pano_reset_presets: { label: "恢复左/中/右预设", kind: "ghost" },
   mit_autotune_run_sim: { label: "运行体检与仿真调参", kind: "primary" },
   mit_autotune_apply: { label: "确认应用至配置/实机", kind: "primary" },
@@ -283,6 +297,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
       card.title.replace(/^回放示教路径\s*·\s*/, "") ??
       ""
   ).trim();
+  const [taskForce,setTaskForce] = useState("");
   const [teachNameDraft, setTeachNameDraft] = useState("");
   const [teachDuplicateName, setTeachDuplicateName] = useState<string | null>(null);
   const [teachSaveBusy, setTeachSaveBusy] = useState(false);
@@ -386,6 +401,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
     }
   };
 
+  const guide = operatorGuide(card,heLive,liveTelemetry?.skillWorkspace?.progress as Record<string,unknown> | undefined,liveTelemetry?.tactileIncident);
   const visibleActions = React.useMemo(() => {
     if (isTeachSessionCard || isTeachReplayCard) {
       return [];
@@ -393,17 +409,18 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
     let list = showGripperControls && onGripperJogDelta
       ? card.actions.filter((act) => act !== "gripper_jog_close" && act !== "gripper_jog_open")
       : card.actions;
+    if (card.card_type === "EskfTrackCard") list=list.filter(a=>a!=="eskf_start"&&a!=="eskf_stop");
     if (isHandeyeWizard) {
       if (heWorkflowMode === "auto") {
         list = list.filter(
           (act) =>
-            act !== "handeye_enter_free_teach" &&
-            act !== "handeye_exit_free_teach" &&
+            !(act === "handeye_enter_free_teach" && heDragActive) &&
+            !(["handeye_record_anchor", "handeye_exit_free_teach"].includes(act) && !heDragActive) &&
             act !== "handeye_capture_sample"
         );
       } else {
         list = list.filter((act) => {
-          if (act === "handeye_start_auto") return false;
+          if (["handeye_start_auto","handeye_record_anchor","handeye_preview"].includes(act)) return false;
           if (act === "handeye_enter_free_teach" && heDragActive) return false;
           if (act === "handeye_exit_free_teach" && !heDragActive) return false;
           return true;
@@ -801,8 +818,8 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
           {heLive?.last_result?.evaluation && heLive.last_result.cam_id === heCamId && (
             <div className="rb-he-card-verdict rb-mono">
               <span>
-                评判: <b>{heLive.last_result.grade}</b> · 位置 {heLive.last_result.evaluation.pos_rmse_mm.toFixed(2)}mm · 旋转{" "}
-                {heLive.last_result.evaluation.rot_rmse_deg.toFixed(2)}° ·{" "}
+                评判: <b>{heLive.last_result.grade}</b> · 位置 {typeof heLive.last_result.evaluation.pos_rmse_mm === "number" && Number.isFinite(heLive.last_result.evaluation.pos_rmse_mm) ? heLive.last_result.evaluation.pos_rmse_mm.toFixed(2) : "—"}mm · 旋转{" "}
+                {typeof heLive.last_result.evaluation.rot_rmse_deg === "number" && Number.isFinite(heLive.last_result.evaluation.rot_rmse_deg) ? heLive.last_result.evaluation.rot_rmse_deg.toFixed(2) : "—"}° ·{" "}
                 {heLive.last_result.saved_to_shared ? "已存共享库" : "未覆盖共享库"}
               </span>
               {heLive.last_result.evaluation.worst_sample_idx !== null && (heLive.sample_count ?? 0) > 4 && (
@@ -830,30 +847,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
 
       {isVisualGraspWizard && (
         <div className="rb-vg-panel">
-          {liveTelemetry?.isRealBackend &&
-            (vgLive?.right_wall_verified === false || liveTelemetry?.rightWallVerified === false) && (
-              <div
-                className="rb-vg-dryrun-banner"
-                style={{
-                  borderColor: "rgba(220, 38, 38, 0.35)",
-                  background: "rgba(220, 38, 38, 0.08)",
-                  color: "var(--danger, #b91c1c)",
-                }}
-              >
-                <span>
-                  <ShieldAlert size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                  <b>右侧 340 mm 安全边界待验收</b>：
-                  {vgLive?.right_wall_reason || liveTelemetry?.rightWallReason || "验收记录与当前装配签名不符，请到电机与总线核对现场验收"}
-                </span>
-                <button
-                  type="button"
-                  className="rb-mini-btn rb-btn-primary"
-                  onClick={() => onAction("open_wall_acceptance", card)}
-                >
-                  前往右侧边界现场验收
-                </button>
-              </div>
-            )}
+          {liveTelemetry?.isRealBackend && <div className="rb-vg-dryrun-banner">请检查实体墙面、相机盲区和全臂路径净空。普通任务不启用固定右墙保护。</div>}
           {liveTelemetry?.isRealBackend && liveTelemetry?.executionMode === "REAL_DRY_RUN" && (
             <div className="rb-vg-dryrun-banner">
               <span>
@@ -1396,7 +1390,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
                     >
                       <span>#{o.obj_id}</span>
                       <span>{o.label}</span>
-                      <span className="rb-muted">{o.confidence.toFixed(2)}</span>
+                      <span className="rb-muted">{typeof o.confidence === "number" && Number.isFinite(o.confidence) ? o.confidence.toFixed(2) : "—"}</span>
                     </button>
                   );
                 })}
@@ -1415,70 +1409,14 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
             </button>
           </div>
 
-          <details style={{ fontSize: 11.5, marginTop: 4 }}>
-            <summary style={{ cursor: "pointer", fontWeight: 600 }}>高级参数微调（工作空间 / XYZ 补偿 / 指尖下探 / 力度 / CBF）</summary>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: 6 }}>
-              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                <span>半径 m</span>
-                <input
-                  type="number"
-                  step={0.02}
-                  min={0.2}
-                  max={0.5}
-                  style={{ width: 68 }}
-                  defaultValue={Number((vgCfg as Record<string, unknown> | undefined)?.workspace_max_radius_m ?? 0.42)}
-                  onBlur={(e) => onVisionGraspConfigChange?.({ workspace_max_radius_m: Number(e.target.value), trigger_redetect: false }, card)}
-                />
-              </label>
-              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                <span>下探偏置 mm</span>
-                <input
-                  type="number"
-                  step={1}
-                  min={-30}
-                  max={30}
-                  style={{ width: 68 }}
-                  defaultValue={Math.round(Number((vgCfg as Record<string, unknown> | undefined)?.grasp_depth_bias_m ?? 0) * 1000)}
-                  onBlur={(e) => onVisionGraspConfigChange?.({ grasp_depth_bias_m: Number(e.target.value) / 1000, trigger_redetect: false }, card)}
-                />
-              </label>
-              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                <span>桌面间隙 mm</span>
-                <input
-                  type="number"
-                  step={1}
-                  min={2}
-                  max={60}
-                  style={{ width: 68 }}
-                  defaultValue={Math.round(Number((vgCfg as Record<string, unknown> | undefined)?.table_clearance_m ?? 0.01) * 1000)}
-                  onBlur={(e) => onVisionGraspConfigChange?.({ table_clearance_m: Number(e.target.value) / 1000, trigger_redetect: false }, card)}
-                />
-              </label>
-              <label className="rb-mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                <span>力度档位</span>
-                <select
-                  defaultValue={String((vgCfg as Record<string, unknown> | undefined)?.force_tier ?? "auto")}
-                  onChange={(e) => onVisionGraspConfigChange?.({ force_tier: e.target.value, trigger_redetect: false }, card)}
-                >
-                  <option value="auto">auto (刚度探测)</option>
-                  <option value="L1_ultra_soft">L1 超轻</option>
-                  <option value="L2_soft">L2 柔和</option>
-                  <option value="L3_gentle">L3 轻握</option>
-                  <option value="L4_standard">L4 标准</option>
-                  <option value="L5_firm">L5 稳固</option>
-                  <option value="L6_max">L6 强力</option>
-                </select>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, gridColumn: "1 / -1", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  defaultChecked={(vgCfg as Record<string, unknown> | undefined)?.cbf_enabled !== false}
-                  onChange={(e) => onVisionGraspConfigChange?.({ cbf_enabled: e.target.checked, trigger_redetect: false }, card)}
-                />
-                启用 CBF 实时障碍物避让（默认开启）
-              </label>
-            </div>
-          </details>
+          <VisualGraspAdvancedPanel
+            vgCfg={vgCfg as Record<string, unknown> | undefined}
+            actionMode={vgActionMode}
+            hasObsPose={Boolean(vgHasObsPose)}
+            hasDetections={vgObjs.length > 0}
+            disabled={isBusy}
+            onPatch={(patch) => onVisionGraspConfigChange?.(patch, card)}
+          />
 
           <div className="rb-he-live-strip rb-mono">
             <span className={`rb-he-dot ${vgDragActive || vgAtObserve ? "is-live" : ""}`} />
@@ -1759,15 +1697,30 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
         </div>
       )}
 
+      {(isVisualGraspWizard || isPalmCard || card.fields.some(f=>f.name==="handover_mode") ||
+        (card.card_type==="SortingCard" && card.actions.includes("approve_run"))) && (
+        <label className="rb-row">仅本任务力控
+          <select className="rb-select" disabled={isBusy} value={taskForce} onChange={e=>setTaskForce(e.target.value)}>
+            <option value="">沿用默认选择</option><option value="auto">无级力控</option>
+            {["L1_ultra_fragile","L2_fragile","L3_soft","L4_standard","L5_heavy","L6_firm"].map(tier=>
+              <option key={tier} value={tier}>六档 · {tier.slice(0,2)}</option>)}
+          </select>
+        </label>)}
       {card.card_type === "ForceControlCard" && (() => {
         const wsLive = (liveTelemetry?.skillWorkspace ?? {}) as { config?: Record<string, unknown>; teach_state?: { active?: boolean; target?: string; last_message?: string }; handover_waiting?: boolean };
         const wsCfg = wsLive.config ?? {};
         const tauNorm = Number(liveTelemetry?.tauExtNormNm ?? 0);
         const pct = Math.min(100, Math.round((tauNorm / 6.0) * 100));
         const stype = String(card.fields.find((f) => f.name === "skill_type")?.value || "patrol");
+        const palm = card.fields.some(f => f.name === "handover_mode" && f.value === "palm");
         const wps = Array.isArray(wsCfg.patrol_waypoints) ? (wsCfg.patrol_waypoints as Array<{ id?: string; wp_id?: string; name?: string; pos_m?: number[] }>) : [];
         return (
           <div className="rb-sdui-wizard-box">
+            {stype==="handover" && <div>
+              {vgObjs.map(o => <button key={o.obj_id} className="rb-mini-btn" type="button"
+                onClick={() => onAction("handover_select:"+o.obj_id,card)}>#{o.obj_id} {o.label} · 选择并重新规划</button>)}
+            </div>}
+            {stype!=="handover"&&<TaskCamera live={liveTelemetry} kind={stype}/>}
             <div className="rb-gmo-meter">
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
                 <span>实时 GMO 外力矩 ||τ_ext||</span>
@@ -1782,7 +1735,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
                 <span>{wsLive.teach_state.last_message || "自由拖动示教中：摆好位置后点击「锁定并记录」"}</span>
               </div>
             )}
-            {wsLive.handover_waiting && (
+            {!palm && wsLive.handover_waiting && (
               <div className="rb-sdui-inline-status is-warn">
                 <span>正在 WAIT_HUMAN_PULL 柔顺保持：轻拉物体或点击「已接住 · 松爪」（超时绝不松爪）</span>
               </div>
@@ -1971,7 +1924,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
                 {planItems.slice(0, 8).map((it, idx) => (
                   <div key={`${it.label}_${idx}`} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
                     <span>{idx + 1}. {it.label} → {it.target_zone_name || it.zone_label || "-"}</span>
-                    <span className="rb-muted">{it.force_tier || "auto"}{(it.use_compliant_place || it.compliant_fragile) ? " · 柔顺轻放" : ""}</span>
+                    <span className="rb-muted">{it.force_tier || "沿用全局"}{(it.use_compliant_place || it.compliant_fragile) ? " · 柔顺轻放" : ""}</span>
                   </div>
                 ))}
               </div>
@@ -1981,48 +1934,22 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
       })()}
 
       {card.card_type === "EskfTrackCard" && (() => {
-        const es = (liveTelemetry?.eskfTracking ?? {}) as {
-          running?: boolean;
-          hz?: number;
-          fps?: number;
-          backend?: string;
-          active_pose_source?: string;
-          aim_drag_active?: boolean;
-          aim_locked?: boolean;
-          tracks?: Array<{ track_id: number; label: string; speed_m_s?: number; position_m?: number[]; position_base_m?: number[]; rpy_deg?: number[]; pose_source?: string }>;
-        };
-        const tracks = es.tracks ?? [];
+        const isDyn = card.fields.some((f) => f.name === "dynamic" && !!f.value);
+        const initModeRaw = String(
+          card.fields.find((f) => f.name === "tracking_mode")?.value ||
+            (liveTelemetry?.eskfTracking as { tracking_mode?: string } | undefined)?.tracking_mode ||
+            "model_free"
+        );
+        const initMode: "model_free" | "foundationpose" =
+          initModeRaw === "foundationpose" ? "foundationpose" : "model_free";
         return (
           <div className="rb-sdui-wizard-box">
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-              <span>状态：{es.running ? "🟢 6D SE(3) 实时追踪中" : es.aim_drag_active ? "🖐 自由拖动对准中" : "⚪ 已停止"}</span>
-              <span className="rb-mono rb-muted">{(es.fps || es.hz || 6).toFixed(1)} Hz · {es.active_pose_source || es.backend || "auto"} · {tracks.length} 目标</span>
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_enter_drag", card)}>1. 拖动对准目标</button>
-              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_lock_aim", card)}>2. 锁定观测位</button>
-              <button type="button" className="rb-mini-btn" onClick={() => onAction("fp_start", card)}>启动 FoundationPose</button>
-              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_start", card)}>3. 开始 6D 追踪</button>
-              <button type="button" className="rb-mini-btn" onClick={() => onAction("eskf_stop", card)}>停止</button>
-            </div>
-            {tracks.length > 0 && (
-              <div style={{ display: "grid", gap: 3 }}>
-                {tracks.slice(0, 6).map((t) => {
-                  const pos = t.position_m ?? t.position_base_m;
-                  const rpy = t.rpy_deg;
-                  return (
-                    <div key={t.track_id} className="rb-mono" style={{ fontSize: 11, display: "flex", justifyContent: "space-between", gap: 6 }}>
-                      <span>#{t.track_id} {t.label}</span>
-                      <span className="rb-muted">
-                        {pos ? `(${pos[0].toFixed(2)},${pos[1].toFixed(2)},${pos[2].toFixed(2)})` : ""}
-                        {rpy ? ` RPY[${rpy[0].toFixed(0)},${rpy[1].toFixed(0)},${rpy[2].toFixed(0)}°]` : ""}
-                        {` v=${((t.speed_m_s ?? 0) * 100).toFixed(1)}cm/s`}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <TaskCamera
+              live={liveTelemetry}
+              kind={isDyn ? "dynamic" : "track"}
+              initialTrackingMode={initMode}
+              instruction={String(card.fields.find((f) => f.name === "instruction")?.value || "")}
+            />
           </div>
         );
       })()}
@@ -2091,44 +2018,343 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
         const tc = (liveTelemetry?.tactileCalibSession ?? {}) as {
           step?: number;
           steps_status?: Record<string, string>;
+          active?: boolean;
           required_done?: boolean;
           calib_path?: string;
+          gain_balance_data?: {
+            f_left_median?: number;
+            f_right_median?: number;
+            balance_median?: number;
+            old_gains?: number[];
+            left_gain?: number;
+            right_gain?: number;
+            warn_light?: boolean;
+          } | null;
+          anchors_data?: Record<string, { f_total_median?: number; peak_p95?: number; balance_median?: number }>;
+          six_levels_preview?: Record<string, { target_force?: number; max_peak_taxel?: number; max_hold_force?: number }> | null;
+          force_points?: Array<{ grams: number; adc: number; newtons: number }>;
+          slip_live?: {
+            active?: boolean;
+            ref_force?: number;
+            cur_force?: number;
+            max_cop_l?: number;
+            max_cop_w?: number;
+            max_drop_ratio?: number;
+            triggered?: boolean;
+            first_reason?: string;
+          } | null;
+          slip_result?: {
+            max_cop_l?: number;
+            max_cop_w?: number;
+            max_drop_ratio?: number;
+            triggered?: boolean;
+            saved_cop_shift?: number;
+            saved_cop_width_shift?: number;
+            saved_force_drop_ratio?: number;
+          } | null;
           last_message?: string;
         };
-        const step = Number(tc.step || 1);
+        const step = tc.active ? Number(tc.step || 1) : (tc.required_done ? Number(tc.step || 4) : 1);
+        const leftAdc = Number((liveTelemetry as { tactileLeftAdc?: number } | undefined)?.tactileLeftAdc ?? NaN);
+        const rightAdc = Number((liveTelemetry as { tactileRightAdc?: number } | undefined)?.tactileRightAdc ?? NaN);
+        const hasLiveAdc = Number.isFinite(leftAdc) || Number.isFinite(rightAdc);
+        const lVal = Number.isFinite(leftAdc) ? Math.max(0, leftAdc) : 0;
+        const rVal = Number.isFinite(rightAdc) ? Math.max(0, rightAdc) : 0;
+        const totalLive = lVal + rVal;
+        const balLive = totalLive >= 20 ? (rVal - lVal) / totalLive : 0;
         const LABELS = [
           "1. 空载归零与噪声底检（必做）",
-          "2. 左右指尖触碰与方向确认（必做）",
-          "3. 左右等力对压平衡 √(L·R)（必做）",
-          "4. 3 锚点软/中/硬 L1–L6（可选）",
-          "5. 推拉力计 g→N 曲线（可选）",
-          "6. 2D 滑移阈值验证（可选）",
+          "2. 左指尖触碰与方向确认（必做）",
+          "3. 右指尖触碰与方向确认（必做）",
+          "4. 左右指等力增益配平（可选）",
+          "5. 3 锚点软/中/硬 L1–L6（可选）",
+          "6. ADC↔法向合力 N 曲线（可选）",
+          "7. 2D 滑移阈值实时验证（可选）",
         ];
+        const GUIDE: Record<number, { prep: string; steps: string[]; tip: string }> = {
+          1: {
+            prep: "清空夹爪内物体，确保左右软指悬空无遮挡",
+            steps: ["保持双手离开夹爪与机械臂", "点击「1/3 空载归零」自动采集 15 帧基线"],
+            tip: "空载总压力须 < 40 ADC，实机使能时可确认自动张爪",
+          },
+          2: {
+            prep: "保持夹爪张开",
+            steps: ["仅用手指轻按【左指最前端】并保持", "读数升至 > 80 ADC 后点击「2/3 左指核验」"],
+            tip: "右指须保持无接触（< 40 ADC）",
+          },
+          3: {
+            prep: "松开左指并保持夹爪张开",
+            steps: ["仅用手指轻按【右指最前端】并保持", "读数升至 > 80 ADC 后点击「3/3 右指核验」"],
+            tip: "通过后核心标定即解锁，可继续进阶优化或直接跳过",
+          },
+          4: {
+            prep: "一块表面平整、居中对称的硬质方块（积木 / 手机 / 铝块）",
+            steps: [
+              "用双指居中稳稳夹住硬方块（建议左右均 > 300 ADC）",
+              "点击「采集配平 (1.2s)」自动算出 left_gain / right_gain",
+              "松开夹爪确认读数归零，再点击「保存配平并生效」",
+            ],
+            tip: "原理：牛顿第三定律下左右受力相等，自动消除双指灵敏度偏差",
+          },
+          5: {
+            prep: "软物（空纸杯）/ 日常物（积木或空瓶）/ 重物（满水瓶）",
+            steps: [
+              "依次用双指手动夹稳 3 类物体到「刚好稳住不变形 / 稳固 / 拽不掉」",
+              "每夹稳一个点击对应采集按钮（自动采样 1.2s）",
+              "3 个锚点齐备后点击「插值生成 L1–L6 并生效」",
+            ],
+            tip: "按对数曲线自动插值出全部 6 档力控表并热生效，无需重启",
+          },
+          6: {
+            prep: "已知重量的砝码（或电子秤 / 推拉力计）",
+            steps: [
+              "选择或输入当前砝码克数（如 100g / 200g / 500g）",
+              "把砝码垂直稳压在【左指感应区中央】，点击「采集该点」",
+              "至少采集 2 个不同重量点后，点击「拟合 N 曲线并生效」",
+            ],
+            tip: "无需手填 JSON！静止空载即可热更新（无需先失能）",
+          },
+          7: {
+            prep: "日常圆柱或方块物体（如水瓶 / 积木）",
+            steps: [
+              "双指稳稳夹住物体，点击「① 夹稳并锁定参考」",
+              "慢慢把物体向下拽 3–5 mm（可轻拧测试旋转滑移）",
+              "看到下方滑移仪表触发后点击「② 保存滑移阈值并生效」",
+            ],
+            tip: "自动按实测峰值 72%–80% 生成抗误报的 2D CoP 与掉力阈值",
+          },
+        };
+        const g = GUIDE[step] || GUIDE[1];
+        const anchors = tc.anchors_data || {};
+        const fpts = tc.force_points || [];
+        const slipLive = tc.slip_live;
         return (
           <div className="rb-sdui-wizard-box">
-            <div style={{ fontSize: 12, fontWeight: 600 }}>渐进式 6 步触觉标定向导 {tc.required_done ? "✅ 核心已解锁" : "· 步骤 1-3 必做"}</div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                7 步渐进式触觉标定 {tc.required_done ? "✅ 核心已解锁" : "· 步骤 1-3 必做"}
+              </span>
+              <span className="rb-pill rb-mono" style={{ fontSize: 10.5 }}>
+                已联动右侧「标定与调参」
+              </span>
+            </div>
+            {hasLiveAdc && (
+              <div style={{ display: "grid", gap: 3 }}>
+                <div className="rb-mono rb-muted" style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                  <span>左指 {lVal.toFixed(0)} ADC · 右指 {rVal.toFixed(0)} ADC</span>
+                  <span style={{ color: totalLive < 20 ? undefined : Math.abs(balLive) <= 0.35 ? "#15a789" : "#d97706" }}>
+                    {totalLive < 20 ? "空载" : `均衡 ${balLive >= 0 ? "+" : ""}${(balLive * 100).toFixed(0)}%`}
+                  </span>
+                </div>
+                <div style={{ height: 5, borderRadius: 3, background: "rgba(128,128,128,0.2)", position: "relative", overflow: "hidden" }}>
+                  <div style={{ position: "absolute", left: "50%", top: 0, bottom: 0, width: 1, background: "rgba(255,255,255,0.45)" }} />
+                  <div
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      bottom: 0,
+                      left: `${50 + Math.max(-50, Math.min(50, balLive * 50)) - 3}%`,
+                      width: "6%",
+                      borderRadius: 3,
+                      background: totalLive < 20 ? "#94a3b8" : Math.abs(balLive) <= 0.35 ? "#15a789" : "#f59e0b",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
             <div style={{ display: "grid", gap: 3 }}>
               {LABELS.map((lbl, i) => {
                 const s = i + 1;
                 const st = tc.steps_status?.[String(s)] || "";
+                const isReq = s <= 3;
+                const isCur = s === step;
+                const btnLabel =
+                  s === 1
+                    ? st
+                      ? "重新归零"
+                      : "1/3 空载归零"
+                    : s === 2
+                    ? "2/3 左指核验"
+                    : "3/3 右指核验";
                 return (
-                  <div key={s} style={{ fontSize: 11, fontWeight: s === step ? 600 : 400, display: "flex", justifyContent: "space-between" }}>
-                    <span>{st === "ok" ? "✅" : st === "skipped" ? "⏭" : s === step ? "👉" : "○"} {lbl}</span>
-                    {s === step && (
-                      <span style={{ display: "inline-flex", gap: 4 }}>
-                        <button type="button" className="rb-mini-btn" onClick={() => onAction(`tactile_wiz_step:${s}`, card)}>执行本步</button>
-                        {s >= 4 && <button type="button" className="rb-mini-btn" onClick={() => onAction(`tactile_wiz_skip:${s}`, card)}>跳过</button>}
-                      </span>
-                    )}
+                  <div
+                    key={s}
+                    style={{
+                      fontSize: 11,
+                      fontWeight: isCur || (isReq && st !== "ok") ? 600 : 400,
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: isCur ? "3px 6px" : "1px 4px",
+                      borderRadius: 5,
+                      background: isCur ? "rgba(21,167,137,0.10)" : undefined,
+                    }}
+                  >
+                    <span
+                      style={{ cursor: s >= 4 && tc.required_done ? "pointer" : undefined }}
+                      onClick={() => {
+                        if (s >= 4 && tc.required_done) onAction(`tactile_wiz_goto:${s}`, card);
+                      }}
+                    >
+                      {st === "ok" ? "✅" : st === "skipped" ? "⏭" : isCur ? "👉" : "○"} {lbl}
+                    </span>
+                    <span style={{ display: "inline-flex", gap: 4 }}>
+                      {isCur && s <= 3 && (
+                        <button type="button" className="rb-mini-btn rb-btn-primary" disabled={isBusy} onClick={() => onAction(`tactile_wiz_step:${s}`, card)}>
+                          {btnLabel}
+                        </button>
+                      )}
+                      {isCur && s >= 4 && (
+                        <button type="button" className="rb-mini-btn" disabled={isBusy} onClick={() => onAction(`tactile_wiz_skip:${s}`, card)}>
+                          跳过
+                        </button>
+                      )}
+                      {!isCur && s >= 4 && tc.required_done && (
+                        <button type="button" className="rb-mini-btn" disabled={isBusy} onClick={() => onAction(`tactile_wiz_goto:${s}`, card)}>
+                          {st ? "重测" : "打开"}
+                        </button>
+                      )}
+                    </span>
                   </div>
                 );
               })}
             </div>
+
+            <div style={{ padding: "8px 10px", borderRadius: 6, border: "1px solid var(--border)", background: "rgba(255,255,255,0.03)", display: "grid", gap: 6, fontSize: 11.2 }}>
+              <div style={{ fontWeight: 600 }}>📖 步骤 {step} 操作指引</div>
+              <div className="rb-muted">准备：{g.prep}</div>
+              <ol style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 2 }}>
+                {g.steps.map((line, idx) => <li key={idx}>{line}</li>)}
+              </ol>
+              <div className="rb-muted" style={{ fontSize: 10.6 }}>💡 {g.tip}</div>
+
+              {step === 4 && tc.required_done && (
+                <div style={{ display: "grid", gap: 6, marginTop: 2 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button type="button" className="rb-mini-btn rb-btn-primary" disabled={isBusy} onClick={() => onAction("tactile_wiz_substep:capture_gain_balance", card)}>
+                      夹稳硬方块 · 采集配平 (1.2s)
+                    </button>
+                    {tc.gain_balance_data && (
+                      <button type="button" className="rb-mini-btn rb-btn-primary" disabled={isBusy} onClick={() => onAction("tactile_wiz_substep:apply_gain_balance", card)}>
+                        保存配平并生效
+                      </button>
+                    )}
+                  </div>
+                  {tc.gain_balance_data && (
+                    <div className="rb-mono" style={{ fontSize: 10.8 }}>
+                      实测 L={tc.gain_balance_data.f_left_median?.toFixed(0)} / R={tc.gain_balance_data.f_right_median?.toFixed(0)} ADC
+                      {" → "}推荐增益 L=<b>{tc.gain_balance_data.left_gain?.toFixed(4)}</b> / R=<b>{tc.gain_balance_data.right_gain?.toFixed(4)}</b>
+                      {tc.gain_balance_data.warn_light ? " ⚠️ 力度偏轻，建议稍夹紧重测" : ""}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {step === 5 && tc.required_done && (
+                <div style={{ display: "grid", gap: 6, marginTop: 2 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {([
+                      ["soft", "1. 采软物 (纸杯)"],
+                      ["medium", "2. 采日常物 (积木)"],
+                      ["hard", "3. 采重物 (满瓶)"],
+                    ] as const).map(([key, title]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`rb-mini-btn ${anchors[key] ? "is-active" : "rb-btn-primary"}`}
+                        disabled={isBusy}
+                        onClick={() => onAction(`tactile_wiz_substep:capture_anchor:${key}`, card)}
+                      >
+                        {anchors[key] ? "✅ " : ""}{title}
+                        {anchors[key] ? ` (${anchors[key].f_total_median?.toFixed(0)})` : ""}
+                      </button>
+                    ))}
+                  </div>
+                  {tc.six_levels_preview && (
+                    <div style={{ display: "grid", gap: 4 }}>
+                      <div className="rb-mono rb-muted" style={{ fontSize: 10.5 }}>
+                        预览：L1={tc.six_levels_preview.ultra_fragile?.target_force} · L2={tc.six_levels_preview.fragile?.target_force} · L3={tc.six_levels_preview.soft?.target_force} · L4={tc.six_levels_preview.standard?.target_force} · L5={tc.six_levels_preview.heavy?.target_force} · L6={tc.six_levels_preview.firm?.target_force} ADC
+                      </div>
+                      <button type="button" className="rb-mini-btn rb-btn-primary" disabled={isBusy} onClick={() => onAction("tactile_wiz_substep:apply_anchors", card)}>
+                        插值生成 L1–L6 并热生效
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {step === 6 && tc.required_done && (
+                <div style={{ display: "grid", gap: 6, marginTop: 2 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    {[100, 200, 500].map((gVal) => (
+                      <button key={gVal} type="button" className="rb-mini-btn" disabled={isBusy} onClick={() => onAction(`tactile_wiz_substep:capture_force_point:${gVal}`, card)}>
+                        采集 {gVal}g
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="rb-mini-btn rb-btn-primary"
+                      disabled={isBusy}
+                      onClick={() => onAction("tactile_wiz_substep:capture_force_point_custom", card)}
+                    >
+                      自定义克数采集
+                    </button>
+                  </div>
+                  {fpts.length > 0 && (
+                    <div style={{ display: "grid", gap: 3 }}>
+                      {fpts.map((pt, idx) => (
+                        <div key={`${pt.grams}_${idx}`} className="rb-mono" style={{ display: "flex", justifyContent: "space-between", fontSize: 10.6 }}>
+                          <span>#{idx + 1} · {pt.grams}g ({Number(pt.newtons ?? 0).toFixed(2)}N) ↔ {Number(pt.adc ?? 0).toFixed(0)} ADC</span>
+                          <button type="button" className="rb-mini-btn" disabled={isBusy} onClick={() => onAction(`tactile_wiz_substep:remove_force_point:${idx}`, card)}>删</button>
+                        </div>
+                      ))}
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button type="button" className="rb-mini-btn rb-btn-primary" disabled={isBusy || fpts.length < 2} onClick={() => onAction("tactile_wiz_substep:apply_force_curve", card)}>
+                          拟合 N 曲线并生效（{fpts.length}/2+ 点）
+                        </button>
+                        <button type="button" className="rb-mini-btn" disabled={isBusy} onClick={() => onAction("tactile_wiz_substep:clear_force_points", card)}>清空</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {step === 7 && tc.required_done && (
+                <div style={{ display: "grid", gap: 6, marginTop: 2 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button type="button" className="rb-mini-btn rb-btn-primary" disabled={isBusy} onClick={() => onAction("tactile_wiz_substep:slip_lock_ref", card)}>
+                      ① 夹稳并锁定参考
+                    </button>
+                    {slipLive?.active && (
+                      <button type="button" className="rb-mini-btn rb-btn-primary" disabled={isBusy} onClick={() => onAction("tactile_wiz_substep:slip_finish", card)}>
+                        ② 保存滑移阈值并生效
+                      </button>
+                    )}
+                  </div>
+                  {slipLive && (
+                    <div className="rb-mono" style={{ fontSize: 10.6, padding: "5px 8px", borderRadius: 5, background: slipLive.triggered ? "rgba(239,68,68,0.14)" : "rgba(148,163,184,0.10)" }}>
+                      参考 {slipLive.ref_force?.toFixed(0)} → 当前 {slipLive.cur_force?.toFixed(0)} ADC ·
+                      CoP_L={slipLive.max_cop_l?.toFixed(2)} · CoP_W={slipLive.max_cop_w?.toFixed(2)} ·
+                      掉力={(Number(slipLive.max_drop_ratio || 0) * 100).toFixed(0)}% ·
+                      <b>{slipLive.triggered ? ` 🚨 已触发 (${slipLive.first_reason})` : " 等待滑动…"}</b>
+                    </div>
+                  )}
+                  {tc.slip_result && (
+                    <div className="rb-mono rb-text-ok" style={{ fontSize: 10.6 }}>
+                      已保存阈值：CoP_L={tc.slip_result.saved_cop_shift} · CoP_W={tc.slip_result.saved_cop_width_shift} · 掉力={(Number(tc.slip_result.saved_force_drop_ratio || 0) * 100).toFixed(0)}%
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {tc.last_message && <div className="rb-sdui-inline-status is-info"><span>{tc.last_message}</span></div>}
           </div>
         );
       })()}
 
+      {guide && <div role="status" className="rb-sdui-inline-status is-info">{guide}</div>}
       {visibleActions.length > 0 && (
         <div className="rb-sdui-actions">
           {visibleActions.map((act) => {
@@ -2173,9 +2399,11 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
               ((act === "grav_save_scale" || act === "grav_reset_scale") &&
                 gravLive !== undefined &&
                 !Boolean(gravLive.has_unsaved_changes)) ||
-              (act === "handeye_start_auto" && (heAutoRunning || Boolean(liveTelemetry?.isRealBackend && heLive?.gravity_stale))) ||
+              (act === "handeye_record_anchor" && (!heLive?.drag_active || heAutoRunning)) ||
+              (act === "handeye_preview" && (heAutoRunning || (liveTelemetry?.isRealBackend && !heLive?.anchor_recorded))) ||
+              (act === "handeye_start_auto" && (heAutoRunning || (liveTelemetry?.isRealBackend && !heLive?.anchor_previewed) || Boolean(liveTelemetry?.isRealBackend && heLive?.gravity_stale))) ||
               (act === "handeye_enter_free_teach" && Boolean(liveTelemetry?.isRealBackend && heLive?.gravity_stale)) ||
-              (act === "handeye_solve" && Boolean(heLive) && (heLive?.sample_count ?? 0) < 4) ||
+              (act === "handeye_solve" && Boolean(heLive) && (heLive?.sample_count ?? 0) < (heLive?.mode==="eye_to_hand" && liveTelemetry?.isRealBackend?6:4)) ||
               (act === "handeye_clear_samples" && Boolean(heLive) && (heLive?.sample_count ?? 0) === 0) ||
               (vgDragActive &&
                 (act === "grasp_pose_enter_drag" ||
@@ -2190,7 +2418,7 @@ export const ServerDrivenCard: React.FC<ServerDrivenCardProps> = ({
                   act === "grasp_execute_full" ||
                   act === "grasp_move_observe_only"));
             return (
-              <button key={act} type="button" className={cls} disabled={actionDisabled} onClick={() => onAction(act, card)}>
+              <button key={act} type="button" className={cls} disabled={actionDisabled} onClick={() => onAction(act, taskForce?{...card, fields:[...card.fields,{name:"task_force",value:taskForce}]}:card)}>
                 {act.includes("approve") ? (
                   <Play size={11} />
                 ) : act.includes("resume") ? (
